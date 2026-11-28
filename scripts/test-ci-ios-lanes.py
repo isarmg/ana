@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Exercise slice builds, the exact aggregate shell, and full test wiring."""
+import importlib.util
 import itertools
 import sys
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = (ROOT / '.github/workflows/build.yml').read_text()
@@ -155,44 +158,34 @@ if args[:2] == ['simctl', 'privacy'] and os.environ['FAIL_RESET']:
                 self.assertNotIn('import-video started', result.stdout)
 
 
-class LivePhotoImportTests(unittest.TestCase):
-    def test_runner_imports_once_and_stops_xctest_on_a_failed_import(self):
-        actions = {'success': 'exit 0', 'failure': 'exit 7', 'timeout': 'exec sleep 30'}
-        for outcome, action in actions.items():
-            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                (root / 'fixture.png').touch()
-                xcrun = root / 'xcrun'
-                xcrun.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$IMPORT_ARGS"\n' + action + '\n')
-                xcrun.chmod(0o755)
-                # Exercise run_tests itself with a child producer and real pipe;
-                # substitute only the unavailable simulator command.
-                producer = root / 'producer.py'
-                producer_output = 'ANA_UI_READY_FOR_PHOTO_CHANGE\n' * 2 + 'still draining XCTest'
-                producer_lifetime = 0.2 if outcome == 'success' else 30
-                producer.write_text(
-                    f'import time\nprint({producer_output!r}, flush=True)\ntime.sleep({producer_lifetime})\n')
-                driver = root / 'driver.py'
-                timeout_override = 'ui.PHOTO_IMPORT_TIMEOUT = 0.5\n' if outcome == 'timeout' else ''
-                driver.write_text(
-                    'import importlib.util, pathlib, sys\n'
-                    'spec = importlib.util.spec_from_file_location("ui", ' + repr(str(ROOT / 'scripts/test-ios-ui.py')) + ')\n'
-                    'ui = importlib.util.module_from_spec(spec); spec.loader.exec_module(ui)\n'
-                    f'{timeout_override}'
-                    'sys.exit(ui.run_tests([sys.executable, ' + repr(str(producer)) + '], "test-device", pathlib.Path("fixture.png")))\n')
-                env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'],
-                           IMPORT_ARGS=str(root / 'args'))
-                result = subprocess.run([sys.executable, str(driver)], env=env, cwd=root,
-                                        capture_output=True, text=True, timeout=5)
-                self.assertEqual(result.returncode == 0, outcome == 'success')
-                self.assertEqual((root / 'args').read_text().strip(),
-                                 'simctl addmedia test-device fixture.png')
-                self.assertIn('still draining XCTest', result.stdout)
-                self.assertIn('iOS live photo import started', result.stdout)
-                result_message = 'finished' if outcome == 'success' else 'failed'
-                self.assertIn(f'iOS live photo import {result_message} after', result.stdout)
-                if outcome == 'timeout':
-                    self.assertIn('subprocess.TimeoutExpired', result.stderr)
+class PhotoFixtureWriterTests(unittest.TestCase):
+    def test_only_the_simulator_test_runner_receives_add_only_access(self):
+        spec = importlib.util.spec_from_file_location("ui", ROOT / 'scripts/test-ios-ui.py')
+        ui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ui)
+        with tempfile.TemporaryDirectory() as temporary:
+            runner = Path(temporary)
+            info_path = runner / 'Info.plist'
+            runner_id = 'org.sarmg.ana.uitests.xctrunner'
+            info_path.write_bytes(plistlib.dumps({'CFBundleIdentifier': 'org.sarmg.ana'}))
+            with mock.patch.object(ui.subprocess, 'run') as run:
+                with self.assertRaises(ValueError):
+                    ui.prepare_fixture_writer('test-device', runner)
+                run.assert_not_called()
+            self.assertNotIn('NSPhotoLibraryAddUsageDescription', plistlib.loads(info_path.read_bytes()))
+
+            info_path.write_bytes(plistlib.dumps({'CFBundleIdentifier': runner_id}))
+            with mock.patch.object(ui.subprocess, 'run') as run:
+                ui.prepare_fixture_writer('test-device', runner)
+            sign, install, grant = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(sign[0], 'codesign')
+            self.assertIn('--preserve-metadata=identifier,entitlements,flags,requirements', sign)
+            self.assertEqual(sign[-1], str(runner))
+            self.assertEqual(install, ['xcrun', 'simctl', 'install', 'test-device', str(runner)])
+            self.assertEqual(grant, ['xcrun', 'simctl', 'privacy', 'test-device', 'grant', 'photos-add', runner_id])
+            info = plistlib.loads(info_path.read_bytes())
+            self.assertIn('NSPhotoLibraryAddUsageDescription', info)
+            self.assertNotIn('NSPhotoLibraryUsageDescription', info)
 
 
 class WorkflowTests(unittest.TestCase):

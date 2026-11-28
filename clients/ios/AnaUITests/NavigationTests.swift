@@ -1,3 +1,6 @@
+import Photos
+import UniformTypeIdentifiers
+import UIKit
 import XCTest
 
 final class NavigationTests: XCTestCase {
@@ -334,7 +337,7 @@ final class NavigationTests: XCTestCase {
         XCTAssertFalse(app.sheets.firstMatch.exists)
     }
 
-    @MainActor func testGalleryAutoRefreshesAfterSystemPhotoLibraryChanges() {
+    @MainActor func testGalleryAutoRefreshesAfterSystemPhotoLibraryChanges() async throws {
         continueAfterFailure = false
         let monitor = monitorFullPhotoAccess()
         defer { removeUIInterruptionMonitor(monitor) }
@@ -345,14 +348,32 @@ final class NavigationTests: XCTestCase {
         requestPhotoAccess(app)
         let count = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "共 ")).firstMatch
         XCTAssertTrue(count.waitForExistence(timeout: 10))
-        let initialCount = Int(count.label.split(separator: " ")[1])!
+        let initialCount = try XCTUnwrap(count.label.split(separator: " ").dropFirst().first.flatMap { Int($0) })
         screenshot("gallery-waiting-for-new-photo")
-        // The host harness adds a real synthetic photo only after the baseline is observed.
-        print("ANA_UI_READY_FOR_PHOTO_CHANGE")
-        // Hosted PhotoKit import/catalog work can outlive addmedia returning.
-        // Keep a bounded wait and require the actual new count and named tile.
+        XCTAssertEqual(app.state, .runningForeground)
+        XCTAssertEqual(PHPhotoLibrary.authorizationStatus(for: .addOnly), .authorized,
+            "The UI test runner needs Photos add access to write its fixture")
+        let filename = "layout-auto-refresh.png"
+        let size = CGSize(width: 64, height: 64)
+        let image = UIGraphicsImageRenderer(size: size).image { context in
+            context.cgContext.setFillColor(UIColor.systemPurple.cgColor)
+            context.cgContext.fill(CGRect(origin: .zero, size: size))
+        }
+        let data = try XCTUnwrap(image.pngData())
+        // The XCTest runner writes from a separate process while Ana remains active.
+        print("iOS live PhotoKit fixture write started")
+        try await PHPhotoLibrary.shared().performChanges {
+            let asset = PHAssetCreationRequest.forAsset()
+            asset.creationDate = Date()
+            let resource = PHAssetResourceCreationOptions()
+            resource.originalFilename = filename
+            resource.contentType = .png
+            asset.addResource(with: .photo, data: data, options: resource)
+        }
+        print("iOS live PhotoKit fixture committed")
+        XCTAssertEqual(app.state, .runningForeground)
         XCTAssertTrue(app.staticTexts["共 \(initialCount + 1) 项"].waitForExistence(timeout: 240), app.debugDescription)
-        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "media.tile.layout-auto-refresh.png").firstMatch.exists)
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "media.tile.\(filename)").firstMatch.exists)
         screenshot("gallery-auto-refreshed")
     }
 

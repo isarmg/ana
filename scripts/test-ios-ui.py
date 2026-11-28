@@ -1,65 +1,48 @@
 #!/usr/bin/env python3
-"""Run native UI tests and supply the external PhotoKit change they observe."""
-import os
-from concurrent.futures import ThreadPoolExecutor
+"""Run native UI tests with an add-only PhotoKit fixture writer."""
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
-import time
 
 
-# Reserve half of the existing 240s UI observer assertion for PhotoKit delivery
-# and gallery refresh. Import is attempted once; timeout still fails the suite.
-PHOTO_IMPORT_TIMEOUT = 120
+FIXTURE_RUNNER_ID = "org.sarmg.ana.uitests.xctrunner"
+
+
+def prepare_fixture_writer(simulator, runner):
+    info_path = runner / "Info.plist"
+    with info_path.open("rb") as stream:
+        info = plistlib.load(stream)
+    if info.get("CFBundleIdentifier") != FIXTURE_RUNNER_ID:
+        raise ValueError("The PhotoKit fixture writer must be the simulator UI test runner")
+    # Xcode generates the runner app separately from the embedded test bundle.
+    info["NSPhotoLibraryAddUsageDescription"] = "Adds one synthetic photo for the Ana gallery UI test."
+    with info_path.open("wb") as stream:
+        plistlib.dump(info, stream)
+    subprocess.run([
+        "codesign", "--force", "--sign", "-", "--timestamp=none", "--generate-entitlement-der",
+        "--preserve-metadata=identifier,entitlements,flags,requirements", str(runner),
+    ], check=True, timeout=120)
+    subprocess.run(["xcrun", "simctl", "install", simulator, str(runner)], check=True, timeout=120)
+    subprocess.run([
+        "xcrun", "simctl", "privacy", simulator, "grant", "photos-add", FIXTURE_RUNNER_ID,
+    ], check=True, timeout=120)
 
 
 def main():
     simulator, result_bundle = sys.argv[1:]
-    fixture_dir = Path(os.environ["RUNNER_TEMP"]) / "ana-layout-photos"
-    refreshed_photo = fixture_dir / "layout-auto-refresh.png"
+    derived_data = Path("clients/ios/DerivedData")
+    runner = derived_data / "Build/Products/Debug-iphonesimulator/AnaUITests-Runner.app"
+    prepare_fixture_writer(simulator, runner)
     command = [
         "xcodebuild", "-project", "clients/ios/Ana.xcodeproj",
         "-scheme", "Ana", "-sdk", "iphonesimulator",
         "-destination", f"id={simulator}",
-        "-derivedDataPath", "clients/ios/DerivedData",
+        "-derivedDataPath", str(derived_data),
         "-only-testing:AnaUITests", "-resultBundlePath", result_bundle,
         "-collect-test-diagnostics", "never", "-parallel-testing-enabled", "NO", "test-without-building",
     ]
-    return run_tests(command, simulator, refreshed_photo)
-
-
-def run_tests(command, simulator, refreshed_photo):
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, bufsize=1) as test, ThreadPoolExecutor(max_workers=1) as imports:
-        imported = None
-
-        def import_photo():
-            started = time.monotonic()
-            print("iOS live photo import started", flush=True)
-            try:
-                # Keep the live fixture newer than the initial gallery files.
-                os.utime(refreshed_photo)
-                subprocess.run(["xcrun", "simctl", "addmedia", simulator,
-                                str(refreshed_photo)], check=True, timeout=PHOTO_IMPORT_TIMEOUT)
-                print(f"iOS live photo import finished after {time.monotonic() - started:.3f}s", flush=True)
-            except BaseException:
-                print(f"iOS live photo import failed after {time.monotonic() - started:.3f}s", flush=True)
-                test.terminate()
-                raise
-
-        try:
-            for line in test.stdout:
-                print(line, end="", flush=True)
-                if line.strip() == "ANA_UI_READY_FOR_PHOTO_CHANGE" and imported is None:
-                    # Keep draining XCTest output while PhotoKit imports the fixture.
-                    imported = imports.submit(import_photo)
-            if imported is not None:
-                imported.result()
-            return test.wait()
-        except BaseException:
-            test.terminate()
-            test.wait()
-            raise
+    return subprocess.run(command).returncode
 
 
 if __name__ == "__main__":

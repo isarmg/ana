@@ -48,7 +48,7 @@ def wait(udid, status):
     if result['returncode'] != 0:
         raise subprocess.CalledProcessError(result['returncode'], ['xcrun', 'simctl', 'boot', udid])
     print(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'iOS bootstatus started', flush=True)
-    subprocess.run(['xcrun', 'simctl', 'bootstatus', udid, '-b'], check=True, timeout=360)
+    subprocess.run(['xcrun', 'simctl', 'bootstatus', udid, '-b'], check=True, timeout=540)
     print(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'iOS bootstatus finished', flush=True)
 
 

@@ -60,7 +60,7 @@ class SimulatorTests(unittest.TestCase):
         self.status_for()
         with patch.object(simulator.subprocess, 'run') as run:
             simulator.wait('same-device', self.status)
-        run.assert_called_once_with(['xcrun', 'simctl', 'bootstatus', 'same-device', '-b'], check=True, timeout=360)
+        run.assert_called_once_with(['xcrun', 'simctl', 'bootstatus', 'same-device', '-b'], check=True, timeout=540)
 
     def test_wait_timestamps_split_status_file_and_bootstatus_in_utc(self):
         self.status_for()
@@ -82,7 +82,7 @@ class SimulatorTests(unittest.TestCase):
     def test_bootstatus_error_or_timeout_is_not_masked_by_timestamp(self):
         self.status_for()
         for failure in (subprocess.CalledProcessError(9, ['bootstatus']),
-                        subprocess.TimeoutExpired('bootstatus', 360)):
+                        subprocess.TimeoutExpired('bootstatus', 540)):
             with self.subTest(failure=failure), redirect_stdout(io.StringIO()) as output, \
                  patch.object(simulator.subprocess, 'run', side_effect=failure):
                 with self.assertRaises(type(failure)) as error:

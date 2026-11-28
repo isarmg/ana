@@ -38,8 +38,6 @@ for index in range(1, 9):
     write_photo(f'layout-photo-{index}.png', colors[(index - 1) % len(colors)])
 for index in range(1, 302):
     (root / f'gallery-page-{index:03}.png').write_bytes((root / 'layout-photo-1.png').read_bytes())
-# The UI test harness imports this distinct photo after observing the seeded library.
-write_photo('layout-auto-refresh.png', (156, 87, 132))
 PY
 if ! xcrun simctl list devices booted -j | python3 -c 'import json,sys; target=sys.argv[1]; sys.exit(not any(d["udid"] == target for devices in json.load(sys.stdin)["devices"].values() for d in devices))' "$simulator_udid"; then
   timed_phase boot xcrun simctl boot "$simulator_udid"
