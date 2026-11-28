@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import urllib.error
 import zipfile
+from unittest.mock import patch
 
 import importlib.util
 
@@ -123,6 +124,33 @@ class AndroidRuntimeExportTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changed before inventory"):
                     self.producer.upstream_artifact(self.component, {**original, "sha256": "0" * 64},
                                                     [self.repository], self.download)
+
+    def test_media3_receipt_matches_exact_packaged_font_bytes(self):
+        producer = self.producer
+        font = b"reviewed Roboto subset fixture"
+        font_sha = hashlib.sha256(font).hexdigest()
+        source = archive(producer.MEDIA3_FONT_ENTRY, font)
+        with tempfile.TemporaryDirectory() as temporary, patch.object(producer, "MEDIA3_FONT_SHA256", font_sha):
+            stage = Path(temporary).resolve()
+            apk = stage / "ana.apk"
+            packaged_entry = "res/a.ttf"
+            apk.write_bytes(archive(packaged_entry, font))
+            notice = b"Reviewed publisher license fixture"
+            license_path = "LICENSE.txt"
+            (stage / license_path).write_bytes(notice)
+            licenses = [{"name": "Apache-2.0", "path": license_path, "sha256": hashlib.sha256(notice).hexdigest()}]
+
+            receipt = producer.media3_font_receipt(source, licenses, [apk])
+            self.assertEqual(receipt["files"], [{"path": apk.name, "archive_entry": packaged_entry, "sha256": font_sha}])
+            self.assertEqual(receipt["licenses"], licenses)
+            self.assertEqual(receipt["source"], {"url": producer.MEDIA3_FONT_SOURCE, "sha256": font_sha})
+            self.assertEqual(receipt["dependencies"], ["pkg:maven/androidx.media3/media3-ui@1.9.2"])
+
+            changed = font.replace(b"reviewed", b"modified")
+            apk.write_bytes(archive(packaged_entry, changed))
+            self.assertIsNone(producer.media3_font_receipt(source, licenses, [apk]))
+            with self.assertRaisesRegex(ValueError, "font differs from its reviewed source"):
+                producer.media3_font_receipt(archive(producer.MEDIA3_FONT_ENTRY, changed), licenses, [apk])
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ def verify(export):
                               object_pairs_hook=unique)
         stage = root / "stage"
         stage.mkdir()
-        bom = producer.produce(document, stage, "ana", version, revision)
+        bom, _ = producer.produce(document, stage, "ana", version, revision)
         components = json.loads(bom.read_text())["components"]
         print(f"Verified {len(components)} actual Android release runtime components, "
               "their original upstream bytes, and upstream license texts")

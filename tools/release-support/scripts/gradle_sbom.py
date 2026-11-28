@@ -13,13 +13,18 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
-from release_sbom import bounded
+from release_sbom import FONT_SUFFIXES, bounded
 
 MAX_ARTIFACT=128*1024*1024
 MAX_DOCUMENT=2*1024*1024
 MAX_COMPONENTS=2048
 MAX_PARENT_DEPTH=16
 MAX_GRAPH_BYTES=512*1024*1024
+MEDIA3_FONT_ARTIFACT='media3-ui-1.9.2.aar'
+MEDIA3_FONT_ENTRY='res/font/roboto_medium_numbers.ttf'
+MEDIA3_FONT_SHA256='acbf6c59d8c5765ffa9af2a839249e2800e0b107aad4045cf5c070765fa29322'
+MEDIA3_FONT_SOURCE=('https://raw.githubusercontent.com/androidx/media/1.9.2/'
+                    'libraries/ui/src/main/'+MEDIA3_FONT_ENTRY)
 
 
 def checksum(value):
@@ -189,7 +194,32 @@ def archive_notices(raw,charge=lambda size:None):
     return result
 
 
-def produce(export,stage,product,version,revision,*,download=fetch):
+def media3_font_receipt(raw, licenses, packages):
+    # This reviewed Roboto subset is a resource in the Media3 UI AAR, outside
+    # the DEX entries bound to the Android runtime graph.
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entry = archive.getinfo(MEDIA3_FONT_ENTRY)
+        if (entry.file_size > MAX_DOCUMENT or stat.S_ISLNK(entry.external_attr >> 16)
+                or checksum(archive.read(entry)) != MEDIA3_FONT_SHA256):
+            raise ValueError('Media3 Roboto font differs from its reviewed source')
+    bindings = []
+    for path in packages:
+        with zipfile.ZipFile(path) as archive:
+            for item in archive.infolist():
+                if (Path(item.filename).suffix.lower() in FONT_SUFFIXES and item.file_size == entry.file_size
+                        and not stat.S_ISLNK(item.external_attr >> 16)
+                        and checksum(archive.read(item)) == MEDIA3_FONT_SHA256):
+                    bindings.append({'path': path.name, 'archive_entry': item.filename, 'sha256': MEDIA3_FONT_SHA256})
+    if not bindings:
+        return None
+    source = {'url': MEDIA3_FONT_SOURCE, 'sha256': MEDIA3_FONT_SHA256}
+    return {'ref': 'urn:font:roboto-medium-numbers:' + MEDIA3_FONT_SHA256,
+            'type': 'data', 'name': 'Roboto Medium numbers', 'version': '2.137',
+            'source': source, 'licenses': licenses, 'delivery': 'embedded', 'files': bindings,
+            'dependencies': ['pkg:maven/androidx.media3/media3-ui@1.9.2']}
+
+
+def produce(export,stage,product,version,revision,*,packages=(),download=fetch):
     actual_download=download;total=0;deadline=time.monotonic()+1200
     def charge(size):
         nonlocal total
@@ -225,7 +255,7 @@ def produce(export,stage,product,version,revision,*,download=fetch):
     stage=Path(stage).resolve(strict=True)
     share=stage/'share';share.mkdir(parents=True,exist_ok=True)
     licenses=share/'android-licenses';licenses.mkdir(exist_ok=True)
-    components=[];refs={}
+    components=[];refs={};embedded=[]
     for identity,item in sorted(resolved.items()):
         if not item['artifacts']:raise ValueError('runtime component has no resolved build artifact')
         ref='pkg:maven/'+item['group']+'/'+item['name']+'@'+item['version']
@@ -237,15 +267,23 @@ def produce(export,stage,product,version,revision,*,download=fetch):
             origin.append({'url':url,'sha256':artifact['sha256'],'filename':artifact['filename']})
             declared,sources=pom_license(item['group'],item['name'],item['version'],repository,download)
             pom_sources.extend(sources)
+            artifact_licenses=[]
             for number,(label,location) in enumerate(declared):
                 value=download(location,MAX_DOCUMENT)
                 if not value.strip():raise ValueError('upstream runtime license text is empty')
                 destination=folder/('artifact-'+str(index)+'-license-'+str(number)+'.txt')
                 destination.write_bytes(value)
+                path=destination.relative_to(stage).as_posix()
+                digest=checksum(value)
+                artifact_licenses.append({'name':label,'path':path,'sha256':digest})
                 license_records.append({'license':{'name':label,'properties':[
-                    {'name':'license-file','value':destination.relative_to(stage).as_posix()},
-                    {'name':'license-sha256','value':checksum(value)},
+                    {'name':'license-file','value':path},
+                    {'name':'license-sha256','value':digest},
                     {'name':'license-source','value':location}]}})
+            if (packages and identity=='androidx.media3:media3-ui:1.9.2'
+                    and artifact['filename']==MEDIA3_FONT_ARTIFACT):
+                font=media3_font_receipt(raw,artifact_licenses,packages)
+                if font is not None:embedded.append(font)
             for number,(name,value) in enumerate(archive_notices(raw,charge)):
                 destination=folder/('artifact-'+str(index)+'-notice-'+str(number)+'.txt')
                 destination.write_bytes(value)
@@ -266,7 +304,7 @@ def produce(export,stage,product,version,revision,*,download=fetch):
             *[{'ref':refs[key],'dependsOn':sorted(refs[child] for child in item['dependencies'])} for key,item in sorted(resolved.items())]]}
     destination=share/'android-runtime-sbom.cdx.json'
     destination.write_text(json.dumps(bom,sort_keys=True,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
-    return destination
+    return destination, embedded
 
 
 def main():

@@ -67,23 +67,25 @@ def package(artifacts,output,platform,gradle_export=None):
     if not output.is_absolute() or output.exists():raise ValueError('mobile inventory output must be a new absolute directory')
     if platform=='android' and gradle_export is None:raise ValueError('Android requires the actual release runtime resolution export')
     output.mkdir(mode=0o755,parents=True)
-    native=[];managed=[]
+    native=[];managed=[];packages=[]
     for source in artifacts:
         source=Path(source)
         if source.is_symlink() or not source.is_file() or (output/source.name).exists():
             raise ValueError('mobile package source must be a unique physical file')
         destination=output/source.name;shutil.copyfile(source,destination)
+        packages.append(destination)
         current_native,current_managed=bindings(destination,platform)
         native.extend(current_native);managed.extend(current_managed)
-    graphs=[]
+    graphs=[];components=[]
     if platform=='android':
         with module.exported_release_tools(revision, environment):
             import gradle_sbom as producer
-            bom=producer.produce(json.loads(Path(gradle_export).read_text(encoding='utf-8')),output,product,version,revision)
+            bom,components=producer.produce(json.loads(Path(gradle_export).read_text(encoding='utf-8')),
+                output,product,version,revision,packages=packages)
         graphs.append({'bom':str(bom),'files':managed})
     module.generate(output,product=product,version=version,revision=revision,target=target,
         root_name=root_name,runtime_files=native,manifest_relative='crates/mobile-ffi/Cargo.toml',
-        additional_runtime_graphs=graphs)
+        components=components,additional_runtime_graphs=graphs)
     # The final package and every sidecar byte are fixed before the separate
     # release SHA256 inventory; native platform signatures already belong to
     # the selected signed or explicitly unsigned input artifact.
