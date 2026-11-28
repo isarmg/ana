@@ -77,7 +77,7 @@ class SliceTests(unittest.TestCase):
 
 
 class SeedTimingTests(unittest.TestCase):
-    def run_seed(self, fail='', mode=None):
+    def run_seed(self, fail='', mode=None, fail_reset=''):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'bin').mkdir()
@@ -95,11 +95,13 @@ if args[:4] == ['simctl', 'list', 'devices', 'booted']:
     print(json.dumps({'devices': {'test': [{'udid': 'test-device'}]}}))
 if args[:2] == ['simctl', 'addmedia'] and any('gallery-page-' in arg for arg in args):
     sys.exit(7 if os.environ['FAIL_IMPORT'] else 0)
+if args[:2] == ['simctl', 'privacy'] and os.environ['FAIL_RESET']:
+    sys.exit(9)
 ''')
             command.chmod(0o755)
             log = root / 'calls'
             env = dict(os.environ, PATH=str(root / 'bin') + os.pathsep + os.environ['PATH'],
-                       RUNNER_TEMP=str(root), PROBE_LOG=str(log), FAIL_IMPORT=fail)
+                       RUNNER_TEMP=str(root), PROBE_LOG=str(log), FAIL_IMPORT=fail, FAIL_RESET=fail_reset)
             result = subprocess.run(['bash', str(ROOT / 'scripts/seed-ios-ui.sh'), 'test-device'] + ([mode] if mode else []),
                                     cwd=root, env=env, capture_output=True, text=True, timeout=15)
             import json
@@ -130,12 +132,13 @@ if args[:2] == ['simctl', 'addmedia'] and any('gallery-page-' in arg for arg in 
         self.assertFalse(any(call[:2] == ['simctl', 'privacy'] for call in calls))
 
     def test_reset_mode_never_imports_or_boots(self):
-        result, calls = self.run_seed(mode='reset')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, [
-            ['simctl', 'get_app_container', 'test-device', 'org.sarmg.ana', 'app'],
-            ['simctl', 'privacy', 'test-device', 'reset', 'photos', 'org.sarmg.ana']])
-        self.assertNotIn('generate-photos', result.stdout)
+        for failure, exit_code in [('', 0), ('yes', 9)]:
+            with self.subTest(exit_code=exit_code):
+                result, calls = self.run_seed(mode='reset', fail_reset=failure)
+                self.assertEqual(result.returncode, exit_code, result.stderr)
+                self.assertEqual(calls, [['simctl', 'privacy', 'test-device', 'reset', 'photos']])
+                self.assertIn(f'exit {exit_code}', result.stdout)
+                self.assertNotIn('generate-photos', result.stdout)
 
     def test_unknown_mode_fails_before_simulator_access(self):
         result, calls = self.run_seed(mode='invalid')
