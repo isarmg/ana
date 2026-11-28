@@ -1,6 +1,7 @@
 package org.sarmg.ana
 
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.Modifier
@@ -22,6 +23,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.nio.file.Files
 import java.time.LocalDate
 import java.time.ZoneOffset
 import java.util.UUID
@@ -248,14 +250,28 @@ class CloudGalleryInstrumentedTest {
         }.build()
         val profile = deviceProfileKey("https://backup.example.test", UUID.randomUUID().toString())
         val api = BackupApi("https://backup.example.test", "fixture-token", client)
-        fun page() = GalleryCache.page(context, profile, api, "page-2",
+        // Keep this simulated account's native database out of the real app data root.
+        val root = Files.createTempDirectory(context.cacheDir.toPath(), "cloud-page-").toFile()
+        val isolated = object : ContextWrapper(context) {
+            override fun getDataDir(): File = root
+        }
+        fun page() = GalleryCache.page(isolated, profile, api, "page-2",
             trash = false, favorite = false, album = null, filters = CloudFilters())
 
-        assertFalse(page().cached)
-        repeat(2) {
-            val cached = page()
-            assertTrue(cached.cached)
-            assertNull(cached.nextCursor)
+        try {
+            val handle = TransferStore.open(isolated, profile).handle
+            try {
+                assertFalse(page().cached)
+                repeat(2) {
+                    val cached = page()
+                    assertTrue(cached.cached)
+                    assertNull(cached.nextCursor)
+                }
+            } finally {
+                NativeBridgeV1.close(handle)
+            }
+        } finally {
+            root.deleteRecursively()
         }
     }
 
