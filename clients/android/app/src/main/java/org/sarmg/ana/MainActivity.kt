@@ -126,7 +126,7 @@ internal fun AppNavigation(context: Context, config: SecureConfig, onConfigRetry
 @Composable
 internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () -> Unit, onLoggedOut: () -> Unit,
     onConfigFailure: (String) -> Unit, onConfigRetry: () -> Unit) {
-    val loaded = readConfiguration { config.settingsSnapshot() }
+    val loaded = remember(config) { readConfiguration { config.settingsSnapshot() } }
     val snapshot = loaded.getOrNull()
     if (snapshot == null) {
         val message = loaded.exceptionOrNull()?.message ?: "本地配置不可用，原数据已保留"
@@ -134,44 +134,29 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
         ConfigurationUnavailableScreen(message, onConfigRetry)
         return
     }
-    val preferences = snapshot.preferences
+    var preferences by remember(snapshot) { mutableStateOf(snapshot.preferences) }
     val scope = rememberCoroutineScope()
-    var auto by remember { mutableStateOf(preferences.auto) }
-    var wifi by remember { mutableStateOf(preferences.wifi) }
-    var charging by remember { mutableStateOf(preferences.charging) }
-    var photos by remember { mutableStateOf(preferences.photos) }
-    var videos by remember { mutableStateOf(preferences.videos) }
-    var camera by remember { mutableStateOf(preferences.camera) }
     var albums by remember { mutableStateOf<List<DeviceAlbum>>(emptyList()) }
-    var selected by remember { mutableStateOf(preferences.albums) }
     var notice by remember { mutableStateOf("") }
     var logoutPending by remember { mutableStateOf(false) }
     var albumsExpanded by remember { mutableStateOf(false) }
     var cacheLimit by remember { mutableIntStateOf(RemoteImageCache.limit(context)) }
     fun loadAlbums() { scope.launch { albums = withContext(Dispatchers.IO) { if (LocalCatalog.hasAccess(context)) runCatching { DeviceAlbums.list(context) }.getOrDefault(emptyList()) else emptyList() } } }
-    fun applyPreferences() {
+    fun applyPreferences(updated: SecureConfig.BackupPreferences) {
         try {
-            val networkChanged = wifi != preferences.wifi || charging != preferences.charging
-            config.saveBackupPreferences(auto, wifi, charging, photos, videos, camera, selected)
-            if (networkChanged) BackupScheduler.stopCurrent(context, config)
-            BackupScheduler.syncAutomatic(context, config)
+            val constraintsChanged = updated.wifi != preferences.wifi || updated.charging != preferences.charging
+            config.saveBackupPreferences(snapshot.connection, updated)
+            preferences = updated
+            BackupScheduler.syncAutomatic(context, snapshot.copy(preferences = updated), restart = constraintsChanged)
             notice = when {
-                auto && !photos && !videos -> "自动备份已开启，请至少选择一种媒体类型"
-                auto && !camera && selected.isEmpty() -> "自动备份已开启，请选择自动备份相册"
+                updated.auto && !updated.photos && !updated.videos -> "自动备份已开启，请至少选择一种媒体类型"
+                updated.auto && !updated.camera && updated.albums.isEmpty() -> "自动备份已开启，请选择自动备份相册"
                 else -> "备份偏好已生效"
             }
         } catch (failure: ConfigStorageException) {
             onConfigFailure(failure.message ?: "备份偏好保存结果无法确认，请重新读取实际状态")
         } catch (failure: Exception) {
             notice = failure.message ?: "备份偏好保存或应用失败，请重新读取实际状态"
-            try {
-                val actual = config.settingsSnapshot().preferences
-                auto = actual.auto; wifi = actual.wifi; charging = actual.charging
-                photos = actual.photos; videos = actual.videos; camera = actual.camera
-                selected = actual.albums
-            } catch (storageFailure: ConfigStorageException) {
-                onConfigFailure(storageFailure.message ?: "无法重新读取实际设置")
-            }
         }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -180,7 +165,6 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(Unit) { loadAlbums() }
     LazyColumn(Modifier.fillMaxSize().background(settingsBackgroundColor()).testTag("settings.list"),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(24.dp)) {
@@ -233,11 +217,11 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
         }
         item {
             SettingsGroup("备份偏好") {
-                SettingToggle("自动备份", auto) { auto = it; applyPreferences() }; SettingsDivider()
-                SettingToggle("仅 Wi-Fi 上传", wifi) { wifi = it; applyPreferences() }; SettingsDivider()
-                SettingToggle("后台仅充电时运行", charging) { charging = it; applyPreferences() }; SettingsDivider()
-                SettingToggle("自动备份照片", photos) { photos = it; applyPreferences() }; SettingsDivider()
-                SettingToggle("自动备份视频", videos) { videos = it; applyPreferences() }
+                SettingToggle("自动备份", preferences.auto) { applyPreferences(preferences.copy(auto = it)) }; SettingsDivider()
+                SettingToggle("仅 Wi-Fi 上传", preferences.wifi) { applyPreferences(preferences.copy(wifi = it)) }; SettingsDivider()
+                SettingToggle("后台仅充电时运行", preferences.charging) { applyPreferences(preferences.copy(charging = it)) }; SettingsDivider()
+                SettingToggle("自动备份照片", preferences.photos) { applyPreferences(preferences.copy(photos = it)) }; SettingsDivider()
+                SettingToggle("自动备份视频", preferences.videos) { applyPreferences(preferences.copy(videos = it)) }
             }
         }
         item {
@@ -250,11 +234,12 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
                 if (albumsExpanded) {
                     SettingsDivider()
                     SettingsAction("选择可访问的相册") { loadAlbums() }; SettingsDivider()
-                    SettingToggle("仅相机目录", camera) { camera = it; applyPreferences() }
-                    if (!camera) albums.forEach { album ->
+                    SettingToggle("仅相机目录", preferences.camera) { applyPreferences(preferences.copy(camera = it)) }
+                    if (!preferences.camera) albums.forEach { album ->
                         SettingsDivider()
-                        SettingToggle("${album.name}（${album.count} 项）", album.id in selected) { enabled ->
-                            selected = if (enabled) selected + album.id else selected - album.id; applyPreferences()
+                        SettingToggle("${album.name}（${album.count} 项）", album.id in preferences.albums) { enabled ->
+                            val selected = if (enabled) preferences.albums + album.id else preferences.albums - album.id
+                            applyPreferences(preferences.copy(albums = selected))
                         }
                     }
                 }

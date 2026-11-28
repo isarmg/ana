@@ -13,6 +13,34 @@ struct DownloadTransfer: Identifiable {
     var isCompleted: Bool { phase == "已保存到手机" }
 }
 
+struct BackupPreferences: Equatable {
+    var autoBackup = false
+    var wifiOnly = true
+    var chargingOnly = false
+    var backupPhotos = true
+    var backupVideos = true
+    var selectedAlbumIds: Set<String> = []
+
+    var hasMediaTypes: Bool { backupPhotos || backupVideos }
+
+    static func load(profile: String) -> Self {
+        let values = MobileContractV1.preferences.dictionary(forKey: storageKey(profile: profile)) ?? [:]
+        return Self(autoBackup: values["auto_backup"] as? Bool ?? false,
+            wifiOnly: values["wifi_only"] as? Bool ?? true, chargingOnly: values["charging_only"] as? Bool ?? false,
+            backupPhotos: values["backup_photos"] as? Bool ?? true, backupVideos: values["backup_videos"] as? Bool ?? true,
+            selectedAlbumIds: Set(values["selected_album_ids"] as? [String] ?? []))
+    }
+
+    fileprivate func save(profile: String) {
+        MobileContractV1.preferences.set([
+            "auto_backup": autoBackup, "wifi_only": wifiOnly, "charging_only": chargingOnly,
+            "backup_photos": backupPhotos, "backup_videos": backupVideos, "selected_album_ids": selectedAlbumIds.sorted()
+        ] as [String: Any], forKey: Self.storageKey(profile: profile))
+    }
+
+    private static func storageKey(profile: String) -> String { "account-backup-settings-v1.\(profile)" }
+}
+
 @MainActor
 final class BackupCoordinator: ObservableObject {
     static let shared = BackupCoordinator()
@@ -24,25 +52,8 @@ final class BackupCoordinator: ObservableObject {
 
     @Published var status = "请配置备份账户，或选择要备份的媒体"
     @Published var running = false
-    @Published var autoBackup = false {
-        didSet { if oldValue != autoBackup { saveSettings() } }
-    }
-    @Published var wifiOnly = true {
-        didSet { if oldValue != wifiOnly { saveSettings() } }
-    }
-    @Published var chargingOnly = false {
-        didSet { if oldValue != chargingOnly { saveSettings() } }
-    }
-    @Published var backupPhotos = true {
-        didSet { if oldValue != backupPhotos { saveSettings() } }
-    }
-    @Published var backupVideos = true {
-        didSet { if oldValue != backupVideos { saveSettings() } }
-    }
+    @Published private(set) var backupPreferences: BackupPreferences
     @Published var albums: [PhotoAlbum] = []
-    @Published var selectedAlbumIds: Set<String> = [] {
-        didSet { if oldValue != selectedAlbumIds { saveSettings() } }
-    }
     @Published var remoteAssets: [RemoteAsset] = []
     @Published var showingTrash = false
     @Published var remoteTags: [RemoteTag] = []
@@ -61,12 +72,11 @@ final class BackupCoordinator: ObservableObject {
     @Published var nextCursor: String?
     @Published var downloads: [DownloadTransfer] = []
     @Published var batches: [TransferBatch] = []
-    @Published var automaticUploads: [UploadPhoto] = []
     @Published var uploadPhotos: [UploadPhoto] = []
     @Published var uploadProgress: [String: Double] = [:]
     @Published var uploadRate = TransferRate()
     @Published var downloadRate = TransferRate()
-    @Published var library: RemoteLibrary?
+    @Published private(set) var library: RemoteLibrary?
     private var libraryGeneration = 0
     private var seenCursors = Set<String>()
     private var uploader: BackgroundUploader?
@@ -75,37 +85,16 @@ final class BackupCoordinator: ObservableObject {
     private var downloadTask: Task<Void, Never>?
     private var stores: [String: TransferStore] = [:]
     private var credentialGeneration = 0
-    private var boundLibrary: RemoteLibrary?
     private var activeUploadJobID: String?
     private var activeDownloadID: UUID?
-    private var loadingSettings = false
 
     init(accounts: AccountState = .load()) {
         self.accounts = accounts
-        restoreSettings()
-    }
-
-    private var settingsKey: String { "account-backup-settings-v1.\(profile)" }
-
-    private func storedSettings() -> [String: Any] {
-        MobileContractV1.preferences.dictionary(forKey: settingsKey) ?? [:]
-    }
-
-    private func restoreSettings() {
-        let settings = storedSettings()
-        loadingSettings = true
-        autoBackup = settings["auto_backup"] as? Bool ?? false
-        wifiOnly = settings["wifi_only"] as? Bool ?? true
-        chargingOnly = settings["charging_only"] as? Bool ?? false
-        backupPhotos = settings["backup_photos"] as? Bool ?? true
-        backupVideos = settings["backup_videos"] as? Bool ?? true
-        selectedAlbumIds = Set(settings["selected_album_ids"] as? [String] ?? [])
-        loadingSettings = false
+        self.backupPreferences = BackupPreferences.load(profile: accounts.profile)
     }
 
     private func credentialsChanged() {
         credentialGeneration += 1
-        boundLibrary = nil
         galleryRefreshPending = false
         libraryGeneration += 1
         uploader?.cancel(); uploader = nil
@@ -114,7 +103,7 @@ final class BackupCoordinator: ObservableObject {
         uploadProgress = [:]; activeUploadJobID = nil
         activeDownloadID = nil; uploadRate.reset(); downloadRate.reset()
         uploadPhotos = []
-        downloads = []; library = nil; remoteAssets = []; remoteAlbums = []; remoteTags = []; duplicateGroups = []; selectedRemoteAlbum = nil; nextCursor = nil; batches = []; automaticUploads = []; libraryLoading = false; libraryError = nil
+        downloads = []; library = nil; remoteAssets = []; remoteAlbums = []; remoteTags = []; duplicateGroups = []; selectedRemoteAlbum = nil; nextCursor = nil; batches = []; libraryLoading = false; libraryError = nil
         showingTrash = false; favoritesOnly = false; cloudFilters = CloudFilters(); remoteDevices = []; seenCursors = []
     }
     func stopTransfers() { uploader?.cancel(); uploader = nil }
@@ -124,33 +113,26 @@ final class BackupCoordinator: ObservableObject {
         stores[profile] = value
         return value
     }
-    func saveSettings() {
-        guard !loadingSettings else { return }
-        let previousWifiOnly = storedSettings()["wifi_only"] as? Bool ?? true
-        MobileContractV1.preferences.set([
-            "auto_backup": autoBackup, "wifi_only": wifiOnly, "charging_only": chargingOnly,
-            "backup_photos": backupPhotos, "backup_videos": backupVideos, "selected_album_ids": selectedAlbumIds.sorted()
-        ] as [String: Any], forKey: settingsKey)
-        if previousWifiOnly != wifiOnly { stopTransfers() }
-        if autoBackup && selectedAlbumIds.isEmpty {
+    func updateBackupPreferences(_ updated: BackupPreferences) {
+        let previous = backupPreferences
+        guard previous != updated else { return }
+        updated.save(profile: profile)
+        backupPreferences = updated
+        if previous.wifiOnly != updated.wifiOnly { stopTransfers() }
+        if updated.autoBackup && updated.selectedAlbumIds.isEmpty {
             status = "自动备份已开启，请选择自动备份相册"
-        } else if autoBackup && !backupPhotos && !backupVideos {
+        } else if updated.autoBackup && !updated.hasMediaTypes {
             status = "自动备份已开启，请至少选择一种媒体类型"
         } else {
             status = "备份偏好已生效"
         }
-        if autoBackup && isLoggedIn && !selectedAlbumIds.isEmpty && (backupPhotos || backupVideos) {
-            scheduleBackgroundRun()
-        } else {
-            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: MobileContractV1.processingTask)
-        }
+        scheduleBackgroundRun()
     }
 
     func applyAccountState(_ updated: AccountState) {
         credentialsChanged()
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: MobileContractV1.processingTask)
         accounts = updated
-        restoreSettings()
+        backupPreferences = BackupPreferences.load(profile: updated.profile)
         scheduleBackgroundRun()
     }
 
@@ -195,9 +177,7 @@ final class BackupCoordinator: ObservableObject {
         try updated.save()
         applyAccountState(updated)
         stores[target.profile] = target.store
-        let connection = RemoteLibrary(serverURL: credentials.server, token: response.bearerToken)
-        boundLibrary = connection
-        library = connection
+        library = RemoteLibrary(serverURL: credentials.server, token: response.bearerToken)
         status = "账户已登录"
         if previousSession?.bearerToken != response.bearerToken { revoke(previousSession) }
     }
@@ -209,14 +189,17 @@ final class BackupCoordinator: ObservableObject {
         albums = PhotoScanner().albums()
     }
     func setAlbum(_ id: String, enabled: Bool) {
-        if enabled { selectedAlbumIds.insert(id) } else { selectedAlbumIds.remove(id) }
+        var updated = backupPreferences
+        if enabled { updated.selectedAlbumIds.insert(id) } else { updated.selectedAlbumIds.remove(id) }
+        updateBackupPreferences(updated)
     }
     func refreshTransfers() {
         do {
             let cache = try store()
-            batches = try cache.batches()
-            automaticUploads = try cache.automaticUploads()
-            uploadPhotos = automaticUploads + UploadPhoto.photos(in: batches)
+            let batches = try cache.batches()
+            let photos = try cache.automaticUploads() + UploadPhoto.photos(in: batches)
+            self.batches = batches
+            uploadPhotos = photos
         }
         catch { status = error.localizedDescription }
     }
@@ -265,13 +248,13 @@ final class BackupCoordinator: ObservableObject {
         libraryLoading = true
         defer { if generation == libraryGeneration { libraryLoading = false } }
         do {
-            let connection = try await remoteLibrary()
+            let connection = try remoteLibrary()
             let page = try await connection.loadTimelinePage(cursor: cursor, trashed: trash, favorite: favorite, albumId: album, filters: filters, store: cacheStore)
             guard identity == profile, generation == libraryGeneration else { return }
             if let next = page.nextCursor, !seenCursors.insert(next).inserted { throw RemoteLibraryError.invalidCursor }
             var ids = Set(remoteAssets.map(\.id))
             remoteAssets.append(contentsOf: page.items.filter { ids.insert($0.id).inserted })
-            nextCursor = page.nextCursor; library = connection; libraryError = nil
+            nextCursor = page.nextCursor; libraryError = nil
             status = "\(page.cached ? "离线缓存 · " : "")已加载 \(remoteAssets.count) 项云端媒体"
             if first { Task {
                 let albums = try? await connection.albums()
@@ -338,11 +321,14 @@ final class BackupCoordinator: ObservableObject {
         }
         guard added > 0 else { return }
         status = "已加入下载：\(added) 项"
-        if downloadTask == nil { downloadTask = Task { await drainDownloads() } }
+        if downloadTask == nil {
+            let profile = self.profile
+            let generation = credentialGeneration
+            downloadTask = Task { await drainDownloads(for: profile, generation: generation) }
+        }
     }
-    private func drainDownloads() async {
-        let identity = profile
-        let generation = credentialGeneration
+    private func drainDownloads(for identity: String, generation: Int) async {
+        guard !Task.isCancelled, identity == profile, generation == credentialGeneration else { return }
         func checkCurrent() throws {
             try Task.checkCancellation()
             guard identity == profile, generation == credentialGeneration else { throw CancellationError() }
@@ -360,7 +346,7 @@ final class BackupCoordinator: ObservableObject {
             let authorization = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             try checkCurrent()
             guard authorization == .authorized || authorization == .limited else { throw CoordinatorFailure.message("需要保存到相册的权限") }
-            let connection = try await remoteLibrary()
+            let connection = try remoteLibrary()
             try checkCurrent()
             while !downloadQueue.isEmpty {
                 try checkCurrent()
@@ -409,7 +395,7 @@ final class BackupCoordinator: ObservableObject {
     private func updateGallery(_ operation: (RemoteLibrary) async throws -> Void) async -> Bool {
         let identity = gallerySyncIdentity
         do {
-            let connection = try await remoteLibrary()
+            let connection = try remoteLibrary()
             guard identity == gallerySyncIdentity else { return false }
             try await operation(connection)
             guard !Task.isCancelled, identity == gallerySyncIdentity else { return false }
@@ -489,10 +475,10 @@ final class BackupCoordinator: ObservableObject {
         }
         do {
             let store = try store()
-            let connection = try await remoteLibrary()
+            let connection = try remoteLibrary()
             guard identity == profile, generation == credentialGeneration else { throw CancellationError() }
             let upload = uploader ?? BackgroundUploader(client: store.client, serverURL: connection.serverURL, token: connection.token,
-                profile: identity, wifiOnly: wifiOnly)
+                profile: identity, wifiOnly: backupPreferences.wifiOnly)
             uploader = upload
             var processed = 0
             func checkCurrent() throws {
@@ -556,17 +542,16 @@ final class BackupCoordinator: ObservableObject {
             }
             try await drain()
             try await Self.preparePendingUploads(store: store, checkCurrent: checkCurrent, drain: drain)
-            if automatic && autoBackup {
+            let preferences = backupPreferences
+            if automatic && preferences.autoBackup {
                 try checkCurrent()
                 let access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
                 guard access == .authorized || access == .limited else { throw CoordinatorFailure.message("自动扫描需要重新授权访问") }
-                let selected = selectedAlbumIds
+                let selected = preferences.selectedAlbumIds
                 guard !selected.isEmpty else { throw CoordinatorFailure.message("请在设置中选择自动备份相册") }
-                let includePhotos = backupPhotos
-                let includeVideos = backupVideos
-                guard includePhotos || includeVideos else { throw CoordinatorFailure.message("请在设置中选择自动备份媒体类型") }
+                guard preferences.hasMediaTypes else { throw CoordinatorFailure.message("请在设置中选择自动备份媒体类型") }
                 let scan = try await PhotoScanner().scan(store: store, selectedAlbumIds: selected,
-                    includePhotos: includePhotos, includeVideos: includeVideos, drain: drain)
+                    includePhotos: preferences.backupPhotos, includeVideos: preferences.backupVideos, drain: drain)
                 for (id, album) in scan.albums {
                     try checkCurrent()
                     try await upload.syncAlbum(id: id, name: album.name, assetIds: album.assetIds,
@@ -594,16 +579,19 @@ final class BackupCoordinator: ObservableObject {
         return false
     }
     private func scheduleBackgroundRun() {
-        guard autoBackup, isLoggedIn, !selectedAlbumIds.isEmpty, backupPhotos || backupVideos else { return }
-        let request = BGProcessingTaskRequest(identifier: MobileContractV1.processingTask)
+        let scheduler = BGTaskScheduler.shared
+        let identifier = MobileContractV1.processingTask
+        scheduler.cancel(taskRequestWithIdentifier: identifier)
+        let preferences = backupPreferences
+        guard preferences.autoBackup, isLoggedIn, !preferences.selectedAlbumIds.isEmpty, preferences.hasMediaTypes else { return }
+        let request = BGProcessingTaskRequest(identifier: identifier)
         request.requiresNetworkConnectivity = true
-        request.requiresExternalPower = chargingOnly
+        request.requiresExternalPower = preferences.chargingOnly
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: MobileContractV1.processingTask)
-        try? BGTaskScheduler.shared.submit(request)
+        try? scheduler.submit(request)
     }
-    func remoteLibrary() async throws -> RemoteLibrary {
-        if let boundLibrary { return boundLibrary }
+    private func remoteLibrary() throws -> RemoteLibrary {
+        if let library { return library }
         guard let session = accounts.active, let base = try? AccountLogin.serverURL(session.device.server),
             !session.bearerToken.isEmpty else {
             throw CoordinatorFailure.message("请先使用有效的 HTTPS 服务器、用户名和密码登录")
@@ -611,7 +599,7 @@ final class BackupCoordinator: ObservableObject {
         try store().client.transfer(["op": "bind", "server": session.device.server,
             "account_id": session.device.accountId.uuidString, "device_id": session.device.deviceId.uuidString])
         let connection = RemoteLibrary(serverURL: base, token: session.bearerToken)
-        boundLibrary = connection
+        library = connection
         return connection
     }
 }

@@ -61,27 +61,22 @@ final class AccountLoginTests: XCTestCase {
         state.signIn(AccountSession(device: first, bearerToken: "first-token"))
         let coordinator = BackupCoordinator(accounts: state)
         coordinator.setAlbum("first-album", enabled: true)
-        coordinator.wifiOnly = false
-        coordinator.chargingOnly = true
-        coordinator.backupPhotos = false
-        coordinator.backupVideos = false
+        var edited = coordinator.backupPreferences
+        edited.wifiOnly = false
+        edited.chargingOnly = true
+        edited.backupPhotos = false
+        edited.backupVideos = false
+        coordinator.updateBackupPreferences(edited)
         let restored = BackupCoordinator(accounts: state)
-        XCTAssertEqual(restored.selectedAlbumIds, coordinator.selectedAlbumIds)
-        XCTAssertEqual(restored.wifiOnly, coordinator.wifiOnly)
-        XCTAssertEqual(restored.chargingOnly, coordinator.chargingOnly)
-        XCTAssertEqual(restored.backupPhotos, coordinator.backupPhotos)
-        XCTAssertEqual(restored.backupVideos, coordinator.backupVideos)
+        XCTAssertEqual(restored.backupPreferences, edited)
         XCTAssertEqual(coordinator.status, "备份偏好已生效")
 
         state.signIn(AccountSession(device: second, bearerToken: "second-token"))
         coordinator.applyAccountState(state)
-        XCTAssertFalse(coordinator.autoBackup)
-        XCTAssertTrue(coordinator.selectedAlbumIds.isEmpty)
-        XCTAssertTrue(coordinator.wifiOnly)
+        XCTAssertEqual(coordinator.backupPreferences, BackupPreferences())
         state.signIn(AccountSession(device: first, bearerToken: "refreshed-token"))
         coordinator.applyAccountState(state)
-        XCTAssertEqual(coordinator.selectedAlbumIds, ["first-album"])
-        XCTAssertFalse(coordinator.wifiOnly)
+        XCTAssertEqual(coordinator.backupPreferences, edited)
     }
 
     func testRejectsInvalidOriginAndMissingCredentials() {

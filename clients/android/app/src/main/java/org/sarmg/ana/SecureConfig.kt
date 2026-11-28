@@ -123,16 +123,16 @@ class SecureConfig internal constructor(context: Context, name: String) {
     }
     fun verifyWritable() = store.update { it.set("storage_verified", true) }
 
-    fun saveBackupPreferences(auto: Boolean, wifi: Boolean, charging: Boolean, photos: Boolean,
-        videos: Boolean, camera: Boolean, albums: Set<String>) = store.update {
-        it.set("auto_backup", auto)
-        it.set("wifi_only", wifi)
-        it.set("charging_only", charging)
-        it.set("backup_medias", photos)
-        it.set("backup_videos", videos)
-        it.set("camera_only", camera)
+    fun saveBackupPreferences(expected: Connection, preferences: BackupPreferences) = store.update {
+        check(connection(it) == expected) { "账户已改变，请重新操作" }
+        it.set("auto_backup", preferences.auto)
+        it.set("wifi_only", preferences.wifi)
+        it.set("charging_only", preferences.charging)
+        it.set("backup_medias", preferences.photos)
+        it.set("backup_videos", preferences.videos)
+        it.set("camera_only", preferences.camera)
         val array = JSONArray()
-        albums.sorted().forEach(array::put)
+        preferences.albums.sorted().forEach(array::put)
         it.set("selected_album_ids", array.toString())
     }
 

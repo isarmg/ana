@@ -14,7 +14,7 @@ pub use transfers::{TransferCommand, TransferRequest};
 use ana_crypto::prepare_file;
 pub use ana_protocol::UPLOAD_OPERATION_HEADER;
 use ana_protocol::{parse_upload_operation, CreateUploadRequest, MediaKind, StorageEncoding};
-use database::connection::{params, Connection, OptionalExtension};
+use database::connection::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -188,6 +188,17 @@ fn validate_contract(
 }
 
 impl PreparedJob {
+    fn from_queue_row(job_id: &str, manifest: &str) -> Result<Self, ClientError> {
+        let prepared: Self = serde_json::from_str(manifest)?;
+        prepared.validate()?;
+        if prepared.job_id != job_id {
+            return Err(ClientError::InvalidContract(
+                "prepared job identity does not match its queue row".into(),
+            ));
+        }
+        Ok(prepared)
+    }
+
     fn validate(&self) -> Result<(), ClientError> {
         validate_contract(
             &self.product,
@@ -227,6 +238,19 @@ impl PreparedJob {
     }
 }
 
+struct PreparationSource {
+    source_asset_id: String,
+    source_resource_id: String,
+    media_kind: String,
+    role: String,
+    file_path: String,
+    filename: String,
+    mime_type: String,
+    source_created_at_ms: i64,
+    metadata_json: Option<String>,
+    remove_source_after_prepare: bool,
+}
+
 pub struct Client {
     connection: Mutex<Connection>,
     config: ClientConfig,
@@ -244,15 +268,14 @@ impl Client {
         // operation, so any non-current payload is a zero-write rejection.
         config.validate()?;
         let mut connection = database::open_current(path.as_ref())?;
-        validate_persisted_jobs(&mut connection)?;
-        connection.execute(
-            "UPDATE jobs SET state = 'ready' WHERE state IN ('preparing', 'uploading') AND prepared_json IS NOT NULL",
+        let mut recovery = connection.immediate_transaction()?;
+        validate_persisted_jobs(&mut recovery)?;
+        recovery.execute(
+            "UPDATE jobs SET state = CASE WHEN prepared_json IS NULL THEN 'discovered' ELSE 'ready' END
+                WHERE state = 'preparing' OR (state = 'uploading' AND prepared_json IS NOT NULL)",
             params![],
         )?;
-        connection.execute(
-            "UPDATE jobs SET state = 'discovered' WHERE state = 'preparing' AND prepared_json IS NULL",
-            params![],
-        )?;
+        recovery.commit()?;
         Ok(Self {
             connection: Mutex::new(connection),
             config,
@@ -459,18 +482,10 @@ impl Client {
             let Some((job_id, json)) = existing else {
                 break;
             };
-            let prepared: PreparedJob = serde_json::from_str(&json)?;
-            prepared.validate()?;
-            if prepared.job_id != job_id {
-                return Err(ClientError::InvalidContract(
-                    "prepared job identity does not match its queue row".into(),
-                ));
-            }
+            let prepared = PreparedJob::from_queue_row(&job_id, &json)?;
             if prepared_parts_available(&prepared, staging_root) {
                 return Ok(Some(prepared));
             }
-            drop(connection);
-            let mut connection = self.lock_connection()?;
             let mut tx = connection.transaction()?;
             let changed = tx.execute(
                 "UPDATE jobs SET state='failed',upload_id=NULL,
@@ -487,7 +502,7 @@ impl Client {
         let now = now_ms();
         let row = {
             let mut connection = self.lock_connection()?;
-            let row: Option<(String, EnqueueResource)> = connection
+            let row: Option<(String, PreparationSource)> = connection
                 .query_row(
                     r#"
                     WITH discovery_candidates AS MATERIALIZED (
@@ -511,13 +526,13 @@ impl Client {
                     "#,
                     params![now],
                     |row| {
+                        // Keep rejecting malformed persisted queue keys even though
+                        // preparation takes the actual byte length from the file.
+                        row.get::<_, i64>(9)?;
+                        row.get::<_, u64>(10)?;
                         Ok((
                             row.get(0)?,
-                            EnqueueResource {
-                                product: MOBILE_PRODUCT.to_owned(),
-                                application_version: MOBILE_APPLICATION_VERSION.to_owned(),
-                                revision: MOBILE_REVISION,
-                                state_epoch: MOBILE_STATE_EPOCH.to_owned(),
+                            PreparationSource {
                                 source_asset_id: row.get(1)?,
                                 source_resource_id: row.get(2)?,
                                 media_kind: row.get(3)?,
@@ -526,11 +541,8 @@ impl Client {
                                 filename: row.get(6)?,
                                 mime_type: row.get(7)?,
                                 source_created_at_ms: row.get(8)?,
-                                modified_ms: row.get(9)?,
-                                source_size: row.get(10)?,
                                 metadata_json: row.get(11)?,
                                 remove_source_after_prepare: row.get::<_, i32>(12)? != 0,
-                                batch_id: None, batch_item_id: None,
                             },
                         ))
                     },
@@ -548,7 +560,7 @@ impl Client {
         let Some((job_id, input)) = row else {
             return Ok(None);
         };
-        match self.prepare_job(&job_id, &input, staging_root) {
+        match self.prepare_job(&job_id, input, staging_root) {
             Ok(prepared) => Ok(Some(prepared)),
             Err(error) => {
                 let rebuilding: bool = self.lock_connection()?.query_row(
@@ -572,7 +584,7 @@ impl Client {
     fn prepare_job(
         &self,
         job_id: &str,
-        input: &EnqueueResource,
+        input: PreparationSource,
         staging_root: &Path,
     ) -> Result<PreparedJob, ClientError> {
         let media_kind = match input.media_kind.as_str() {
@@ -590,16 +602,10 @@ impl Client {
                 params![job_id],
                 |row| row.get(0),
             )?;
-            json.as_deref().map(serde_json::from_str).transpose()?
+            json.as_deref()
+                .map(|manifest| PreparedJob::from_queue_row(job_id, manifest))
+                .transpose()?
         };
-        if let Some(previous) = &previous {
-            previous.validate()?;
-            if previous.job_id != job_id {
-                return Err(ClientError::InvalidContract(
-                    "prepared job identity does not match its queue row".into(),
-                ));
-            }
-        }
         let source_size = fs::metadata(&input.file_path)?.len();
         let part_size = previous
             .as_ref()
@@ -617,12 +623,12 @@ impl Client {
         let output_dir = staging.resolve(&relative_generation);
         let mut content = prepare_file(Path::new(&input.file_path), &output_dir, part_size)?;
         let request = CreateUploadRequest {
-            source_asset_id: input.source_asset_id.clone(),
-            source_resource_id: input.source_resource_id.clone(),
+            source_asset_id: input.source_asset_id,
+            source_resource_id: input.source_resource_id,
             media_kind,
-            role: input.role.clone(),
-            filename: input.filename.clone(),
-            mime_type: input.mime_type.clone(),
+            role: input.role,
+            filename: input.filename,
+            mime_type: input.mime_type,
             source_created_at_ms: input.source_created_at_ms,
             storage_encoding: StorageEncoding::PlainV1,
             content_size: content.content_size,
@@ -941,13 +947,15 @@ fn remove_discarded_staging_source(path: &Path) -> Result<(), ClientError> {
     Ok(())
 }
 
-fn validate_persisted_jobs(connection: &mut Connection) -> Result<(), ClientError> {
-    let mut statement = connection
-        .prepare("SELECT prepared_json FROM jobs WHERE prepared_json IS NOT NULL ORDER BY id")?;
-    let rows = statement.query_map(params![], |row| row.get::<_, String>(0))?;
+fn validate_persisted_jobs(recovery: &mut Transaction<'_>) -> Result<(), ClientError> {
+    let mut statement = recovery
+        .prepare("SELECT id,prepared_json FROM jobs WHERE prepared_json IS NOT NULL ORDER BY id")?;
+    let rows = statement.query_map(params![], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
     for row in rows {
-        let prepared: PreparedJob = serde_json::from_str(&row?)?;
-        prepared.validate()?;
+        let (job_id, manifest) = row?;
+        PreparedJob::from_queue_row(&job_id, &manifest)?;
     }
     Ok(())
 }

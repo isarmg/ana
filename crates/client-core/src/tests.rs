@@ -528,7 +528,7 @@ fn current_crash_recovery_does_not_use_persisted_json_heuristics() {
 }
 
 #[test]
-fn noncurrent_persisted_job_is_rejected_before_crash_recovery_updates() {
+fn invalid_persisted_jobs_are_rejected_before_crash_recovery_updates() {
     let root = tempfile::tempdir().unwrap();
     let database_path = root.path().join("client.sqlite3");
     let source = root.path().join("source.jpg");
@@ -552,24 +552,42 @@ fn noncurrent_persisted_job_is_rejected_before_crash_recovery_updates() {
             |row| row.get(0),
         )
         .unwrap();
-    let mut persisted: serde_json::Value = serde_json::from_str(&persisted).unwrap();
-    persisted["unknown_cipher_metadata"] = serde_json::Value::Bool(true);
-    connection
-        .execute(
-            "UPDATE jobs SET state = 'uploading', prepared_json = ?2 WHERE id = ?1",
-            params![job_id, persisted.to_string()],
-        )
-        .unwrap();
     drop(connection);
 
-    assert!(Client::open(&database_path, current_config(16)).is_err());
-    let mut connection = Connection::open(&database_path).unwrap();
-    let state: String = connection
-        .query_row("SELECT state FROM jobs WHERE id = ?1", [&job_id], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(state, "uploading");
+    for (field, value) in [
+        ("unknown_cipher_metadata", serde_json::Value::Bool(true)),
+        (
+            "job_id",
+            serde_json::Value::String(Uuid::new_v4().to_string()),
+        ),
+    ] {
+        let mut invalid: serde_json::Value = serde_json::from_str(&persisted).unwrap();
+        if let Some(other_id) = value.as_str() {
+            // Keep the manifest's own hierarchy valid to isolate the row mismatch.
+            for part in invalid["local_parts"].as_array_mut().unwrap() {
+                let path = part["path"].as_str().unwrap().replace(&job_id, other_id);
+                part["path"] = serde_json::Value::String(path);
+            }
+        }
+        invalid[field] = value;
+        let mut connection = Connection::open(&database_path).unwrap();
+        connection
+            .execute(
+                "UPDATE jobs SET state = 'uploading', prepared_json = ?2 WHERE id = ?1",
+                params![job_id, invalid.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        assert!(Client::open(&database_path, current_config(16)).is_err());
+        let mut connection = Connection::open(&database_path).unwrap();
+        let state: String = connection
+            .query_row("SELECT state FROM jobs WHERE id = ?1", [&job_id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, "uploading");
+    }
 }
 
 fn assert_rejected_without_byte_changes(path: &Path) {

@@ -199,6 +199,10 @@ impl Connection {
         xcsc::runtime::block_on_worker_future(self.inner().begin())
             .map(|inner| Transaction { inner: Some(inner) })
     }
+    pub(crate) fn immediate_transaction(&mut self) -> Result<Transaction<'_>> {
+        xcsc::runtime::block_on_worker_future(self.inner().begin_with("BEGIN IMMEDIATE"))
+            .map(|inner| Transaction { inner: Some(inner) })
+    }
 }
 impl Drop for Connection {
     fn drop(&mut self) {

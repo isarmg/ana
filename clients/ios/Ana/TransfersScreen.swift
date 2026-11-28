@@ -33,7 +33,7 @@ struct TransfersScreen: View {
         )
         .contextMenu {
           Button("继续上传", systemImage: "arrow.clockwise") {
-            Task { await coordinator.runBackup(automatic: coordinator.autoBackup) }
+            Task { await coordinator.runBackup(automatic: coordinator.backupPreferences.autoBackup) }
           }.disabled(coordinator.running || !coordinator.isLoggedIn)
           Button("已取消批次") { cancelledBatchesVisible = true }
           Button("清除已完成手动批次记录") { clearHistory = "upload" }

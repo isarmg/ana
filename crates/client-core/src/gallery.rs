@@ -1,6 +1,7 @@
 use super::*;
 use ana_protocol::{AssetSummary, SyncEvent};
 use serde_json::{json, Value};
+use std::sync::LazyLock;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -93,18 +94,48 @@ fn save_assets(
     }
     Ok(())
 }
+
+enum CatalogWrite {
+    Visible = 1,
+    Scan = 2,
+}
+
+fn save_local_assets(
+    tx: &mut Transaction<'_>,
+    items: Vec<LocalAsset>,
+    mode: CatalogWrite,
+) -> Result<(), ClientError> {
+    let availability = mode as i32;
+    for asset in items {
+        tx.execute(
+            "INSERT INTO local_catalog(source_id,name,media_kind,album_id,created_ms,modified_ms,size,descriptor,available)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                ON CONFLICT(source_id) DO UPDATE SET name=excluded.name,media_kind=excluded.media_kind,
+                    album_id=excluded.album_id,created_ms=excluded.created_ms,modified_ms=excluded.modified_ms,
+                    size=excluded.size,descriptor=excluded.descriptor,
+                    available=CASE WHEN excluded.available=2 AND local_catalog.available IN (1,3)
+                        THEN 3 ELSE excluded.available END",
+            params![asset.source_id,asset.name,asset.media_kind,asset.album_id,asset.created_ms,
+                asset.modified_ms,asset.size,asset.descriptor,availability],
+        )?;
+    }
+    Ok(())
+}
+
 // The lightweight directory and visible-item details share the same backup filter.
 // Keep correlated receipt checks out of an ordinary, unfiltered directory read.
 struct LocalQuery {
-    detail_select: String,
-    filter: String,
+    page: String,
+    index: String,
+    items: String,
 }
+static LOCAL_QUERIES: LazyLock<LocalQuery> = LazyLock::new(LocalQuery::new);
+
 impl LocalQuery {
     fn new() -> Self {
         let current_job = "j.source_asset_id=c.source_id AND j.modified_ms=c.modified_ms AND (c.size=0 OR CASE WHEN j.role='thumbnail' THEN CASE WHEN json_valid(j.metadata_json) THEN json_extract(j.metadata_json,'$.source_size')=c.size ELSE 0 END ELSE j.source_size=c.size END)";
-        Self {
-            detail_select: format!(
-                r#"SELECT c.source_id,c.name,c.media_kind,c.album_id,c.created_ms,c.modified_ms,c.size,c.descriptor,
+        let detail_select = format!(
+            r#"SELECT c.source_id,c.name,c.media_kind,c.album_id,c.created_ms,c.modified_ms,c.size,c.descriptor,
                     EXISTS(SELECT 1 FROM automatic_exclusions e WHERE e.source_id=c.source_id),
                     (SELECT COUNT(*) FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job} AND j.role!='thumbnail' AND j.state='complete'),
                     EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state='uploading' AND (j.automatic=1 OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id WHERE bj.job_id=j.id AND b.cancelled=0))),
@@ -114,11 +145,15 @@ impl LocalQuery {
                         AND EXISTS(SELECT 1 FROM gallery_state WHERE snapshot_complete=1) AND NOT EXISTS(SELECT 1 FROM gallery_assets g,json_each(g.summary,'$.resources') gr WHERE g.asset_id=r.asset_id AND json_extract(gr.value,'$.resource_id')=r.resource_id))
                      ,COALESCE((SELECT originals FROM source_resource_sets s WHERE s.source_id=c.source_id AND s.modified_ms=c.modified_ms),0)
                      FROM local_catalog c"#
-            ),
-            filter: format!(
-                r#"c.available IN (1,3) AND (?1 IS NULL OR c.album_id=?1) AND (?2 IS NULL OR c.media_kind=?2)
+        );
+        let filter = format!(
+            r#"c.available IN (1,3) AND (?1 IS NULL OR c.album_id=?1) AND (?2 IS NULL OR c.media_kind=?2)
                     AND (NOT ?3 OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0 AND bi.state='blocked') OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0 AND bi.state='pending') OR NOT EXISTS(SELECT 1 FROM source_resource_sets s WHERE s.source_id=c.source_id AND s.modified_ms=c.modified_ms AND s.originals=(SELECT COUNT(*) FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job} AND j.role!='thumbnail' AND j.state='complete') AND NOT EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state!='complete')) OR EXISTS(SELECT 1 FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job} AND EXISTS(SELECT 1 FROM gallery_state WHERE snapshot_complete=1) AND NOT EXISTS(SELECT 1 FROM gallery_assets g,json_each(g.summary,'$.resources') gr WHERE g.asset_id=r.asset_id AND json_extract(gr.value,'$.resource_id')=r.resource_id)))"#
-            ),
+        );
+        Self {
+            page: format!("{detail_select} WHERE {filter} ORDER BY c.created_ms DESC,c.source_id LIMIT ?4 OFFSET ?5"),
+            index: format!("SELECT c.source_id,c.name,c.media_kind,c.created_ms,c.modified_ms FROM local_catalog c WHERE {filter} ORDER BY c.created_ms DESC,c.source_id"),
+            items: format!("{detail_select} WHERE c.available IN (1,3) AND c.source_id IN (SELECT value FROM json_each(?1)) ORDER BY c.created_ms DESC,c.source_id"),
         }
     }
 }
@@ -172,20 +207,16 @@ impl Client {
             }
             GalleryCommand::Catalog {items}=>{
                 if items.len()>1000{return Err(ClientError::InvalidContract("catalog page exceeds 1000".into()));}
-                for a in items {tx.execute("INSERT INTO local_catalog(source_id,name,media_kind,album_id,created_ms,modified_ms,size,descriptor,available) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,2)
-                    ON CONFLICT(source_id) DO UPDATE SET name=excluded.name,media_kind=excluded.media_kind,album_id=excluded.album_id,created_ms=excluded.created_ms,modified_ms=excluded.modified_ms,size=excluded.size,descriptor=excluded.descriptor,available=CASE WHEN local_catalog.available IN (1,3) THEN 3 ELSE 2 END",params![a.source_id,a.name,a.media_kind,a.album_id,a.created_ms,a.modified_ms,a.size,a.descriptor])?;}Value::Null
+                save_local_assets(&mut tx, items, CatalogWrite::Scan)?;
+                Value::Null
             }
             GalleryCommand::LocalPage {album,media_kind,unbacked,offset,limit}=>{
-                let query = LocalQuery::new();
-                let sql = format!("{} WHERE {} ORDER BY c.created_ms DESC,c.source_id LIMIT ?4 OFFSET ?5", query.detail_select, query.filter);
-                let mut q = tx.prepare(sqlx::AssertSqlSafe(sql))?;
+                let mut q = tx.prepare(sqlx::AssertSqlSafe(LOCAL_QUERIES.page.as_str()))?;
                 let rows = q.query_map(params![album,media_kind,unbacked,limit.clamp(1,1000),offset],local_row)?.collect::<Result<Vec<_>,_>>()?;
                 Value::Array(rows)
             }
             GalleryCommand::LocalIndex {album,media_kind,unbacked}=>{
-                let query = LocalQuery::new();
-                let sql = format!("SELECT c.source_id,c.name,c.media_kind,c.created_ms,c.modified_ms FROM local_catalog c WHERE {} ORDER BY c.created_ms DESC,c.source_id", query.filter);
-                let mut q = tx.prepare(sqlx::AssertSqlSafe(sql))?;
+                let mut q = tx.prepare(sqlx::AssertSqlSafe(LOCAL_QUERIES.index.as_str()))?;
                 let rows = q.query_map(params![album,media_kind,unbacked],|r| Ok(json!({
                     "source_id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,
                     "media_kind":r.get::<_,String>(2)?,"created_ms":r.get::<_,i64>(3)?,"modified_ms":r.get::<_,i64>(4)?
@@ -194,9 +225,7 @@ impl Client {
             }
             GalleryCommand::LocalItems {source_ids}=>{
                 if source_ids.len()>1000{return Err(ClientError::InvalidContract("visible item batch exceeds 1000".into()));}
-                let query = LocalQuery::new();
-                let sql = format!("{} WHERE c.available IN (1,3) AND c.source_id IN (SELECT value FROM json_each(?1)) ORDER BY c.created_ms DESC,c.source_id",query.detail_select);
-                let mut q = tx.prepare(sqlx::AssertSqlSafe(sql))?;
+                let mut q = tx.prepare(sqlx::AssertSqlSafe(LOCAL_QUERIES.items.as_str()))?;
                 let rows = q.query_map(params![serde_json::to_string(&source_ids)?],local_row)?.collect::<Result<Vec<_>,_>>()?;
                 Value::Array(rows)
             }
@@ -204,13 +233,10 @@ impl Client {
                 if items.len()+removed_source_ids.len()>1000{return Err(ClientError::InvalidContract("catalog change batch exceeds 1000".into()));}
                 let removed: std::collections::HashSet<_> = removed_source_ids.iter().collect();
                 if items.iter().any(|a| removed.contains(&a.source_id)){return Err(ClientError::InvalidContract("catalog change adds and removes the same source".into()));}
-                for id in removed_source_ids {
-                    // Availability changes must retain backup jobs, receipts and exclusions.
-                    tx.execute("UPDATE local_catalog SET available=0 WHERE source_id=?1",params![id])?;
-                }
-                for a in items {
-                    tx.execute("INSERT INTO local_catalog(source_id,name,media_kind,album_id,created_ms,modified_ms,size,descriptor,available) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1) ON CONFLICT(source_id) DO UPDATE SET name=excluded.name,media_kind=excluded.media_kind,album_id=excluded.album_id,created_ms=excluded.created_ms,modified_ms=excluded.modified_ms,size=excluded.size,descriptor=excluded.descriptor,available=1",params![a.source_id,a.name,a.media_kind,a.album_id,a.created_ms,a.modified_ms,a.size,a.descriptor])?;
-                }
+                // Availability changes retain backup jobs, receipts and exclusions.
+                tx.execute("UPDATE local_catalog SET available=0 WHERE source_id IN (SELECT value FROM json_each(?1))",
+                    params![serde_json::to_string(&removed_source_ids)?])?;
+                save_local_assets(&mut tx, items, CatalogWrite::Visible)?;
                 Value::Null
             }
             GalleryCommand::Exclude {source_id,excluded}=>{

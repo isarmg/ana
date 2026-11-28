@@ -23,17 +23,20 @@ object BackupScheduler {
     private const val PERIODIC_WORK = MobileContractV1.PERIODIC_WORK
     private const val PERIOD_HOURS = 6L
 
-    fun syncAutomatic(context: Context, config: SecureConfig) {
-        val settings = config.settingsSnapshot()
+    fun syncAutomatic(context: Context, config: SecureConfig) =
+        syncAutomatic(context, config.settingsSnapshot())
+
+    internal fun syncAutomatic(context: Context, settings: SecureConfig.SettingsSnapshot, restart: Boolean = false) {
         val manager = WorkManager.getInstance(context)
+        if (restart) manager.cancelAllWorkByTag(TAG)
         if (!allowsAutomatic(settings)) {
-            manager.cancelUniqueWork(PERIODIC_WORK)
+            if (!restart) manager.cancelUniqueWork(PERIODIC_WORK)
             return
         }
         manager.enqueueUniquePeriodicWork(
             PERIODIC_WORK,
-            ExistingPeriodicWorkPolicy.UPDATE,
-            periodicRequest(settings, 0L),
+            if (restart) ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE else ExistingPeriodicWorkPolicy.UPDATE,
+            periodicRequest(settings),
         )
     }
 
@@ -50,28 +53,14 @@ object BackupScheduler {
         return request.id
     }
 
-    fun stopCurrent(context: Context, config: SecureConfig) {
-        val settings = config.settingsSnapshot()
-        val manager = WorkManager.getInstance(context)
-        manager.cancelAllWorkByTag(TAG)
-        if (allowsAutomatic(settings)) {
-            manager.enqueueUniquePeriodicWork(
-                PERIODIC_WORK,
-                ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE,
-                periodicRequest(settings, PERIOD_HOURS),
-            )
-        }
-    }
-
     private fun allowsAutomatic(settings: SecureConfig.SettingsSnapshot): Boolean = with(settings.preferences) {
         auto && settings.connection.token.isNotBlank() && (photos || videos) && (camera || albums.isNotEmpty())
     }
 
-    private fun periodicRequest(settings: SecureConfig.SettingsSnapshot, initialDelayHours: Long) =
+    private fun periodicRequest(settings: SecureConfig.SettingsSnapshot) =
         PeriodicWorkRequestBuilder<BackupWorker>(PERIOD_HOURS, TimeUnit.HOURS)
             .setConstraints(constraints(settings.preferences))
             .setInputData(workDataOf(SOURCE_KEY to SOURCE_AUTOMATIC, "profile" to settings.connection.profile))
-            .setInitialDelay(initialDelayHours, TimeUnit.HOURS)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30L, TimeUnit.SECONDS)
             .addTag(TAG)
             .build()

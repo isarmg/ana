@@ -39,7 +39,9 @@ class SecureConfigInstrumentedTest {
         val config = open()
         assertFalse(keys().containsAlias(alias))
         seedToken()
-        config.saveBackupPreferences(true, false, true, true, false, false, setOf("测试相册", "camera"))
+        val selected = SecureConfig.BackupPreferences(true, false, true, true, false, false,
+            setOf("测试相册", "camera"))
+        config.saveBackupPreferences(config.connection(), selected)
         config.saveSnapshot(BackupSnapshot(state = "completed", completed = 3, uploadedBytes = 123456789L))
         assertEquals("test-token", config.connection().token)
         assertNull((keys().getKey(alias, null) as SecretKey).encoded)
@@ -48,8 +50,7 @@ class SecureConfigInstrumentedTest {
         assertEquals(config.connection(), reopened.connection())
         val settings = reopened.settingsSnapshot()
         assertEquals(reopened.connection(), settings.connection)
-        assertEquals(SecureConfig.BackupPreferences(true, false, true, true, false, false,
-            setOf("测试相册", "camera")), settings.preferences)
+        assertEquals(selected, settings.preferences)
         assertEquals(3, reopened.snapshot().completed)
         reopened.logout()
         val signedOut = open()
@@ -89,11 +90,15 @@ class SecureConfigInstrumentedTest {
         signIn("first", firstAccount, firstDevice, null)
         assertEquals(firstProfile, config.profile)
         assertEquals("first", config.connection().username)
-        config.saveBackupPreferences(true, false, true, true, false, false, setOf("first-album"))
-        assertTrue(config.settingsSnapshot().preferences.auto)
+        val firstConnection = config.connection()
+        val firstPreferences = SecureConfig.BackupPreferences(true, false, true, true, false, false, setOf("first-album"))
+        config.saveBackupPreferences(firstConnection, firstPreferences)
         val secondAccount = UUID.randomUUID().toString()
         val secondDevice = UUID.randomUUID().toString()
         signIn("second", secondAccount, secondDevice, null)
+        assertThrows(IllegalStateException::class.java) {
+            config.saveBackupPreferences(firstConnection, firstPreferences)
+        }
         val secondPreferences = config.settingsSnapshot().preferences
         assertFalse(secondPreferences.auto)
         assertTrue(secondPreferences.albums.isEmpty())

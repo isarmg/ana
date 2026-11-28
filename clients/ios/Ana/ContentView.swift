@@ -35,7 +35,7 @@ struct ContentView: View {
             if account {
                 ZStack {
                     Color.black.opacity(0.2).ignoresSafeArea().accessibilityHidden(true)
-                    AccountScreen(onDismiss: dismissAccount).frame(maxWidth: 320).padding(.horizontal, 24)
+                    AccountScreen(onDismiss: { account = false }).frame(maxWidth: 320).padding(.horizontal, 24)
                 }.transition(.opacity)
             }
         }
@@ -43,10 +43,6 @@ struct ContentView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { coordinator.refreshTransfers() }
         }
-    }
-    private func dismissAccount() {
-        account = false
-        if tab == 1, coordinator.library != nil { Task { await coordinator.refreshLibrary() } }
     }
     private var settings: some View {
         Form {
@@ -74,18 +70,18 @@ struct ContentView: View {
                     .accessibilityIdentifier("settings.photo-access")
             }
             Section("备份偏好") {
-                Toggle("自动备份", isOn: $coordinator.autoBackup)
-                Toggle("仅 Wi-Fi 上传", isOn: $coordinator.wifiOnly)
-                Toggle("后台仅充电时运行", isOn: $coordinator.chargingOnly)
-                Toggle("自动备份照片", isOn: $coordinator.backupPhotos)
-                Toggle("自动备份视频", isOn: $coordinator.backupVideos)
+                Toggle("自动备份", isOn: backupPreference(\.autoBackup))
+                Toggle("仅 Wi-Fi 上传", isOn: backupPreference(\.wifiOnly))
+                Toggle("后台仅充电时运行", isOn: backupPreference(\.chargingOnly))
+                Toggle("自动备份照片", isOn: backupPreference(\.backupPhotos))
+                Toggle("自动备份视频", isOn: backupPreference(\.backupVideos))
             }
             Section {
                 DisclosureGroup("自动备份相册") {
                     Button("选择可访问的相册") { Task { await coordinator.refreshAlbums() } }
                     ForEach(coordinator.albums) { album in
                         Toggle("\(album.name)（\(album.count) 项）", isOn: Binding(
-                            get: { coordinator.selectedAlbumIds.contains(album.id) },
+                            get: { coordinator.backupPreferences.selectedAlbumIds.contains(album.id) },
                             set: { coordinator.setAlbum(album.id, enabled: $0) }))
                     }
                 }
@@ -102,6 +98,14 @@ struct ContentView: View {
             }
         }
     }
+    private func backupPreference(_ key: WritableKeyPath<BackupPreferences, Bool>) -> Binding<Bool> {
+        Binding(get: { coordinator.backupPreferences[keyPath: key] }, set: { value in
+            var updated = coordinator.backupPreferences
+            updated[keyPath: key] = value
+            coordinator.updateBackupPreferences(updated)
+        })
+    }
+
     @MainActor private func openPhotoAccessSettings() async {
         guard let settings = URL(string: UIApplication.openSettingsURLString),
             await UIApplication.shared.open(settings) else {
