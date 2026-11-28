@@ -219,6 +219,49 @@ def media3_font_receipt(raw, licenses, packages):
             'dependencies': ['pkg:maven/androidx.media3/media3-ui@1.9.2']}
 
 
+def native_member_hash(archive, entry, charge):
+    if entry.file_size > MAX_ARTIFACT or stat.S_ISLNK(entry.external_attr >> 16):
+        raise ValueError('Android native library is not a bounded physical archive member')
+    charge(entry.file_size)
+    with archive.open(entry) as source:
+        if source.read(4) != b'\x7fELF':
+            raise ValueError('Android native library is not an ELF file')
+        source.seek(0)
+        return hashlib.file_digest(source, 'sha256').hexdigest()
+
+
+def packaged_native_libraries(packages, charge):
+    result = {}
+    for path in packages:
+        prefix = 'base/lib/' if path.suffix == '.aab' else 'lib/'
+        with zipfile.ZipFile(path) as archive:
+            for entry in archive.infolist():
+                if not entry.filename.startswith(prefix):
+                    continue
+                name = entry.filename.removeprefix(prefix)
+                if not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_+.\-]+\.so', name):
+                    continue
+                if name == 'arm64-v8a/libana_mobile.so':
+                    continue  # The distinct Cargo graph owns the app's native library.
+                binding = {'path': path.name, 'archive_entry': entry.filename,
+                           'sha256': native_member_hash(archive, entry, charge)}
+                result.setdefault('jni/' + name, []).append(binding)
+    return result
+
+
+def aar_native_bindings(raw, libs, charge):
+    if not libs:
+        return []
+    files = []
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        for entry in archive.infolist():
+            candidates = libs.get(entry.filename)
+            if candidates:
+                original = native_member_hash(archive, entry, charge)
+                files.extend(binding for binding in candidates if binding['sha256'] == original)
+    return files
+
+
 def produce(export,stage,product,version,revision,*,packages=(),download=fetch):
     actual_download=download;total=0;deadline=time.monotonic()+1200
     def charge(size):
@@ -255,6 +298,8 @@ def produce(export,stage,product,version,revision,*,packages=(),download=fetch):
     stage=Path(stage).resolve(strict=True)
     share=stage/'share';share.mkdir(parents=True,exist_ok=True)
     licenses=share/'android-licenses';licenses.mkdir(exist_ok=True)
+    shipped_libs = packaged_native_libraries(packages, charge)
+    unmatched = {(file['path'], file['archive_entry']) for group in shipped_libs.values() for file in group}
     components=[];refs={};embedded=[]
     for identity,item in sorted(resolved.items()):
         if not item['artifacts']:raise ValueError('runtime component has no resolved build artifact')
@@ -284,6 +329,20 @@ def produce(export,stage,product,version,revision,*,packages=(),download=fetch):
                     and artifact['filename']==MEDIA3_FONT_ARTIFACT):
                 font=media3_font_receipt(raw,artifact_licenses,packages)
                 if font is not None:embedded.append(font)
+            if artifact['filename'].endswith('.aar'):
+                native_files = aar_native_bindings(raw, shipped_libs, charge)
+                if native_files:
+                    for file in native_files:
+                        key = (file['path'], file['archive_entry'])
+                        if key not in unmatched:
+                            raise ValueError('Android native library matches more than one resolved AAR member')
+                        unmatched.remove(key)
+                    embedded.append({
+                        'ref': f'urn:android-aar-native:{identity}:{artifact["sha256"]}',
+                        'type': 'library', 'name': item['name'] + ' native libraries', 'version': item['version'],
+                        'source': {'url': url, 'sha256': artifact['sha256']},
+                        'licenses': artifact_licenses, 'delivery': 'embedded', 'files': native_files,
+                        'dependencies': [ref]})
             for number,(name,value) in enumerate(archive_notices(raw,charge)):
                 destination=folder/('artifact-'+str(index)+'-notice-'+str(number)+'.txt')
                 destination.write_bytes(value)
@@ -296,6 +355,9 @@ def produce(export,stage,product,version,revision,*,packages=(),download=fetch):
                 {'alg':'SHA-256','content':value['sha256']}]} for value in origin],
             'properties':[{'name':'resolved-runtime-artifacts','value':json.dumps(origin,sort_keys=True)},
                           {'name':'maven-license-metadata','value':json.dumps(sorted(set(pom_sources)))}]})
+    if unmatched:
+        raise ValueError('packaged Android native library has no byte-identical member in a verified runtime AAR: ' +
+                         ', '.join(entry for _, entry in sorted(unmatched)))
     root='urn:gradle-runtime:'+product+':'+version+':'+revision+':releaseRuntimeClasspath'
     bom={'bomFormat':'CycloneDX','specVersion':'1.5','version':1,
          'metadata':{'component':{'type':'application','name':product+'-android-runtime','version':version,'bom-ref':root},

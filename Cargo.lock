@@ -45,7 +45,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "ana-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "ana-crypto",
  "ana-protocol",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "ana-crypto"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "ana-protocol",
  "blake3",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "ana-mobile"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "ana-core",
  "ana-crypto",

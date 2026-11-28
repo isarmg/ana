@@ -2,8 +2,10 @@
 import copy
 import importlib.util
 from pathlib import Path
+import tempfile
 import tomllib
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('release_ci', ROOT / 'scripts/check-release-ci.py')
@@ -98,6 +100,49 @@ class ReleaseCITests(unittest.TestCase):
         product = tomllib.loads((ROOT / 'ana-client.toml').read_text())['product_id']
         version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
         self.assertEqual(manifest.identity(product, version, SHA, 'aarch64-apple-ios')['product'], product)
+
+
+class ReleaseBinaryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = ROOT / 'tools/release-support/scripts/release_sbom.py'
+        spec = importlib.util.spec_from_file_location('release_binary', path)
+        cls.inventory = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.inventory)
+
+    # A Java 8 class with this_class = Example, super_class = Object and no members.
+    class_bytes = bytes.fromhex(
+        'cafebabe0000003400050100074578616d706c650700010100106a6176612f6c616e672f4f626a656374'
+        '0700030021000200040000000000000000'
+    )
+
+    def test_classfile_with_binary_suffix_does_not_require_native_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            standalone = stage / 'DebugProbesKt.bin'
+            standalone.write_bytes(self.class_bytes)
+            self.assertIsNone(self.inventory.import_requirements(standalone))
+            package = stage / 'app.apk'
+            with zipfile.ZipFile(package, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(standalone.name, self.class_bytes)
+            self.assertEqual(self.inventory.archived_import_requirements(
+                stage, package.name, set(), self.inventory.digest(package)), [])
+
+    def test_native_and_malformed_ambiguous_payloads_require_archive_coverage(self):
+        fat_macho = bytes.fromhex('cafebabe000000010100000c000000000000001c0000002000000000cffaedfe') + bytes(28)
+        for name, contents in (
+            ('universal.bin', fat_macho),
+            ('truncated.bin', self.class_bytes[:-1]),
+            ('trailing-bytes.bin', self.class_bytes + b'payload'),
+            ('native-disguised.class', b'\x7fELF'),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                stage = Path(directory)
+                package = stage / 'app.apk'
+                with zipfile.ZipFile(package, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr(name, contents)
+                with self.assertRaisesRegex(ValueError, 'embedded native binary is not bound'):
+                    self.inventory.archived_import_requirements(stage, package.name, set(), self.inventory.digest(package))
 
 
 if __name__ == '__main__':

@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
+import struct
 import tempfile
 import zipfile
 
@@ -21,6 +22,10 @@ OUTPUT = 'share/release-sbom.cdx.json'
 CONTROL_FILES = {OUTPUT, 'share/package.json', 'share/package.sha256'}
 FONT_SUFFIXES = {'.ttf', '.otf', '.woff', '.woff2'}
 PACKAGE_ARCHIVES = {'.apk', '.aab', '.ipa', '.zip'}
+THIN_MACHO_MAGIC = {bytes.fromhex(value) for value in ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe')}
+FAT_MACHO_MAGIC = {bytes.fromhex(value) for value in ('cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
+JVM_CLASS_MAGIC = b'\xca\xfe\xba\xbe'
+MAX_CLASS_BYTES = 16 * 1024 * 1024
 INSTALLER_SCRIPTS = {'installer-scripts/postinstall.sh', 'installer-scripts/preremove.sh', 'installer-scripts/postremove.sh'}
 
 
@@ -349,22 +354,111 @@ def dependencies(boms):
     return components, edges, roots
 
 
-def import_requirements(path):
-    if path.suffix.lower() == '.class':
-        return None
-    with path.open('rb') as stream:
-        magic = stream.read(4)
+def has_fat_macho_header(stream, length):
+    # The ambiguous big-endian FAT_MAGIC uses fixed-width fat_arch records.
+    # Give a native-looking table precedence over the JVM class parser.
+    header = stream.read(24)
+    if len(header) != 24:
+        return False
+    count, cpu_type, _, offset, size, align = struct.unpack('>6I', header)
+    return (count > 0 and cpu_type > 0 and 8 + 20 * count <= offset
+            and size >= 4 and offset + size <= length and align < 32
+            and offset % (1 << align) == 0)
+
+
+def is_jvm_class(stream, length):
+    """Check the bounded class container, including its tables and end of file."""
+    if length > MAX_CLASS_BYTES:
+        return False
+    stream.seek(4)
+
+    def read(size):
+        result = stream.read(size)
+        if len(result) != size:
+            raise EOFError
+        return result
+
+    def number(size=2):
+        return int.from_bytes(read(size), 'big')
+
+    def skip(size):
+        end = stream.tell() + size
+        if end > length or stream.seek(end) != end:
+            raise EOFError
+
+    try:
+        minor, major, constants = struct.unpack('>3H', read(6))
+        if major < 45 or (major >= 56 and minor not in (0, 65535)) or not constants:
+            return False
+        tags = bytearray(constants)
+        widths = {3: 4, 4: 4, 5: 8, 6: 8, 7: 2, 8: 2, 9: 4, 10: 4, 11: 4,
+                  12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
+        index = 1
+        while index < constants:
+            tag = number(1)
+            tags[index] = tag
+            if tag == 1:
+                skip(number())
+            else:
+                skip(widths[tag])
+            index += 2 if tag in (5, 6) else 1
+        if index != constants:
+            return False
+
+        def reference(tag, allow_zero=False):
+            index = number()
+            if index == 0 and allow_zero:
+                return
+            if index >= constants or tags[index] != tag:
+                raise ValueError('invalid class constant reference')
+
+        def attributes():
+            for _ in range(number()):
+                reference(1)
+                skip(number(4))
+
+        skip(2)  # access_flags
+        reference(7)  # this_class
+        reference(7, allow_zero=True)  # super_class
+        for _ in range(number()):
+            reference(7)
+        for _ in range(2):  # fields and methods
+            for _ in range(number()):
+                skip(2)  # access_flags
+                reference(1)  # name_index
+                reference(1)  # descriptor_index
+                attributes()
+        attributes()
+        return stream.tell() == length
+    except (EOFError, KeyError, ValueError):
+        return False
+
+
+def native_format(stream, length):
+    magic = stream.read(4)
     if magic == b'\x7fELF':
-        command = ['readelf', '--dynamic', '--program-headers', '--version-info', str(path)]
-        kind = 'ELF'
-    elif magic[:2] == b'MZ':
-        command = ['llvm-readobj', '--coff-imports', str(path)]
-        kind = 'PE'
-    elif magic in (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'):
-        command = ['otool', '-L', str(path)]
-        kind = 'Mach-O'
-    else:
+        return 'ELF'
+    if magic[:2] == b'MZ':
+        return 'PE'
+    if magic in THIN_MACHO_MAGIC:
+        return 'Mach-O'
+    if magic in FAT_MACHO_MAGIC:
+        if magic == JVM_CLASS_MAGIC and not has_fat_macho_header(stream, length) and is_jvm_class(stream, length):
+            return None
+        return 'Mach-O'
+    return None
+
+
+def import_requirements(path):
+    with path.open('rb') as stream:
+        kind = native_format(stream, os.fstat(stream.fileno()).st_size)
+    if kind is None:
         return None
+    command = {
+        'ELF': ['readelf', '--dynamic', '--program-headers', '--version-info'],
+        'PE': ['llvm-readobj', '--coff-imports'],
+        'Mach-O': ['otool', '-L'],
+    }[kind] + [str(path)]
     inspector = shutil.which(command[0])
     if inspector is None:
         raise ValueError('native import inspector is unavailable for the actual release format')
@@ -392,22 +486,19 @@ def archived_import_requirements(stage, path, covered, checksum):
         if len(records) > MAX_FILES or len({item.filename for item in records}) != len(records):
             raise ValueError('release archive has ambiguous entries')
         for item in records:
-            if item.is_dir() or PurePosixPath(item.filename).suffix.lower() == '.class':
+            if item.is_dir():
                 continue
             with archive.open(item) as source:
-                magic = source.read(4)
-                native = magic == b'\x7fELF' or magic[:2] == b'MZ' or magic in (
-                    b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca')
-                if not native:
+                if native_format(source, item.file_size) is None:
                     continue
                 relative(item.filename)
                 if (path, item.filename) not in covered or item.file_size > MAX_BYTES:
                     raise ValueError('embedded native binary is not bound to its actual runtime graph or component')
                 with tempfile.TemporaryDirectory(prefix='ana-native-inventory-') as temporary:
                     binary = Path(temporary) / 'binary'
-                    total = len(magic)
+                    total = 0
+                    source.seek(0)
                     with binary.open('wb') as output:
-                        output.write(magic)
                         while chunk := source.read(1024 * 1024):
                             total += len(chunk)
                             if total > MAX_BYTES:

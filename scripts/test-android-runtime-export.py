@@ -18,9 +18,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def archive(name, body):
+    return archive_files({name: body})
+
+
+def archive_files(files):
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w") as value:
-        value.writestr(name, body)
+        for name, body in files.items():
+            value.writestr(name, body)
     return output.getvalue()
 
 
@@ -40,8 +45,14 @@ class AndroidRuntimeExportTests(unittest.TestCase):
         cls.producer = gradle_sbom
         cls.repository = "https://runtime.example.invalid/maven/"
         cls.coordinate = "org.ana.fixture:runtime-kmp:1.0.0"
+        cls.native_entry = "arm64-v8a/libfixture.so"
+        cls.native_bytes = b"\x7fELFfixture native member"
         cls.originals = {
-            "runtime-kmp-1.0.0.aar": archive("classes.jar", archive("Runtime.class", b"fixture class")),
+            "runtime-kmp-1.0.0.aar": archive_files({
+                "classes.jar": archive("Runtime.class", b"fixture class"),
+                "jni/" + cls.native_entry: cls.native_bytes,
+                "jni/x86_64/libfixture.so": b"\x7fELFfixture for another ABI",
+            }),
             "runtime-kmp-1.0.0-features.jar": archive("Feature.class", b"fixture feature\r\n\x1a"),
         }
         cls.sources = {cls.repository + "org/ana/fixture/runtime-kmp/1.0.0/" + name: body
@@ -60,10 +71,15 @@ class AndroidRuntimeExportTests(unittest.TestCase):
                     "variants": [{"name": "androidRuntimeElements-published",
                                   "attributes": {"org.gradle.usage": "java-runtime"}, "files": files}]}
         (published / "runtime-kmp-1.0.0.module").write_text(json.dumps(metadata))
-        (published / "runtime-kmp-1.0.0.pom").write_text(
+        pom = (
             "<project><!-- do_not_remove: published-with-gradle-metadata -->"
             "<modelVersion>4.0.0</modelVersion><groupId>org.ana.fixture</groupId>"
-            "<artifactId>runtime-kmp</artifactId><version>1.0.0</version><packaging>aar</packaging></project>")
+            "<artifactId>runtime-kmp</artifactId><version>1.0.0</version><packaging>aar</packaging>"
+            "<licenses><license><name>Fixture License</name>"
+            "<url>https://runtime.example.invalid/LICENSE</url></license></licenses></project>")
+        (published / "runtime-kmp-1.0.0.pom").write_text(pom)
+        cls.sources[cls.repository + "org/ana/fixture/runtime-kmp/1.0.0/runtime-kmp-1.0.0.pom"] = pom.encode()
+        cls.sources["https://runtime.example.invalid/LICENSE"] = b"Published runtime license"
         (cls.root / "settings.gradle").write_text(
             "dependencyResolutionManagement { repositories { maven { url = uri('repository') } } }\n"
             "rootProject.name='android-runtime-source-fixture'\ninclude(':app')\n")
@@ -151,6 +167,40 @@ class AndroidRuntimeExportTests(unittest.TestCase):
             self.assertIsNone(producer.media3_font_receipt(source, licenses, [apk]))
             with self.assertRaisesRegex(ValueError, "font differs from its reviewed source"):
                 producer.media3_font_receipt(archive(producer.MEDIA3_FONT_ENTRY, changed), licenses, [apk])
+
+    def test_packaged_native_library_is_bound_to_verified_aar_and_license(self):
+        export = {**self.export, "repositories": [self.repository]}
+        for suffix, prefix in [("apk", "lib/"), ("aab", "base/lib/")]:
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as temporary:
+                stage = Path(temporary)
+                package = stage / ("ana." + suffix)
+                native = prefix + self.native_entry
+                package.write_bytes(archive_files({native: self.native_bytes,
+                    prefix + "arm64-v8a/libana_mobile.so": b"\x7fELFdistinct Cargo runtime"}))
+                _, receipts = self.producer.produce(export, stage, "ana", "1.0.0", "a" * 40,
+                    packages=[package], download=self.download)
+                receipt, = receipts
+                source = self.component["artifacts"]
+                aar = next(item for item in source if item["filename"].endswith(".aar"))
+                self.assertEqual(receipt["source"]["sha256"], aar["sha256"])
+                self.assertTrue(receipt["source"]["url"].endswith("/" + aar["filename"]))
+                self.assertEqual(receipt["dependencies"], ["pkg:maven/org.ana.fixture/runtime-kmp@1.0.0"])
+                self.assertEqual(receipt["files"], [{"path": package.name, "archive_entry": native,
+                    "sha256": hashlib.sha256(self.native_bytes).hexdigest()}])
+                license_, = receipt["licenses"]
+                self.assertEqual((stage / license_["path"]).read_bytes(), b"Published runtime license")
+
+    def test_packaged_native_library_requires_matching_path_and_bytes(self):
+        export = {**self.export, "repositories": [self.repository]}
+        for entry, body in [(self.native_entry, self.native_bytes + b"tampered"),
+                            ("arm64-v8a/libunknown.so", self.native_bytes)]:
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as temporary:
+                stage = Path(temporary)
+                apk = stage / "ana.apk"
+                apk.write_bytes(archive("lib/" + entry, body))
+                with self.assertRaisesRegex(ValueError, "no byte-identical member in a verified runtime AAR"):
+                    self.producer.produce(export, stage, "ana", "1.0.0", "a" * 40,
+                        packages=[apk], download=self.download)
 
 
 if __name__ == "__main__":
