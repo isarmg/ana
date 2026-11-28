@@ -203,7 +203,7 @@ python3 scripts/test-signing-secret-references.py
 if grep -R -I -n -E 'assembleDebug|app-debug[.]apk' "$release_workflow"; then
   fail "$release_workflow contains a debug APK publication path"
 fi
-if grep -q -F 'ANA_ANDROID_SIGNING_PKCS12_' .github/workflows/build.yml; then
+if grep -q -E '(ANA|XSZC)_ANDROID_SIGNING_PKCS12_' .github/workflows/build.yml; then
   fail "ordinary CI must not receive formal Android signing Secrets"
 fi
 

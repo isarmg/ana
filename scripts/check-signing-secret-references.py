@@ -12,12 +12,21 @@ ALLOWED_SECRETS = frozenset(
         "ANA_ANDROID_SIGNING_PKCS12_PASSWORD",
     }
 )
+SIGNING_FALLBACKS = {
+    name: name.replace("ANA_", "XSZC_", 1) for name in ALLOWED_SECRETS
+}
 
 
 def validate(text: str) -> set[str]:
     references: set[str] = set()
     for expression in re.finditer(r"\$\{\{(.*?)\}\}", text, re.DOTALL):
         body = expression.group(1)
+        fallback = re.fullmatch(
+            r"\s*secrets\.(ANA_\w+)\s*\|\|\s*secrets\.(XSZC_\w+)\s*", body
+        )
+        if fallback and SIGNING_FALLBACKS.get(fallback[1]) == fallback[2]:
+            references.add(fallback[1])
+            continue
         for context in re.finditer(r"\bsecrets\b", body, re.IGNORECASE):
             reference = re.match(
                 r"\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\b", body[context.end() :]

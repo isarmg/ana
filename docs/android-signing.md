@@ -4,7 +4,7 @@
 当前发布证书 SHA-256 为 `0cfc2811d48cdeab3e6d857029d879e001ab9531c06784b4d48d15a847771421`。
 正式 APK 使用这一固定签名身份；Debug APK 仅用于开发验证。
 
-GitHub 仓库 `isarmg/ana` 的 `android-signing` 环境保存两个秘密配置：
+GitHub 仓库 `isarmg/ana` 的 `android-signing` 环境使用以下秘密配置：
 
 - `ANA_ANDROID_SIGNING_PKCS12_BASE64`
 - `ANA_ANDROID_SIGNING_PKCS12_PASSWORD`
@@ -17,4 +17,4 @@ Release 工作流在 Rust/合同校验、Android JVM 测试与签名构建、iOS
 
 签名私钥另有受限权限的离线备份。仓库管理员应将备份转存至自己的加密存储并妥善保存密码；GitHub 秘密配置不能作为唯一可恢复备份。
 
-更名只调整 PKCS#12 条目别名和环境秘密键名；沿用同一证书、同一私钥和同一密码，证书 SHA-256 不变。工作流使用上述 `ANA_ANDROID_SIGNING_*` 秘密，并在 APK 发布前验证唯一签名证书及固定指纹。
+环境仍使用更名前的秘密名称时，发布任务从原有配置读取同一份证书和私钥，并在运行器的临时 PKCS#12 文件中把条目别名改为 `ana-android-release`。APK 发布前继续核验唯一签名证书及固定指纹。

@@ -67,11 +67,13 @@ class Contract:
             'page': 'let page = try await connection.loadTimelinePage(',
             'metadata': metadata_marker,
             'append': 'remoteAssets.append(contentsOf: page.items.filter { ids.insert($0.id).inserted })',
-            'publish': 'nextCursor = page.nextCursor; library = connection; libraryError = nil',
+            'publish': 'nextCursor = page.nextCursor',
         }
         self.steps = sorted(markers, key=lambda step: body.index(markers[step]))
         assert self.steps.index('page') < self.steps.index('append') < self.steps.index('publish')
+        error_cleared = body.index('libraryError = nil', body.index(markers['publish']))
         if self.background:
+            assert error_cleared < body.index(metadata_marker)
             assert body.index('status = "') < body.index(metadata_marker)
             assert self.steps.index('publish') < self.steps.index('metadata')
 

@@ -40,6 +40,8 @@ class SigningSecretReferenceTests(unittest.TestCase):
             "${{ secrets.FOREIGN_ANDROID_SIGNING_PASSWORD }}",
             "${{ secrets . FOREIGN_ANDROID_SIGNING_PASSWORD }}",
             "${{ SECRETS.FOREIGN_ANDROID_SIGNING_PASSWORD }}",
+            "${{ secrets.XSZC_ANDROID_SIGNING_PKCS12_PASSWORD }}",
+            "${{ secrets.ANA_ANDROID_SIGNING_PKCS12_BASE64 || secrets.XSZC_ANDROID_SIGNING_PKCS12_PASSWORD }}",
         ):
             with self.subTest(expression=expression), self.assertRaises(ValueError):
                 checker.validate(self.workflow(f"  FOREIGN: {expression}\n"))
@@ -66,7 +68,7 @@ class SigningSecretReferenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             checker.validate(self.workflow("  FOREIGN: ${{\n    secrets . FOREIGN_KEY\n  }}\n"))
 
-    def test_actual_release_workflow_uses_only_canonical_bindings(self):
+    def test_actual_release_workflow_uses_only_approved_bindings(self):
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/release.yml"
         self.assertEqual(checker.validate(workflow.read_text()), checker.ALLOWED_SECRETS)
 

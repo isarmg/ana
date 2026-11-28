@@ -1,6 +1,6 @@
 # Android：安装、构建与排障
 
-当前源码候选版本 **1.0.0**，仅支持最新稳定系统系列 Android 17/API 37 及以上的 arm64-v8a 设备。Windows、Linux 和 macOS 在本页仅作为 Android 开发机，ana 没有对应的桌面应用。当前候选尚未发布，下列包名用于同版源码构建或新基线发行完成后的资产；安装前确认发行已完成。
+ana 支持 Android 17/API 37 及以上的 arm64-v8a 设备。Windows、Linux 和 macOS 可用作 Android 开发机。
 
 安装后按[第一次备份](../getting-started.md)登录和验证。两端共享的备份设置、任务操作和数据维护分别见[配置](../configuration.md)、[日常使用](../usage.md)及[维护应用数据](../operations.md)。
 
@@ -8,7 +8,7 @@
 
 ### 安装正式 APK
 
-获取当前 ana 构建对应的 `ana-android-1.0.0-arm64.apk` 和 `SHA256SUMS`。核对 APK 的 SHA-256 后，在手机打开文件，按系统提示为本次来源允许安装。
+在 [GitHub Releases](https://github.com/isarmg/ana/releases) 下载 `ana-android-1.0.1-arm64.apk` 和同版 `SHA256SUMS`。核对 APK 的 SHA-256 后，在手机打开文件，按系统提示为本次来源允许安装。
 
 电脑计算哈希：Linux 使用 `sha256sum 文件名`，macOS 使用 `shasum -a 256 文件名`，Windows PowerShell 使用 `Get-FileHash 文件名 -Algorithm SHA256`。结果应与同版清单对应行一致。
 
@@ -17,7 +17,7 @@
 ```sh
 adb devices
 adb shell getprop ro.product.cpu.abilist
-adb install -r ./ana-android-1.0.0-arm64.apk
+adb install -r ./ana-android-1.0.1-arm64.apk
 adb shell am start -n org.sarmg.ana/.MainActivity
 ```
 

@@ -10,11 +10,10 @@ plugins {
 val workspaceVersion = file("../../../VERSION").readText().trim()
 val emulatorTests = providers.gradleProperty("anaEmulatorTests").orNull == "true"
 
-val semanticVersion = workspaceVersion.substringBefore('-').split('.').map(String::toInt)
-require(semanticVersion.size == 3) { "Workspace version must use major.minor.patch" }
-require(workspaceVersion == "1.0.0") {
-    "This release builds ana 1.0.0"
+require(Regex("""\d+\.\d{1,3}\.\d{1,3}""").matches(workspaceVersion)) {
+    "Workspace version must use major.minor.patch with at most three digits each for minor and patch"
 }
+val semanticVersion = workspaceVersion.split('.').map(String::toInt)
 
 val releasePkcs12Path = providers
     .environmentVariable("ANA_ANDROID_SIGNING_PKCS12_PATH")

@@ -98,26 +98,34 @@ jobs:
           if-no-files-found: warn
       - name: Materialize and validate the current signing identity
         env:
-          ANA_ANDROID_SIGNING_PKCS12_BASE64: ${{ secrets.ANA_ANDROID_SIGNING_PKCS12_BASE64 }}
-          ANA_ANDROID_SIGNING_PKCS12_PASSWORD: ${{ secrets.ANA_ANDROID_SIGNING_PKCS12_PASSWORD }}
+          ANA_ANDROID_SIGNING_PKCS12_BASE64: ${{ secrets.ANA_ANDROID_SIGNING_PKCS12_BASE64 || secrets.XSZC_ANDROID_SIGNING_PKCS12_BASE64 }}
+          ANA_ANDROID_SIGNING_PKCS12_PASSWORD: ${{ secrets.ANA_ANDROID_SIGNING_PKCS12_PASSWORD || secrets.XSZC_ANDROID_SIGNING_PKCS12_PASSWORD }}
         run: |
+          umask 077
           test -n "$ANA_ANDROID_SIGNING_PKCS12_BASE64"
           test -n "$ANA_ANDROID_SIGNING_PKCS12_PASSWORD"
+          keystore="$RUNNER_TEMP/ana-android-release.p12"
           printf '%s' "$ANA_ANDROID_SIGNING_PKCS12_BASE64" \
-            | base64 --decode >"$RUNNER_TEMP/ana-android-release.p12"
-          test -s "$RUNNER_TEMP/ana-android-release.p12"
+            | base64 --decode >"$keystore"
+          test -s "$keystore"
           alias_line="$(
             openssl pkcs12 \
-              -in "$RUNNER_TEMP/ana-android-release.p12" \
+              -in "$keystore" \
               -passin env:ANA_ANDROID_SIGNING_PKCS12_PASSWORD \
               -clcerts -nokeys \
               | sed -n 's/^    friendlyName: //p'
           )"
+          if [[ "$alias_line" == xszc-android-release ]]; then
+            keytool -changealias -storetype PKCS12 -keystore "$keystore" \
+              -storepass:env ANA_ANDROID_SIGNING_PKCS12_PASSWORD \
+              -alias "$alias_line" -destalias "$ANA_ANDROID_SIGNING_KEY_ALIAS"
+            alias_line="$ANA_ANDROID_SIGNING_KEY_ALIAS"
+          fi
           test "$alias_line" = "$ANA_ANDROID_SIGNING_KEY_ALIAS"
       - name: Build the signed release APK
         env:
           ANA_ANDROID_SIGNING_PKCS12_PATH: ${{ runner.temp }}/ana-android-release.p12
-          ANA_ANDROID_SIGNING_PKCS12_PASSWORD: ${{ secrets.ANA_ANDROID_SIGNING_PKCS12_PASSWORD }}
+          ANA_ANDROID_SIGNING_PKCS12_PASSWORD: ${{ secrets.ANA_ANDROID_SIGNING_PKCS12_PASSWORD || secrets.XSZC_ANDROID_SIGNING_PKCS12_PASSWORD }}
         run: gradle -p clients/android assembleRelease
       - name: Verify and package the signed APK
         run: |
