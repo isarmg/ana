@@ -12,6 +12,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.ImeAction
@@ -28,7 +29,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 internal fun AccountDialog(context: Context, config: SecureConfig, onDismiss: () -> Unit, onConfigFailure: (String) -> Unit, onLoggedIn: () -> Unit) {
-    val savedRead = readConfiguration { config.connection() }
+    val savedRead = remember(config) { readConfiguration { config.connection() } }
     val savedConfiguration = savedRead.getOrNull()
     if (savedConfiguration == null) {
         val message = savedRead.exceptionOrNull()?.message ?: "本地凭据不可用"
@@ -99,31 +100,29 @@ internal fun AccountDialog(context: Context, config: SecureConfig, onDismiss: ()
             Surface(Modifier.widthIn(max = 320.dp).fillMaxWidth().testTag("account.dialog"), shape = AppShapes.dialog,
                 color = MaterialTheme.colorScheme.surfaceContainer) {
                 Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    val fieldColors = TextFieldDefaults.colors(
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent,
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
                     TextField(server, { server = it }, placeholder = { Text("服务器地址") },
                         singleLine = true, enabled = !busy, shape = AppShapes.field,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next, autoCorrectEnabled = false),
                         modifier = Modifier.fillMaxWidth().height(52.dp).testTag("account.server"),
-                        colors = TextFieldDefaults.colors(focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant, unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            disabledIndicatorColor = androidx.compose.ui.graphics.Color.Transparent))
+                        colors = fieldColors)
                     TextField(username, { username = it }, placeholder = { Text("用户名") },
                         singleLine = true, enabled = !busy, shape = AppShapes.field,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next, autoCorrectEnabled = false),
                         modifier = Modifier.fillMaxWidth().height(52.dp).testTag("account.username"),
-                        colors = TextFieldDefaults.colors(focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant, unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            disabledIndicatorColor = androidx.compose.ui.graphics.Color.Transparent))
+                        colors = fieldColors)
                     TextField(password, { password = it }, placeholder = { Text("密码") },
                         singleLine = true, enabled = !busy, shape = AppShapes.field,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done, autoCorrectEnabled = false),
                         keyboardActions = KeyboardActions(onDone = { login() }),
                         visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth().height(52.dp).testTag("account.password"),
-                        colors = TextFieldDefaults.colors(focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                            unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant, unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            disabledIndicatorColor = androidx.compose.ui.graphics.Color.Transparent))
+                        colors = fieldColors)
                     if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         FilledTonalButton(shape = AppShapes.control, enabled = !busy, onClick = { focus.clearFocus(); onDismiss() },

@@ -6,6 +6,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.OutputStream
@@ -150,12 +151,12 @@ class BackupApi(
         jsonRequest("$serverUrl/v1/assets/$assetId", "DELETE", "{}", expectJson = false)
     }
 
-    fun duplicateGroups(): org.json.JSONArray =
+    fun duplicateGroups(): JSONArray =
         jsonArrayRequest("$serverUrl/v1/duplicates?limit=50")
 
-    fun listAlbums(): org.json.JSONArray = jsonArrayRequest("$serverUrl/v1/albums")
+    fun listAlbums(): JSONArray = jsonArrayRequest("$serverUrl/v1/albums")
 
-    fun listTags(): org.json.JSONArray = jsonArrayRequest("$serverUrl/v1/tags")
+    fun listTags(): JSONArray = jsonArrayRequest("$serverUrl/v1/tags")
 
     fun createTag(name: String): JSONObject = jsonRequest(
         "$serverUrl/v1/tags",
@@ -211,7 +212,10 @@ class BackupApi(
 
     fun resolveTag(name: String): JSONObject {
         val tags = listTags()
-        (0 until tags.length()).map(tags::getJSONObject).firstOrNull { it.getString("name") == name }?.let { return it }
+        for (index in 0 until tags.length()) {
+            val tag = tags.getJSONObject(index)
+            if (tag.getString("name") == name) return tag
+        }
         // Server creation is idempotent for the account/name, including races.
         return createTag(name)
     }
@@ -219,26 +223,21 @@ class BackupApi(
     private fun jsonRequest(url: String, method: String, bodyText: String?, expectJson: Boolean = true, uploadOperation: Pair<String, String>? = null): JSONObject {
         val builder = authenticated(Request.Builder().url(url))
         uploadOperation?.let { (name, generation) -> builder.header(name, generation) }
-        when (method) {
-            "GET" -> builder.get()
-            "POST" -> builder.post((bodyText ?: "{}").toRequestBody(jsonType))
-            "PATCH" -> builder.patch((bodyText ?: "{}").toRequestBody(jsonType))
-            "DELETE" -> builder.delete((bodyText ?: "{}").toRequestBody(jsonType))
-            else -> error("unsupported method")
-        }
-        client.newCall(builder.build()).execute().use {
-            val text = it.body.string()
-            requireSuccess(it, text)
-            return if (expectJson && text.isNotBlank()) JSONObject(text) else JSONObject()
-        }
+        builder.method(method, if (method == "GET") null else (bodyText ?: "{}").toRequestBody(jsonType))
+        val text = checkedResponseText(builder.build(), expectJson)
+        return if (text.isNotBlank()) JSONObject(text) else JSONObject()
     }
 
-    private fun jsonArrayRequest(url: String): org.json.JSONArray {
+    private fun jsonArrayRequest(url: String): JSONArray {
         val request = authenticated(Request.Builder().url(url)).get().build()
-        client.newCall(request).execute().use {
-            val text = it.body.string()
-            requireSuccess(it, text)
-            return org.json.JSONArray(text)
+        return JSONArray(checkedResponseText(request))
+    }
+
+    private fun checkedResponseText(request: Request, readSuccessfulBody: Boolean = true): String {
+        return client.newCall(request).execute().use { response ->
+            val text = if (readSuccessfulBody || !response.isSuccessful) response.body.string() else ""
+            requireSuccess(response, text)
+            text
         }
     }
 

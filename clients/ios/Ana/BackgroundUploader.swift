@@ -24,24 +24,45 @@ struct LoginResponse: Decodable {
     let deviceId: UUID
 }
 
-final class BackgroundUploader: NSObject, URLSessionDataDelegate {
+final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unchecked Sendable {
+    private final class PartTransfer {
+        let operation: UUID
+        let task: URLSessionUploadTask
+        let completion: CheckedContinuation<Void, Error>
+        let progress: (Int64) -> Void
+        var errorBody = Data()
+        var lastProgressUpdate: TimeInterval = 0
+
+        init(operation: UUID, task: URLSessionUploadTask, completion: CheckedContinuation<Void, Error>,
+            progress: @escaping (Int64) -> Void) {
+            self.operation = operation
+            self.task = task
+            self.completion = completion
+            self.progress = progress
+        }
+    }
+
     private let client: RustClient
     private let serverURL: URL
     private let token: String
     private var session: URLSession!
     private let lock = NSLock()
-    private var completions: [Int: CheckedContinuation<Void, Error>] = [:]
-    private var progressHandlers: [Int: (Int64) -> Void] = [:]
-    private var errorBodies: [Int: Data] = [:]
-    private var lastProgressUpdates: [Int: TimeInterval] = [:]
+    private var transfers: [Int: PartTransfer] = [:]
 
     private var cancelled = false
 
     func cancel() {
         lock.lock()
+        guard !cancelled else {
+            lock.unlock()
+            return
+        }
         cancelled = true
+        let pending = Array(transfers.values)
+        transfers.removeAll()
         lock.unlock()
         session.invalidateAndCancel()
+        for transfer in pending { transfer.completion.resume(throwing: CancellationError()) }
     }
 
     private func checkCancellation() throws {
@@ -51,9 +72,6 @@ final class BackgroundUploader: NSObject, URLSessionDataDelegate {
         lock.unlock()
         guard !stopped else { throw CancellationError() }
     }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
-
     private let decoder: JSONDecoder = {
         let value = JSONDecoder()
         value.keyDecodingStrategy = .convertFromSnakeCase
@@ -65,13 +83,15 @@ final class BackgroundUploader: NSObject, URLSessionDataDelegate {
         return value
     }()
 
-    init(client: RustClient, serverURL: URL, token: String, profile: String, wifiOnly: Bool) {
+    init(client: RustClient, serverURL: URL, token: String, profile: String, wifiOnly: Bool,
+        sessionConfiguration: URLSessionConfiguration? = nil) {
         self.client = client
         self.serverURL = serverURL
         self.token = token
         super.init()
-        let configuration = URLSessionConfiguration.background(withIdentifier: MobileContractV1.uploadSession + "." + profile)
-        configuration.sessionSendsLaunchEvents = true
+        let configuration = sessionConfiguration ??
+            URLSessionConfiguration.background(withIdentifier: MobileContractV1.uploadSession + "." + profile)
+        if sessionConfiguration == nil { configuration.sessionSendsLaunchEvents = true }
         configuration.isDiscretionary = false
         configuration.allowsCellularAccess = !wifiOnly
         configuration.waitsForConnectivity = true
@@ -113,28 +133,55 @@ final class BackgroundUploader: NSObject, URLSessionDataDelegate {
             try ensureActive(jobId: job.jobId)
             var partRequest = authorized(path: "/v1/uploads/\(uploadId)/parts/\(index)", method: "PUT")
             partRequest.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            let task = session.uploadTask(with: partRequest, fromFile: URL(fileURLWithPath: path))
-            task.taskDescription = "\(job.jobId)|\(uploadId)|\(index)"
             let baseline = confirmedBytes
             var lastSent: Int64 = 0
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                lock.lock()
-                completions[task.taskIdentifier] = continuation
-                progressHandlers[task.taskIdentifier] = { sent in
-                    let current = max(0, sent)
-                    let delta = current >= lastSent ? current - lastSent : current
-                    lastSent = current
-                    transferredBytes(delta)
-                    progress(min(0.99, (baseline + Double(current)) / total))
-                }
-                lock.unlock()
-                task.resume()
+            try await uploadPart(partRequest, file: URL(fileURLWithPath: path),
+                description: "\(job.jobId)|\(uploadId)|\(index)") { sent in
+                let current = max(0, sent)
+                let delta = current >= lastSent ? current - lastSent : current
+                lastSent = current
+                transferredBytes(delta)
+                progress(min(0.99, (baseline + Double(current)) / total))
             }
+            try ensureActive(jobId: job.jobId)
             try client.markPart(job: job.jobId, index: index)
             confirmedBytes += Double(job.request.parts.first(where: { $0.index == index })?.size ?? 0)
         }
         try await finish(job: job, uploadId: uploadId)
         progress(1)
+    }
+
+    func uploadPart(_ request: URLRequest, file: URL, description: String, progress: @escaping (Int64) -> Void) async throws {
+        let operation = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                guard !cancelled, !Task.isCancelled else {
+                    lock.unlock()
+                    completion.resume(throwing: CancellationError())
+                    return
+                }
+                let task = session.uploadTask(with: request, fromFile: file)
+                task.taskDescription = description
+                transfers[task.taskIdentifier] = PartTransfer(operation: operation, task: task,
+                    completion: completion, progress: progress)
+                task.resume()
+                lock.unlock()
+            }
+        } onCancel: {
+            self.cancelPart(operation)
+        }
+    }
+
+    private func cancelPart(_ operation: UUID) {
+        lock.lock()
+        let transfer = transfers.first { $0.value.operation == operation }.flatMap {
+            transfers.removeValue(forKey: $0.key)
+        }
+        lock.unlock()
+        guard let transfer else { return }
+        transfer.task.cancel()
+        transfer.completion.resume(throwing: CancellationError())
     }
 
     // Reuse the prepared generation for retries, including after process restart.
@@ -170,37 +217,39 @@ final class BackgroundUploader: NSObject, URLSessionDataDelegate {
         guard let response = dataTask.response as? HTTPURLResponse,
             !(200..<300).contains(response.statusCode) else { return }
         lock.lock(); defer { lock.unlock() }
-        let retained = errorBodies[dataTask.taskIdentifier] ?? Data()
+        guard let transfer = transfers[dataTask.taskIdentifier] else { return }
         // Enough for the stable envelope; do not retain arbitrary error bodies.
-        errorBodies[dataTask.taskIdentifier] = retained + data.prefix(max(0, 16 * 1024 - retained.count))
+        transfer.errorBody.append(data.prefix(max(0, 16 * 1024 - transfer.errorBody.count)))
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
-        let completion = completions.removeValue(forKey: task.taskIdentifier)
-        progressHandlers.removeValue(forKey: task.taskIdentifier)
-        lastProgressUpdates.removeValue(forKey: task.taskIdentifier)
-        let body = errorBodies.removeValue(forKey: task.taskIdentifier) ?? Data()
+        let transfer = transfers.removeValue(forKey: task.taskIdentifier)
         lock.unlock()
-        if let error { completion?.resume(throwing: error); return }
-        guard let response = task.response as? HTTPURLResponse else {
-            completion?.resume(throwing: UploadFailure.invalidResponse); return
-        }
-        do { try UploadHTTPFailure.requireSuccess(response, data: body) }
-        catch { completion?.resume(throwing: error); return }
-        completion?.resume()
         // After process termination, durable Rust work is recovered by querying server missing parts.
+        guard let transfer else { return }
+        do {
+            if let error { throw error }
+            guard let response = task.response else { throw UploadFailure.invalidResponse }
+            try UploadHTTPFailure.requireSuccess(response, data: transfer.errorBody)
+            transfer.completion.resume()
+        } catch {
+            transfer.completion.resume(throwing: error)
+        }
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,
         totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
-        let shouldUpdate = now - (lastProgressUpdates[task.taskIdentifier] ?? 0) >= 0.1 ||
+        guard let transfer = transfers[task.taskIdentifier] else {
+            lock.unlock()
+            return
+        }
+        let shouldUpdate = now - transfer.lastProgressUpdate >= 0.1 ||
             (totalBytesExpectedToSend > 0 && totalBytesSent >= totalBytesExpectedToSend)
-        let handler = shouldUpdate ? progressHandlers[task.taskIdentifier] : nil
-        if handler != nil { lastProgressUpdates[task.taskIdentifier] = now }
+        if shouldUpdate { transfer.lastProgressUpdate = now }
         lock.unlock()
-        handler?(totalBytesSent)
+        if shouldUpdate { transfer.progress(totalBytesSent) }
     }
 
     private func finish(job: PreparedJob, uploadId: String) async throws {

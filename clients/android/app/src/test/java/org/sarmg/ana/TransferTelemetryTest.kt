@@ -73,4 +73,31 @@ class TransferTelemetryTest {
             DownloadTransfers.rows.value = DownloadTransfers.rows.value.filterNot { it.id == id }
         }
     }
+
+    @Test fun downloadPublicationAndCancellationKeepTheFirstTerminalOutcome() {
+        val profile = "download-publication-fixture"
+        val saved = DownloadTransfers.start(profile, "saved", 100)
+        val cancelled = DownloadTransfers.start(profile, "cancelled", 100)
+        val failed = DownloadTransfers.start(profile, "failed", 100)
+        try {
+            assertTrue(DownloadTransfers.beginPublishing(saved))
+            DownloadTransfers.cancelPending(saved)
+            DownloadTransfers.update(saved, bytes = 100, phase = "已保存到手机")
+            DownloadTransfers.cancelPending(saved)
+            assertTrue(DownloadTransfers.rows.value.single { it.id == saved }.isCompleted)
+
+            DownloadTransfers.cancelPending(cancelled)
+            assertFalse(DownloadTransfers.beginPublishing(cancelled))
+            DownloadTransfers.update(cancelled, bytes = 100, phase = "已保存到手机")
+            assertEquals("已取消", DownloadTransfers.rows.value.single { it.id == cancelled }.phase)
+
+            assertTrue(DownloadTransfers.beginPublishing(failed))
+            DownloadTransfers.cancelPending(failed)
+            DownloadTransfers.fail(failed, IllegalStateException("fixture publish failed"))
+            DownloadTransfers.cancelPending(failed)
+            assertEquals("下载失败：fixture publish failed", DownloadTransfers.rows.value.single { it.id == failed }.phase)
+        } finally {
+            DownloadTransfers.rows.value = DownloadTransfers.rows.value.filterNot { it.profile == profile }
+        }
+    }
 }

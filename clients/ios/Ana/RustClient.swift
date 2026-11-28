@@ -120,6 +120,10 @@ private struct Envelope<T: Decodable>: Decodable {
 
 private struct EmptyValue: Decodable {}
 
+private struct IgnoredValue: Decodable {
+    init(from _: Decoder) throws {}
+}
+
 final class RustClient: @unchecked Sendable {
     static func verifyFileBlake3(path: String, expectedSize: UInt64, expectedHash: String) throws -> Bool {
         let result = try nativeCall { output in
@@ -196,13 +200,13 @@ final class RustClient: @unchecked Sendable {
             "application_version": MobileContractV1.applicationVersion, "revision": MobileContractV1.revision,
             "state_epoch": MobileContractV1.stateEpoch, "command": command]
         let data = try JSONSerialization.data(withJSONObject: request)
-        let value: JSONValue? = try call { output in
+        let response = try decodeResponse(IgnoredValue.self) { output in
             data.withUnsafeBytes { bytes in
                 ana_transfer_v1(handle, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, output)
             }
         }
-        guard let value else { return NSNull() }
-        return try JSONSerialization.jsonObject(with: JSONEncoder().encode(value), options: [.fragmentsAllowed])
+        // Keep Foundation's original integer representation for cursors and sizes.
+        return response.raw
     }
 
     func next(stagingRoot: String) throws -> PreparedJob? {
@@ -243,10 +247,15 @@ final class RustClient: @unchecked Sendable {
     }
 
     private func call<T: Decodable>(_ operation: (UnsafeMutablePointer<XcscFfiResultV1>) -> Int32) throws -> T? {
+        try decodeResponse(T.self, operation).decoded
+    }
+
+    private func decodeResponse<T: Decodable>(_: T.Type, _ operation: (UnsafeMutablePointer<XcscFfiResultV1>) -> Int32)
+        throws -> (decoded: T?, raw: Any) {
         let data = try nativeCall(operation).data
-        let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         let expectedKeys = Set(["product", "application_version", "revision", "state_epoch", "ok", "value", "error"])
-        guard raw.map({ Set($0.keys) }) == expectedKeys else {
+        guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            Set(raw.keys) == expectedKeys, let value = raw["value"] else {
             throw ClientFailure.message("ana 原生模块返回的响应字段与当前接口不匹配")
         }
         let envelope = try decoder.decode(Envelope<T>.self, from: data)
@@ -255,7 +264,7 @@ final class RustClient: @unchecked Sendable {
         guard envelope.ok && envelope.error == nil else {
             throw ClientFailure.message("ana 原生模块返回的成功响应无效")
         }
-        return envelope.value
+        return (envelope.value, value)
     }
 }
 

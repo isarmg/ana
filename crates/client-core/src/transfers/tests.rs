@@ -748,6 +748,64 @@ fn missing_prepared_part_releases_job_for_a_fresh_source() {
         blake3::hash(b"87654321").to_hex().to_string()
     );
 }
+
+#[test]
+fn retrying_a_manual_batch_reexports_missing_prepared_parts() {
+    let root = tempfile::tempdir().unwrap();
+    let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
+    let source = staging.join("sources/photo");
+    PrivateDirectory::create(&staging).unwrap();
+    fs::create_dir(staging.join("sources")).unwrap();
+    fs::write(&source, b"12345678").unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let batch_id = batch(&client);
+    let mut input = resource(&source, Some(&batch_id));
+    input.remove_source_after_prepare = true;
+    let job = client.enqueue(input.clone()).unwrap();
+    client
+        .transfer(request(
+            json!({"op":"set_item","batch_id":batch_id,"item_id":"selected","state":"queued"}),
+        ))
+        .unwrap();
+    let prepared = client.next_prepared(&staging).unwrap().unwrap();
+    assert!(!source.exists());
+    fs::remove_file(&prepared.local_parts[0].path).unwrap();
+    assert!(client.next_prepared(&staging).unwrap().is_none());
+
+    client
+        .transfer(request(json!({"op":"retry_batch","batch_id":batch_id})))
+        .unwrap();
+    let pending = client
+        .transfer(request(json!({"op":"next_pending_item"})))
+        .unwrap();
+    assert_eq!(pending["batch_id"], batch_id);
+    assert_eq!(
+        client.transfer(request(json!({"op":"link_resource","batch_id":batch_id,
+            "item_id":"selected","asset":"asset","resource":"original","modified_ms":1,"source_size":8}))).unwrap(),
+        json!(false)
+    );
+    fs::write(&source, b"12345678").unwrap();
+    assert_eq!(client.enqueue(input).unwrap(), job);
+    let rebuilt = client.next_prepared(&staging).unwrap().unwrap();
+    assert_eq!(rebuilt.generation_id, prepared.generation_id);
+}
+
+#[test]
+fn a_cleanup_error_does_not_fail_committed_preparation() {
+    let root = tempfile::tempdir().unwrap();
+    let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
+    let source = root.path().join("photo");
+    fs::write(&source, b"12345678").unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let job_id = client.enqueue(resource(&source, None)).unwrap();
+    let job_directory = staging.join(&job_id);
+    PrivateDirectory::create(&staging).unwrap();
+    fs::create_dir(&job_directory).unwrap();
+    fs::write(job_directory.join("leftover"), b"unrelated").unwrap();
+    let prepared = client.next_prepared(&staging).unwrap().unwrap();
+    assert_eq!(prepared.job_id, job_id);
+    assert_eq!(client.stats().unwrap().ready, 1);
+}
 #[test]
 fn reselecting_failed_unprepared_work_uses_the_new_source_copy() {
     let root = tempfile::tempdir().unwrap();
@@ -856,6 +914,9 @@ fn receipt_is_atomic_and_thumbnail_failure_does_not_erase_original_success() {
     assert_eq!(client.stats().unwrap().complete, 0);
     receipt["content_blake3"] = json!(job.request.content_blake3);
     client.transfer(request(receipt)).unwrap();
+    client
+        .mark_failed(&id, "late transport error", true)
+        .unwrap();
     let mut thumbnail = input;
     thumbnail.source_resource_id = "thumbnail".into();
     thumbnail.role = "thumbnail".into();

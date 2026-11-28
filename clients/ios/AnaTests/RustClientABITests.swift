@@ -42,6 +42,18 @@ final class RustClientABITests: XCTestCase {
         XCTAssertEqual(ClientFailure.message("备份记录暂时不可用").localizedDescription, "备份记录暂时不可用")
     }
 
+    func testGalleryCursorRetainsFullIntegerPrecision() throws {
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let root = try BackupDirectory.canonicalSystemDirectory(temporary)
+        let client = try RustClient(databasePath: root.appendingPathComponent(MobileContractV1.databaseFilename).path)
+        let sequence: Int64 = 9_007_199_254_740_993
+        try client.transfer(["op": "gallery", "command": ["op": "begin_snapshot", "sequence": sequence]])
+        let state = try client.transfer(["op": "gallery", "command": ["op": "state"]]) as? [String: Any]
+        XCTAssertEqual(state?["sequence"] as? Int64, sequence)
+    }
+
     func testDeviceSessionRefreshReusesQueueAndIdentityDriftFailsClosed() throws {
         let server = "https://backup.example.com"
         let account = UUID(), replacement = UUID(), device = UUID()

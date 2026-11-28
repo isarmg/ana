@@ -386,7 +386,7 @@ impl Client {
                 "UPDATE jobs SET file_path=?2,filename=?3,mime_type=?4,
                     source_created_at_ms=?5,metadata_json=?6,
                     remove_source_after_prepare=?7,prepared_json=NULL,upload_id=NULL,
-                    state='discovered',retry_count=0,next_retry_ms=0,error=NULL,updated_at_ms=?8
+                    state='discovered',retry_count=0,next_retry_ms=0,retry_blocked=0,error=NULL,updated_at_ms=?8
                     WHERE id=?1",
                 params![
                     id,
@@ -441,7 +441,7 @@ impl Client {
         };
         tx.commit()?;
         if unreferenced_source {
-            let _ = remove_discarded_staging_source(Path::new(&input.file_path));
+            let _ = remove_staging_source(Path::new(&input.file_path), None);
         }
         Ok(id)
     }
@@ -706,17 +706,11 @@ impl Client {
             params![job_id, prepared_json, now_ms()],
         )?;
         drop(connection);
-        gc_staging_generations(staging.path(), job_id, &generation_id)?;
+        // The prepared job is durable. A failed cleanup stays eligible for a
+        // later sweep and must not put the job back into retry_wait.
+        let _ = gc_staging_generations(staging.path(), job_id, &generation_id);
         if input.remove_source_after_prepare {
-            let source = Path::new(&input.file_path);
-            let sources = staging.path().join("sources");
-            if source.parent() == Some(sources.as_path())
-                && fs::symlink_metadata(&sources)?.is_dir()
-                && !fs::symlink_metadata(&sources)?.file_type().is_symlink()
-                && !fs::symlink_metadata(source)?.file_type().is_symlink()
-            {
-                fs::remove_file(source)?;
-            }
+            let _ = remove_staging_source(Path::new(&input.file_path), Some(staging.path()));
         }
         Ok(prepared)
     }
@@ -792,14 +786,17 @@ impl Client {
         block_automatic_retry: bool,
     ) -> Result<(), ClientError> {
         let mut connection = self.lock_connection()?;
-        let retries: u32 = connection
+        let (retries, state): (u32, String) = connection
             .query_row(
-                "SELECT retry_count FROM jobs WHERE id = ?1",
+                "SELECT retry_count,state FROM jobs WHERE id = ?1",
                 params![job_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .ok_or(ClientError::NotFound)?;
+        if state == "complete" {
+            return Ok(());
+        }
         let state = if retryable { "retry_wait" } else { "failed" };
         let exponent = retries.min(10);
         let backoff = (2_000_i64 * (1_i64 << exponent)).min(3_600_000);
@@ -814,7 +811,7 @@ impl Client {
             0
         };
         connection.execute(
-            "UPDATE jobs SET state = ?2, retry_count = retry_count + 1, next_retry_ms = ?3, error = ?4, updated_at_ms = ?5, retry_blocked=?6 WHERE id = ?1",
+            "UPDATE jobs SET state = ?2, retry_count = retry_count + 1, next_retry_ms = ?3, error = ?4, updated_at_ms = ?5, retry_blocked=?6 WHERE id = ?1 AND state!='complete'",
             params![job_id, state, deadline, error, now_ms(), block_automatic_retry],
         )?;
         Ok(())
@@ -921,7 +918,7 @@ fn thumbnail_parent_size(metadata_json: Option<&str>) -> Option<u64> {
         .as_u64()
 }
 
-fn remove_discarded_staging_source(path: &Path) -> Result<(), ClientError> {
+fn remove_staging_source(path: &Path, expected_root: Option<&Path>) -> Result<(), ClientError> {
     let Some(sources) = path.parent() else {
         return Ok(());
     };
@@ -930,6 +927,7 @@ fn remove_discarded_staging_source(path: &Path) -> Result<(), ClientError> {
     };
     if sources.file_name().and_then(|value| value.to_str()) != Some("sources")
         || staging.file_name().and_then(|value| value.to_str()) != Some(MOBILE_STAGING_DIRECTORY)
+        || expected_root.is_some_and(|root| root != staging)
     {
         return Ok(());
     }

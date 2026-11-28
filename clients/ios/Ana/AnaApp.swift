@@ -27,10 +27,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 let succeeded = await BackupCoordinator.shared.runBackup(automatic: BackupCoordinator.shared.backupPreferences.autoBackup)
                 processing.setTaskCompleted(success: succeeded && !Task.isCancelled)
             }
-            processing.expirationHandler = {
-                work.cancel()
-                Task { @MainActor in BackupCoordinator.shared.stopTransfers() }
-            }
+            processing.expirationHandler = { work.cancel() }
         }
         return true
     }

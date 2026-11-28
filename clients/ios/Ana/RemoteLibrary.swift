@@ -95,11 +95,14 @@ struct RemoteLibrary {
             let (data, response) = try await session.data(for: authorized(url: url, method: "GET"))
             try requireSuccess(response)
             let page = try decoder.decode(TimelinePage.self, from: data)
-            guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                let items = raw["items"] else { throw RemoteLibraryError.invalidResponse }
             guard page.nextCursor == nil || page.nextCursor != cursor else { throw RemoteLibraryError.invalidCursor }
-            try store?.gallery(["op": "save_page", "query_key": key, "cursor": cursor as Any? ?? NSNull(),
-                "items": items, "next_cursor": raw["next_cursor"] ?? NSNull()])
+            try Task.checkCancellation()
+            if let store, let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let items = raw["items"] {
+                // A local cache write failure must not hide a valid server page.
+                _ = try? store.gallery(["op": "save_page", "query_key": key, "cursor": cursor as Any? ?? NSNull(),
+                    "items": items, "next_cursor": raw["next_cursor"] ?? NSNull()])
+            }
             return page
         } catch {
             try Task.checkCancellation()
@@ -123,9 +126,7 @@ struct RemoteLibrary {
     }
 
     func albums() async throws -> [RemoteAlbum] {
-        let (data, response) = try await session.data(for: authorized(url: serverURL.appending(path: "/v1/albums"), method: "GET"))
-        try requireSuccess(response)
-        return try decoder.decode([RemoteAlbum].self, from: data)
+        try await get("/v1/albums")
     }
 
     func imageFile(_ resource: RemoteResource, maximum: Int64) async throws -> URL {
@@ -135,17 +136,15 @@ struct RemoteLibrary {
     }
 
     func tags() async throws -> [RemoteTag] {
-        let (data, response) = try await session.data(for: authorized(url: serverURL.appending(path: "/v1/tags"), method: "GET"))
-        try requireSuccess(response)
-        return try decoder.decode([RemoteTag].self, from: data)
+        try await get("/v1/tags")
     }
 
     func setFavorite(asset: RemoteAsset, value: Bool) async throws {
-        try await sendJSON(path: "/v1/assets/\(asset.assetId)", method: "PATCH", body: ["favorite": value])
+        try await send(path: "/v1/assets/\(asset.assetId)", method: "PATCH", body: ["favorite": value])
     }
 
     func setArchived(asset: RemoteAsset, value: Bool) async throws {
-        try await sendJSON(path: "/v1/assets/\(asset.assetId)", method: "PATCH", body: ["archived": value])
+        try await send(path: "/v1/assets/\(asset.assetId)", method: "PATCH", body: ["archived": value])
     }
 
     func addTag(named rawName: String, to asset: RemoteAsset) async throws {
@@ -154,32 +153,19 @@ struct RemoteLibrary {
         guard asset.tagNames.contains(name) || asset.tagNames.count < RemoteAsset.maximumTags else {
             throw RemoteLibraryError.server("每项媒体最多添加16个标签，请先移除一个标签")
         }
-        let (listData, listResponse) = try await session.data(for: authorized(
-            url: serverURL.appending(path: "/v1/tags"),
-            method: "GET"
-        ))
-        try requireSuccess(listResponse)
-        let tags = try decoder.decode([RemoteTag].self, from: listData)
+        let tags = try await self.tags()
         let tag: RemoteTag
         if let existing = tags.first(where: { $0.name == name }) {
             tag = existing
         } else {
-            var request = try authorized(url: serverURL.appending(path: "/v1/tags"), method: "POST")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: ["name": name])
-            let (data, response) = try await session.data(for: request)
-            try requireSuccess(response)
+            let data = try await mutate(path: "/v1/tags", method: "POST", body: ["name": name])
             tag = try decoder.decode(RemoteTag.self, from: data)
         }
         try await send(path: "/v1/tags/\(tag.tagId)/assets/\(asset.assetId)", method: "POST")
     }
 
     func removeTag(named name: String, from asset: RemoteAsset) async throws {
-        let (data, response) = try await session.data(for: authorized(
-            url: serverURL.appending(path: "/v1/tags"), method: "GET"
-        ))
-        try requireSuccess(response)
-        let tags = try decoder.decode([RemoteTag].self, from: data)
+        let tags = try await self.tags()
         guard let tag = tags.first(where: { $0.name == name }) else {
             throw RemoteLibraryError.server("标签不存在")
         }
@@ -187,12 +173,7 @@ struct RemoteLibrary {
     }
 
     func duplicateGroups() async throws -> [DuplicateGroup] {
-        let (data, response) = try await session.data(for: authorized(
-            url: serverURL.appending(path: "/v1/duplicates"),
-            method: "GET"
-        ))
-        try requireSuccess(response)
-        return try decoder.decode([DuplicateGroup].self, from: data)
+        try await get("/v1/duplicates")
     }
 
     func trash(asset: RemoteAsset) async throws {
@@ -210,10 +191,7 @@ struct RemoteLibrary {
 
     func restoreToPhotos(asset: RemoteAsset, progress: ((Int64) -> Void)? = nil) async throws -> String {
         guard let resource = asset.primary else { throw RemoteLibraryError.noPrimaryResource }
-        let (manifestData, manifestResponse) = try await session.data(for: authorized(
-            url: serverURL.appending(path: "/v1/resources/\(resource.id)"), method: "GET"))
-        try requireSuccess(manifestResponse)
-        let integrity = try decoder.decode(ResourceIntegrity.self, from: manifestData)
+        let integrity: ResourceIntegrity = try await get("/v1/resources/\(resource.id)")
         guard integrity.resourceId == resource.id, integrity.contentSize == resource.contentSize,
             integrity.contentPath == resource.contentPath, integrity.storageEncoding == .plainV1,
             resource.contentDigest == nil || integrity.contentBlake3 == resource.contentDigest else {
@@ -241,29 +219,32 @@ struct RemoteLibrary {
         try FileManager.default.moveItem(at: downloaded, to: temporary)
         try Task.checkCancellation()
         try await PHPhotoLibrary.shared().performChanges {
-            if resource.mimeType.hasPrefix("video/") {
-                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: temporary)
-            } else {
-                PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: temporary)
-            }
+            let options = PHAssetResourceCreationOptions()
+            options.originalFilename = resource.filename
+            let kind: PHAssetResourceType = asset.mediaKind == "video" ? .video : .photo
+            PHAssetCreationRequest.forAsset().addResource(with: kind, fileURL: temporary, options: options)
         }
         return resource.filename
     }
 
-    private func send(path: String, method: String) async throws {
-        var request = try authorized(url: serverURL.appending(path: path), method: method)
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data("{}".utf8)
-        let (data, response) = try await session.data(for: request)
+    private func get<Value: Decodable>(_ path: String) async throws -> Value {
+        let (data, response) = try await session.data(for: authorized(
+            url: serverURL.appending(path: path), method: "GET"))
         try requireSuccess(response, data: data)
+        return try decoder.decode(Value.self, from: data)
     }
 
-    private func sendJSON(path: String, method: String, body: [String: Any]) async throws {
+    private func send(path: String, method: String, body: [String: Any] = [:]) async throws {
+        _ = try await mutate(path: path, method: method, body: body)
+    }
+
+    private func mutate(path: String, method: String, body: [String: Any]) async throws -> Data {
         var request = try authorized(url: serverURL.appending(path: path), method: method)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (_, response) = try await session.data(for: request)
-        try requireSuccess(response)
+        let (data, response) = try await session.data(for: request)
+        try requireSuccess(response, data: data)
+        return data
     }
 
     private func authorized(url: URL, method: String) throws -> URLRequest {

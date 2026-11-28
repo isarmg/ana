@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.provider.MediaStore
+import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import java.io.File
 
@@ -38,6 +39,9 @@ data class RemoteAsset(
     val tagNames: List<String>,
     val resources: List<RemoteResource>,
 ) {
+    internal val original: RemoteResource? get() = resources.firstOrNull { it.role == "primary" }
+        ?: resources.firstOrNull { it.role != "thumbnail" }
+
     companion object { const val MAX_TAGS = 16 }
 }
 
@@ -46,16 +50,12 @@ object RemoteLibrary {
 
     suspend fun restore(context: Context, api: BackupApi, asset: RemoteAsset, profile: String,
         transferId: String? = null, checkCurrent: () -> Unit = {}): String {
-        val transfer = transferId ?: DownloadTransfers.start(profile,
-            asset.resources.firstOrNull { it.role == "primary" }?.filename ?: "媒体",
-            asset.resources.firstOrNull { it.role == "primary" }?.contentSize ?: 0)
+        val transfer = transferId ?: DownloadTransfers.start(profile, asset)
         var temporary: File? = null
         var destination: Uri? = null
         try {
             checkCurrent()
-            val resource = asset.resources.firstOrNull { it.role == "primary" }
-                ?: asset.resources.firstOrNull { it.role != "thumbnail" }
-                ?: error("该资产没有可恢复的原始资源")
+            val resource = asset.original ?: error("该资产没有可恢复的原始资源")
             val manifest = api.manifest(resource.id)
             check(manifest.getString("resource_id") == resource.id &&
                 manifest.getLong("content_size") == resource.contentSize &&
@@ -131,6 +131,7 @@ object RemoteLibrary {
                 check(copied == resource.contentSize) { "写入手机的文件长度不匹配" }
             } ?: error("无法打开恢复文件")
             checkCurrent()
+            if (!DownloadTransfers.beginPublishing(transfer)) throw CancellationException("下载已取消")
             check(context.contentResolver.update(uri,
                 ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) == 1) {
                 "无法完成恢复文件"
@@ -139,7 +140,7 @@ object RemoteLibrary {
             DownloadTransfers.update(transfer, bytes = resource.contentSize, phase = "已保存到手机")
             return resource.filename
         } catch (error: Exception) {
-            DownloadTransfers.update(transfer, phase = if (error is kotlinx.coroutines.CancellationException) "已取消" else "下载失败：${error.message}")
+            DownloadTransfers.fail(transfer, error)
             destination?.let { runCatching { context.contentResolver.delete(it, null, null) } }
             throw error
         } finally {

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Browser downloads have a byte budget during transfer, including unknown-length responses.
-final class BoundedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+final class BoundedDownload: NoRedirectDelegate, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let maximum: Int64
     private let acceptETag: ((String?) -> Bool)?
@@ -44,7 +44,6 @@ final class BoundedDownload: NSObject, URLSessionDataDelegate, @unchecked Sendab
         lock.lock(); defer { lock.unlock() }; cancelled = true
         if continuation != nil { finish(CancellationError()) }
     }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         lock.lock(); defer { lock.unlock() }
         guard !finished, let http = response as? HTTPURLResponse, http.statusCode == 200,

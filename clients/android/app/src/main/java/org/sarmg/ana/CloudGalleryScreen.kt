@@ -172,26 +172,21 @@ internal fun CloudGalleryScreen(context: Context, config: SecureConfig, profile:
             notice = if (page.cached) "正在显示离线缓存" else ""
             if (reset) scope.launch {
                 // Optional filter metadata must not delay paging or turn a good page into an error.
-                try {
-                    val latest = source.albums()
-                    if (requestGeneration != generation) return@launch
-                    albums = latest
-                } catch (error: CancellationException) { throw error }
-                catch (_: Exception) { /* Keep the last known album options while offline. */ }
-                if (requestGeneration != generation) return@launch
-                try {
-                    val latest = source.devices()
-                    if (requestGeneration != generation) return@launch
-                    devices = latest
-                } catch (error: CancellationException) { throw error }
-                catch (_: Exception) { /* Album and device metadata recover independently. */ }
-                if (requestGeneration != generation) return@launch
-                try {
-                    val latest = source.tags()
-                    if (requestGeneration != generation) return@launch
-                    tags = latest
-                } catch (error: CancellationException) { throw error }
-                catch (_: Exception) { /* Keep known tag choices while offline. */ }
+                suspend fun refreshOptions(read: suspend () -> List<Pair<String, String>>,
+                    apply: (List<Pair<String, String>>) -> Unit) {
+                    if (requestGeneration != generation) return
+                    try {
+                        val latest = read()
+                        if (requestGeneration == generation) apply(latest)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        // Keep the last known options while offline.
+                    }
+                }
+                refreshOptions(source::albums) { albums = it }
+                refreshOptions(source::devices) { devices = it }
+                refreshOptions(source::tags) { tags = it }
             }
         } catch (error: CancellationException) { throw error }
         catch (error: Exception) {
@@ -540,12 +535,13 @@ internal fun RemoteImage(context: Context, api: BackupApi?, profile: String, ass
                     // A thumbnail is only a progressive placeholder. Its failure
                     // must not prevent loading the independently stored preview.
                     try { bitmap = RemoteImageCache.load(context, api, profile, it, false) }
-                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (e: CancellationException) { throw e }
                     catch (_: Exception) { }
                 }
-                bitmap = RemoteImageCache.load(context, api, profile, resource, preview)
+                val loaded = RemoteImageCache.load(context, api, profile, resource, preview)
+                if (loaded != null) bitmap = loaded
             }
-            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = e.message ?: "图片加载失败" }
         }
     }

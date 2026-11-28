@@ -9,12 +9,12 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class SelectedMediaVersionInstrumentedTest {
-    private fun version(seconds: Long, generation: Long): SelectedMedia.MediaVersion =
+    private fun version(seconds: Long, generation: Long): MediaSourceVersion =
         MatrixCursor(arrayOf(MediaStore.MediaColumns.GENERATION_MODIFIED,
             MediaStore.MediaColumns.DATE_MODIFIED)).use {
             // Deliberately reorder the columns: version reads use their names.
             it.addRow(arrayOf(generation, seconds))
-            SelectedMedia.readVersion(it)
+            MediaSourceVersion.read(it)
         }
 
     @Test fun currentMetadataProvidesTheTimestampInsteadOfAQueuedSnapshot() {
@@ -33,7 +33,7 @@ class SelectedMediaVersionInstrumentedTest {
     }
 
     @Test fun zeroIsAValidVersion() {
-        assertEquals(SelectedMedia.MediaVersion(0L, 0L), version(0L, 0L))
+        assertEquals(MediaSourceVersion(0L, 0L), version(0L, 0L))
     }
 
     @Test fun unknownVersionFieldsCannotSilentlyBecomeZero() {
@@ -41,7 +41,7 @@ class SelectedMediaVersionInstrumentedTest {
             MatrixCursor(arrayOf(MediaStore.MediaColumns.DATE_MODIFIED,
                 MediaStore.MediaColumns.GENERATION_MODIFIED)).use {
                 it.addRow(values)
-                assertThrows(IllegalStateException::class.java) { SelectedMedia.readVersion(it) }
+                assertThrows(IllegalStateException::class.java) { MediaSourceVersion.read(it) }
             }
         }
     }
@@ -49,7 +49,7 @@ class SelectedMediaVersionInstrumentedTest {
     @Test fun missingMediaCannotSupplyAVersion() {
         MatrixCursor(arrayOf(MediaStore.MediaColumns.DATE_MODIFIED,
             MediaStore.MediaColumns.GENERATION_MODIFIED)).use {
-            assertThrows(IllegalStateException::class.java) { SelectedMedia.readVersion(it) }
+            assertThrows(IllegalStateException::class.java) { MediaSourceVersion.read(it) }
         }
     }
 }

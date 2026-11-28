@@ -28,6 +28,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -93,22 +94,61 @@ internal fun AppNavigation(context: Context, config: SecureConfig, onConfigRetry
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val profile = connection.profile
     var account by remember { mutableStateOf(false) }
+    var logoutPending by remember { mutableStateOf(false) }
+    var logoutNotice by remember { mutableStateOf("") }
+    val navigationScope = rememberCoroutineScope()
+    val requestLogin: () -> Unit = { if (!logoutPending) account = true }
+
+    fun logout() {
+        if (logoutPending) return
+        logoutPending = true
+        logoutNotice = ""
+        navigationScope.launch {
+            var committed = false
+            try {
+                withContext(Dispatchers.IO) { config.logout(connection) }
+                committed = true
+                DownloadQueue.cancelPending()
+                TransferTelemetry.reset()
+                accountRevision++
+                withContext(Dispatchers.IO) {
+                    try {
+                        androidx.work.WorkManager.getInstance(context).cancelAllWorkByTag(BackupScheduler.TAG).result.get()
+                    } finally {
+                        try { BackupApi(connection.server, connection.token).revokeSession() }
+                        catch (_: java.io.IOException) { /* Local sign-out works offline. */ }
+                    }
+                }
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: ConfigStorageException) {
+                configFailure = failure.message ?: "无法保存退出状态"
+            } catch (failure: Exception) {
+                if (committed) Toast.makeText(context, "已退出登录，后台停止调度未完成", Toast.LENGTH_LONG).show()
+                else logoutNotice = failure.message ?: "退出未完成，请重新读取实际状态"
+            } finally {
+                logoutPending = false
+            }
+        }
+    }
+
     Scaffold(containerColor = if (tab == 3) settingsBackgroundColor() else MaterialTheme.colorScheme.background, bottomBar = {
         AppTabBar(tab) { tab = it }
     }) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             key(profile, accountRevision) {
                 when (tab) {
-                    0 -> LocalGalleryScreen(context, config, profile, onSubmitted = { tab = 2 }, onLogin = { account = true })
+                    0 -> LocalGalleryScreen(context, config, profile, onSubmitted = { tab = 2 }, onLogin = requestLogin)
                     1 -> if (connection.token.isBlank()) {
                         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center,
                             horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
                             GalleryEmptyState("登录后查看云端照片", "随时浏览、收藏和下载已备份的媒体。", R.drawable.ic_cloud)
-                            Button(shape = AppShapes.control, onClick = { account = true }) { Text("登录账户") }
+                            Button(shape = AppShapes.control, enabled = !logoutPending, onClick = requestLogin) { Text("登录账户") }
                         }
                     } else CloudGalleryScreen(context, config, profile)
                     2 -> TransfersScreen(context, config, profile)
-                    else -> SettingsScreen(context, config, onLogin = { account = true }, onLoggedOut = { accountRevision++ },
+                    else -> SettingsScreen(context, config, onLogin = requestLogin, onLogout = ::logout,
+                        logoutPending = logoutPending, logoutNotice = logoutNotice,
                         onConfigFailure = { configFailure = it }, onConfigRetry = onConfigRetry)
                 }
             }
@@ -124,8 +164,9 @@ internal fun AppNavigation(context: Context, config: SecureConfig, onConfigRetry
 }
 
 @Composable
-internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () -> Unit, onLoggedOut: () -> Unit,
-    onConfigFailure: (String) -> Unit, onConfigRetry: () -> Unit) {
+internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () -> Unit, onLogout: () -> Unit,
+    onConfigFailure: (String) -> Unit, onConfigRetry: () -> Unit, logoutPending: Boolean = false,
+    logoutNotice: String = "") {
     val loaded = remember(config) { readConfiguration { config.settingsSnapshot() } }
     val snapshot = loaded.getOrNull()
     if (snapshot == null) {
@@ -138,7 +179,6 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
     val scope = rememberCoroutineScope()
     var albums by remember { mutableStateOf<List<DeviceAlbum>>(emptyList()) }
     var notice by remember { mutableStateOf("") }
-    var logoutPending by remember { mutableStateOf(false) }
     var albumsExpanded by remember { mutableStateOf(false) }
     var cacheLimit by remember { mutableIntStateOf(RemoteImageCache.limit(context)) }
     fun loadAlbums() { scope.launch { albums = withContext(Dispatchers.IO) { if (LocalCatalog.hasAccess(context)) runCatching { DeviceAlbums.list(context) }.getOrDefault(emptyList()) else emptyList() } } }
@@ -180,32 +220,14 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
                             if (snapshot.connection.token.isNotBlank()) Text("切换账户", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                         }
                     }
-                    if (snapshot.connection.token.isNotBlank()) TextButton(shape = AppShapes.control, enabled = !logoutPending, onClick = {
-                        logoutPending = true
-                        scope.launch {
-                            var committed = false
-                            try {
-                                withContext(Dispatchers.IO) { config.logout(snapshot.connection) }
-                                committed = true
-                                DownloadQueue.cancelPending()
-                                TransferTelemetry.reset()
-                                withContext(Dispatchers.IO) {
-                                    androidx.work.WorkManager.getInstance(context).cancelAllWorkByTag(BackupScheduler.TAG).result.get()
-                                    try { BackupApi(snapshot.connection.server, snapshot.connection.token).revokeSession() }
-                                    catch (_: java.io.IOException) { /* Local sign-out works offline. */ }
-                                }
-                            } catch (failure: kotlinx.coroutines.CancellationException) { throw failure }
-                            catch (failure: ConfigStorageException) { onConfigFailure(failure.message ?: "无法保存退出状态") }
-                            catch (failure: Exception) {
-                                if (committed) Toast.makeText(context, "已退出登录，后台停止调度未完成", Toast.LENGTH_LONG).show()
-                                else notice = failure.message ?: "退出未完成，请重新读取实际状态"
-                            } finally {
-                                logoutPending = false
-                                if (committed) onLoggedOut()
-                            }
+                    if (snapshot.connection.token.isNotBlank()) {
+                        TextButton(shape = AppShapes.control, enabled = !logoutPending, onClick = onLogout) {
+                            Text("退出", color = MaterialTheme.colorScheme.error)
                         }
-                    }) { Text("退出", color = MaterialTheme.colorScheme.error) }
+                    }
                 }
+                if (logoutNotice.isNotEmpty()) Text(logoutNotice, Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall)
             }
         }
         item {

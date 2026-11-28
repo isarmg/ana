@@ -13,7 +13,10 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import org.json.JSONObject
@@ -41,13 +44,23 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
         val preferences = settings.preferences
         if (credentials.token.isBlank() || profile != credentials.profile) return Result.failure()
         fun isCurrent() = !isStopped && config.connection() == credentials
+        val backupContext = currentCoroutineContext()
+        fun checkCurrent() {
+            backupContext.ensureActive()
+            if (!isCurrent()) throw CancellationException("账户已退出或切换")
+        }
         val automatic = inputData.getString(BackupScheduler.SOURCE_KEY) == BackupScheduler.SOURCE_AUTOMATIC
         if (automatic && !preferences.auto) return Result.success()
         val session = TransferStore.open(applicationContext, profile)
         val handle = session.handle
         val staging = session.paths.staging
+        var snapshot = BackupSnapshot(
+            state = "running",
+            message = "正在准备备份",
+            lastRunAt = System.currentTimeMillis(),
+            lastSuccessAt = config.snapshot().lastSuccessAt,
+        )
         val telemetrySession = TransferTelemetry.uploads.begin(profile)
-        var snapshot = BackupSnapshot(state = "running", message = "正在准备备份", lastRunAt = System.currentTimeMillis())
         try {
             val api = BackupApi(credentials.server, credentials.token)
             check(credentials.accountId.isNotBlank() && credentials.deviceId.isNotBlank()) {
@@ -65,9 +78,11 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                     val job = envelope.getJSONObject("value")
                     MobileContractV1.requireIdentity(job)
                     try {
-                        snapshot = snapshot.copy(message = "正在上传：${job.getJSONObject("request").getString("filename")}")
+                        val filename = job.getJSONObject("request").getString("filename")
+                        snapshot = snapshot.copy(message = "正在上传：$filename", currentItem = filename)
                         publish(config, credentials, snapshot, "上传资源", 0, 0)
-                        snapshot = snapshot.copy(uploadedBytes = snapshot.uploadedBytes + uploadJob(api, handle, job, config, credentials, telemetrySession))
+                        val uploaded = uploadJob(api, handle, job, profile, telemetrySession, ::checkCurrent)
+                        snapshot = snapshot.copy(uploadedBytes = snapshot.uploadedBytes + uploaded)
                         resourceCount++
                     } catch (error: ConfigStorageException) {
                         // The job can already be active before the first progress snapshot is written.
@@ -88,12 +103,12 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 val item = TransferStore.command(handle, "next_pending_item") as? JSONObject ?: break
                 if (resourceCount >= MAX_UPLOAD_ITEMS) return Result.retry()
                 val batchId = item.getString("batch_id")
-                if (TransferStore.items(handle, batchId).length() == 0) continue
+                // A failure in foreground scheduling must leave the selection pending.
+                snapshot = snapshot.copy(message = "正在准备所选原始文件", currentItem = "")
+                publish(config, credentials, snapshot, "准备", 0, 0)
                 try {
-                    snapshot = snapshot.copy(message = "正在准备所选原始文件")
-                    publish(config, credentials, snapshot, "准备", 0, 0)
-                    SelectedMedia.prepare(applicationContext, handle, staging, batchId, item)
-                } catch (error: kotlinx.coroutines.CancellationException) { throw error }
+                    SelectedMedia.prepare(applicationContext, handle, staging, batchId, item, ::checkCurrent)
+                } catch (error: CancellationException) { throw error }
                 catch (error: ConfigStorageException) { throw error }
                 catch (error: Exception) {
                     TransferStore.setItem(handle, batchId, item.getString("id"), "blocked",
@@ -113,9 +128,6 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 }
                 if (resourceCount >= MAX_UPLOAD_ITEMS) return Result.retry()
                 // Walk each collection once, draining each staged asset before reading another.
-                fun checkCurrent() {
-                    if (!isCurrent()) throw kotlinx.coroutines.CancellationException("账户已退出或切换")
-                }
                 val scan = MediaScanner(applicationContext).scan(handle, staging, ScanOptions(
                     preferences.photos, preferences.videos, preferences.camera, preferences.albums, MAX_SCAN_ITEMS),
                     checkCurrent = ::checkCurrent, drain = {
@@ -127,7 +139,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                     return Result.success()
                 }
                 val replaceMembers = !scan.limitReached && scan.libraryStable &&
-                    preferences.photos && preferences.videos && hasFullMediaAccess(preferences)
+                    preferences.photos && preferences.videos && hasMediaAccess(preferences, allowPartial = false)
                 for ((id, album) in scan.albums) {
                     checkCurrent()
                     api.syncAlbum(id, album.name, album.sourceAssetIds, replaceMembers)
@@ -139,35 +151,34 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
             val waiting = automaticMore || stats.getLong("retry_wait") > 0 || stats.getLong("ready") > 0 || stats.getLong("discovered") > 0
             config.saveSnapshot(snapshot.copy(state = if (waiting) "waiting" else "success",
                 message = if (waiting) "等待网络或系统重试；逐项结果见传输列表" else "本轮处理结束；逐项结果见传输列表",
-                lastSuccessAt = if (waiting) 0 else System.currentTimeMillis()), credentials)
+                currentItem = "", lastSuccessAt = if (waiting) snapshot.lastSuccessAt else System.currentTimeMillis()), credentials)
             return if (waiting) Result.retry() else Result.success()
         } catch (_: RunWindowComplete) {
             return Result.retry()
-        } catch (error: kotlinx.coroutines.CancellationException) {
+        } catch (error: CancellationException) {
             throw error
         } catch (error: ConfigStorageException) {
             throw error
         } catch (error: Exception) {
             if (isCurrent()) config.saveSnapshot(snapshot.copy(state = "waiting",
-                message = error.message ?: "等待网络或系统调度"), credentials)
+                message = error.message ?: "等待网络或系统调度", currentItem = ""), credentials)
             return if (uploadFailurePolicy(error).retryable) Result.retry() else Result.failure()
         } finally { TransferTelemetry.uploads.end(profile, telemetrySession) }
     }
 
     private class RunWindowComplete : Exception()
 
-    private fun uploadJob(api: BackupApi, handle: Long, job: JSONObject, config: SecureConfig,
-        credentials: SecureConfig.Connection, telemetrySession: String): Long {
-        val profile = credentials.profile
+    private fun uploadJob(api: BackupApi, handle: Long, job: JSONObject, profile: String,
+        telemetrySession: String, checkCurrent: () -> Unit): Long {
         val jobId = job.getString("job_id")
         val request = job.getJSONObject("request")
         val asset = request.getString("source_asset_id")
         val total = request.getLong("content_size").coerceAtLeast(1)
         TransferTelemetry.uploads.resource(profile, telemetrySession, asset)
         fun ensureActive() {
-            if (isStopped || config.connection() != credentials ||
-                TransferStore.command(handle, "active", JSONObject().put("job_id", jobId)) != true) {
-                throw kotlinx.coroutines.CancellationException("本次上传已取消或账户已切换")
+            checkCurrent()
+            if (TransferStore.command(handle, "active", JSONObject().put("job_id", jobId)) != true) {
+                throw CancellationException("本次上传已取消或账户已切换")
             }
         }
         try {
@@ -257,30 +268,22 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 PROGRESS_ITEM to snapshot.currentItem,
             ),
         )
-        setForeground(createForegroundInfo(snapshot.message, completed, total))
+        val foreground = createForegroundInfo(snapshot.message, completed, total)
+        try {
+            setForeground(foreground)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: IllegalStateException) {
+            throw java.io.IOException("等待系统允许后台备份", error)
+        }
     }
 
-    private fun hasMediaAccess(preferences: SecureConfig.BackupPreferences): Boolean {
-        val partial = ContextCompat.checkSelfPermission(
-            applicationContext,
-            android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
-        ) == PackageManager.PERMISSION_GRANTED
-        val photosAllowed = !preferences.photos || partial || ContextCompat.checkSelfPermission(
-            applicationContext,
-            android.Manifest.permission.READ_MEDIA_IMAGES,
-        ) == PackageManager.PERMISSION_GRANTED
-        val videosAllowed = !preferences.videos || partial || ContextCompat.checkSelfPermission(
-            applicationContext,
-            android.Manifest.permission.READ_MEDIA_VIDEO,
-        ) == PackageManager.PERMISSION_GRANTED
-        return photosAllowed && videosAllowed
-    }
-
-    private fun hasFullMediaAccess(preferences: SecureConfig.BackupPreferences): Boolean {
-        return (!preferences.photos || ContextCompat.checkSelfPermission(applicationContext,
-            android.Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED) &&
-            (!preferences.videos || ContextCompat.checkSelfPermission(applicationContext,
-                android.Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED)
+    private fun hasMediaAccess(preferences: SecureConfig.BackupPreferences, allowPartial: Boolean = true): Boolean {
+        fun granted(permission: String) =
+            ContextCompat.checkSelfPermission(applicationContext, permission) == PackageManager.PERMISSION_GRANTED
+        if (allowPartial && granted(android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)) return true
+        return (!preferences.photos || granted(android.Manifest.permission.READ_MEDIA_IMAGES)) &&
+            (!preferences.videos || granted(android.Manifest.permission.READ_MEDIA_VIDEO))
     }
 
     private fun createForegroundInfo(message: String, completed: Int, total: Int): ForegroundInfo {

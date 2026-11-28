@@ -9,81 +9,92 @@ internal class SessionDownloadQueue(
     private val restore: suspend (RemoteAsset, String, () -> Unit) -> Unit,
 ) {
     private data class Request(val asset: RemoteAsset, val profile: String, val transfer: String, val current: () -> Boolean,
-        val save: suspend (RemoteAsset, String, () -> Unit) -> Unit)
+        val save: suspend (RemoteAsset, String, () -> Unit) -> Unit) {
+        val key get() = profile to asset.id
+    }
     private val pending = ArrayDeque<Request>()
-    private val active = mutableMapOf<String, Request>()
+    private val active = mutableMapOf<Pair<String, String>, Request>()
     private var worker: Job? = null
     private var generation = 0
     private var telemetry: Pair<String, String>? = null
 
     @Synchronized fun enqueue(profile: String, assets: List<RemoteAsset>, current: () -> Boolean,
         save: suspend (RemoteAsset, String, () -> Unit) -> Unit = restore): Int {
-        if (!current()) return 0
+        if (!scope.isActive || !current()) return 0
         var added = 0
         for (asset in assets.distinctBy { it.id }) {
-            val key = "$profile/${asset.id}"
-            if (key in active) continue
-            val resource = asset.resources.firstOrNull { it.role == "primary" }
-                ?: asset.resources.firstOrNull { it.role != "thumbnail" }
-            val request = Request(asset, profile, DownloadTransfers.start(profile,
-                resource?.filename ?: "媒体", resource?.contentSize ?: 0, "等待下载", asset), current, save)
-            active[key] = request
-            pending.addLast(request); added++
+            if ((profile to asset.id) in active) continue
+            val request = Request(asset, profile,
+                DownloadTransfers.start(profile, asset, waiting = true), current, save)
+            active[request.key] = request
+            pending.addLast(request)
+            added++
         }
         if (worker == null && pending.isNotEmpty()) {
             val epoch = generation
-            worker = scope.launch(start = CoroutineStart.LAZY) { drain(epoch) }.also { it.start() }
+            val job = scope.launch(start = CoroutineStart.LAZY) { drain(epoch) }
+            worker = job
+            job.start()
         }
         return added
     }
 
     @Synchronized fun cancelPending() {
         generation++
-        worker?.cancel(); worker = null
-        active.values.forEach { DownloadTransfers.update(it.transfer, phase = "已取消") }
-        active.clear(); pending.clear()
-        telemetry?.let { TransferTelemetry.downloads.end(it.first, it.second) }; telemetry = null
+        val cancelled = worker
+        worker = null
+        active.values.forEach { DownloadTransfers.cancelPending(it.transfer) }
+        active.clear()
+        pending.clear()
+        telemetry?.let { TransferTelemetry.downloads.end(it.first, it.second) }
+        telemetry = null
+        cancelled?.cancel()
     }
 
     private suspend fun drain(epoch: Int) {
         val job = currentCoroutineContext().job
         var currentTelemetry: Pair<String, String>? = null
-        try { while (true) {
-            val request = synchronized(this) {
-                if (epoch != generation) return
-                if (pending.isEmpty()) { worker = null; return }
-                pending.removeFirst()
-            }
-            fun checkCurrent() {
-                job.ensureActive()
-                if (synchronized(this) { epoch != generation } || !request.current())
-                    throw CancellationException("账户已退出或切换")
-            }
-            try {
-                checkCurrent()
-                synchronized(this) {
-                    if (epoch != generation) throw CancellationException("下载队列已停止")
-                    if (currentTelemetry?.first != request.profile) {
-                        currentTelemetry?.let { TransferTelemetry.downloads.end(it.first, it.second) }
-                        currentTelemetry = request.profile to TransferTelemetry.downloads.begin(request.profile)
-                        telemetry = currentTelemetry
+        try {
+            while (true) {
+                val request = synchronized(this) {
+                    if (epoch != generation) return
+                    if (pending.isEmpty()) {
+                        worker = null
+                        return
                     }
-                    TransferTelemetry.downloads.resource(request.profile, currentTelemetry!!.second, request.transfer)
+                    pending.removeFirst()
                 }
-                DownloadTransfers.update(request.transfer, phase = "正在下载")
-                request.save(request.asset, request.transfer, ::checkCurrent)
-            } catch (error: CancellationException) {
-                DownloadTransfers.update(request.transfer, phase = "已取消")
-                if (!job.isActive) throw error
-            } catch (error: Exception) {
-                DownloadTransfers.update(request.transfer, phase = "下载失败：${error.message ?: "未知错误"}")
-            } finally {
-                synchronized(this) {
-                    val key = "${request.profile}/${request.asset.id}"
-                    if (active[key] === request) active.remove(key)
+                fun checkCurrent() {
+                    job.ensureActive()
+                    if (synchronized(this) { epoch != generation } || !request.current()) {
+                        throw CancellationException("账户已退出或切换")
+                    }
+                }
+                try {
+                    checkCurrent()
+                    synchronized(this) {
+                        if (epoch != generation) throw CancellationException("下载队列已停止")
+                        val lease = currentTelemetry?.takeIf { it.first == request.profile } ?: run {
+                            currentTelemetry?.let { TransferTelemetry.downloads.end(it.first, it.second) }
+                            (request.profile to TransferTelemetry.downloads.begin(request.profile)).also {
+                                currentTelemetry = it
+                                telemetry = it
+                            }
+                        }
+                        TransferTelemetry.downloads.resource(request.profile, lease.second, request.transfer)
+                    }
+                    DownloadTransfers.update(request.transfer, phase = "正在下载")
+                    request.save(request.asset, request.transfer, ::checkCurrent)
+                } catch (error: Exception) {
+                    DownloadTransfers.fail(request.transfer, error)
+                    if (error is CancellationException && !job.isActive) throw error
+                } finally {
+                    synchronized(this) {
+                        if (active[request.key] === request) active.remove(request.key)
+                    }
                 }
             }
-        } } finally {
+        } finally {
             synchronized(this) {
                 currentTelemetry?.let { TransferTelemetry.downloads.end(it.first, it.second) }
                 if (telemetry == currentTelemetry) telemetry = null

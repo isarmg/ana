@@ -38,7 +38,7 @@ class ConfigurationUnavailableInstrumentedTest {
             val failure = remember { mutableStateOf<String?>(null) }
             val message = failure.value
             if (message == null) {
-                SettingsScreen(context, config, onLogin = {}, onLoggedOut = {},
+                SettingsScreen(context, config, onLogin = {}, onLogout = {},
                     onConfigFailure = { failure.value = it }, onConfigRetry = {})
             } else {
                 ConfigurationUnavailableScreen(message) {}

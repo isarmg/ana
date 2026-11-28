@@ -87,6 +87,15 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, profile:
     fun toggle(row: JSONObject) {
         selectionState.toggle(row)
     }
+    fun finishOperation(active: Boolean, refresh: (Boolean) -> Unit) {
+        busy = false
+        if (active && queuedRefresh) {
+            val pendingScan = queuedScan
+            queuedRefresh = false
+            queuedScan = false
+            refresh(pendingScan)
+        }
+    }
     fun load(scan: Boolean = false) {
         if (busy) { queuedRefresh = true; queuedScan = queuedScan || scan; return }
         val query = LocalGalleryQuery(profile, album, kind, unbacked)
@@ -96,7 +105,13 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, profile:
         scope.launch {
             try {
                 if (!LocalCatalog.hasAccess(context)) {
-                    directory = LocalGalleryDirectory(); details.clear(); LocalThumbnailCache.invalidate(); albums = emptyMap(); resetSelection(); notice = ""
+                    directory = LocalGalleryDirectory()
+                    details.clear()
+                    LocalThumbnailCache.invalidate()
+                    albums = emptyMap()
+                    resetSelection()
+                    notice = ""
+                    setPreview(null)
                     loadedQuery = null
                     return@launch
                 }
@@ -110,6 +125,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, profile:
                 val fullAccess = LocalCatalog.hasFullAccess(context)
                 if (fullAccess) readDirectory() else {
                     directory = LocalGalleryDirectory(); details.clear(); LocalThumbnailCache.invalidate()
+                    entryGeneration++
                 }
                 if (changingFilter) gridState.requestScrollToItem(0)
                 if (scan || !fullAccess) {
@@ -117,56 +133,60 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, profile:
                     if (catalog != null) {
                         albums = catalog.albums
                         selectionState.values = selectionState.values.filterKeys { it in catalog.sources }
+                        val previewId = preview?.getString("source_id")
+                        if (previewId != null && previewId !in catalog.sources) setPreview(null)
                         LocalThumbnailCache.invalidate(catalog.changes)
                         readDirectory()
                     }
                 }
             } catch (e: CancellationException) { throw e
             } catch (e: Exception) { notice = e.message ?: "图库读取失败" } finally {
-                busy = false
-                if (queuedRefresh && isActive) {
-                    val pendingScan = queuedScan
-                    queuedRefresh = false; queuedScan = false; load(scan = pendingScan)
-                }
+                finishOperation(isActive) { load(scan = it) }
             }
         }
     }
-    fun selectScope(day: String? = null) { if (selectionState.active && !busy && LocalCatalog.hasAccess(context)) scope.launch {
+    fun selectScope(day: String? = null) {
+        if (!selectionState.active || busy || !LocalCatalog.hasAccess(context)) return
         busy = true
         val generation = selectionState.generation
         val query = LocalGalleryQuery(profile, album, kind, unbacked)
         val entries = if (day == null) directory.entries else directory.days[day].orEmpty()
-        try {
-            selectionState.selectScope(isCurrentQuery = { query == LocalGalleryQuery(profile, album, kind, unbacked) }) {
-                withContext(Dispatchers.IO) {
-                    val h = TransferStore.open(context, profile).handle
-                    entries.chunked(1000).flatMap { LocalCatalog.items(h, it.map { entry -> entry.id }) }
+        scope.launch {
+            try {
+                if (generation != selectionState.generation) return@launch
+                selectionState.selectScope(isCurrentQuery = {
+                    query == LocalGalleryQuery(profile, album, kind, unbacked) && LocalCatalog.hasAccess(context)
+                }) {
+                    withContext(Dispatchers.IO) {
+                        val h = TransferStore.open(context, profile).handle
+                        entries.chunked(1000).flatMap { LocalCatalog.items(h, it.map { entry -> entry.id }) }
+                    }
                 }
-            }
-        } catch (e: CancellationException) { throw e
-        } catch (e: Exception) {
-            if (selectionState.active && generation == selectionState.generation && query == LocalGalleryQuery(profile, album, kind, unbacked)) notice = e.message ?: "选择失败"
-        } finally {
-            busy = false
-            if (queuedRefresh) {
-                val pendingScan = queuedScan
-                queuedRefresh = false; queuedScan = false; load(scan = pendingScan)
+            } catch (e: CancellationException) { throw e
+            } catch (e: Exception) {
+                if (selectionState.active && generation == selectionState.generation && query == LocalGalleryQuery(profile, album, kind, unbacked)) notice = e.message ?: "选择失败"
+            } finally {
+                finishOperation(isActive) { load(scan = it) }
             }
         }
-    } }
+    }
     fun openEntry(entry: LocalGalleryEntry, select: Boolean = selectionState.active) {
         // Preview taps supersede one another; independent selection taps do not.
         if (!select) previewGeneration++
         // A selection intent owns the UI even while its details are still loading.
-        if (select) selectionState.invalidate()
+        if (select) {
+            selectionState.active = true
+            selectionState.invalidate()
+        }
         val previewRequest = previewGeneration
         val generation = entryGeneration
         val query = LocalGalleryQuery(profile, album, kind, unbacked)
         scope.launch {
             try {
                 val row = details.resolve(context, profile, entry)
-                if (generation != entryGeneration || query != LocalGalleryQuery(profile, album, kind, unbacked)) return@launch
-                if (select) { selectionState.active = true; toggle(row) }
+                if (generation != entryGeneration || query != LocalGalleryQuery(profile, album, kind, unbacked) ||
+                    !LocalCatalog.hasAccess(context)) return@launch
+                if (select) toggle(row)
                 else if (previewRequest == previewGeneration && !selectionState.active) setPreview(row)
             } catch (e: CancellationException) { throw e
             } catch (e: Exception) {
@@ -189,15 +209,12 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, profile:
                 }
                 // The saved batch still runs, but Cancel/new choices own the current UI.
                 if (generation == selectionState.generation) { resetSelection(); onSubmitted() }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (generation == selectionState.generation) notice = e.message ?: "提交失败"
-            }
-            finally {
-                busy = false
-                if (queuedRefresh) {
-                    val pendingScan = queuedScan
-                    queuedRefresh = false; queuedScan = false; load(scan = pendingScan)
-                }
+            } finally {
+                finishOperation(isActive) { load(scan = it) }
             }
         }
     }
@@ -236,7 +253,13 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, profile:
                 if (effectDirectory.entries.isEmpty()) return@collectLatest
                 val first = visible.minOrNull() ?: 0
                 val last = visible.maxOrNull() ?: minOf(23, effectDirectory.entries.lastIndex)
-                details.warm(context, profile, effectDirectory, first, last)
+                try {
+                    details.warm(context, profile, effectDirectory, first, last)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    notice = e.message ?: "图库详情读取失败"
+                }
                 val nearby = effectDirectory.entries.subList((first - 12).coerceAtLeast(0), (last + 37).coerceAtMost(effectDirectory.entries.size))
                 LocalThumbnailCache.prefetch(context, nearby, thumbnailSize)
             }
@@ -354,6 +377,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, profile:
                                     withContext(Dispatchers.IO) { TransferStore.gallery(TransferStore.open(context, profile).handle, "exclude", JSONObject()
                                         .put("source_id", row.getString("source_id")).put("excluded", !row.getBoolean("excluded"))) }
                                     setPreview(null); load()
+                                } catch (e: CancellationException) { throw e
                                 } catch (e: Exception) { notice = e.message ?: "操作失败" }
                             }
                         })

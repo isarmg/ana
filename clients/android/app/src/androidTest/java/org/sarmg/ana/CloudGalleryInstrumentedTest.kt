@@ -233,6 +233,32 @@ class CloudGalleryInstrumentedTest {
         compose.onNodeWithText("Recovered album").assertIsDisplayed()
     }
 
+    @Test fun repeatedServerCursorDoesNotReplaceCachedPage() {
+        val responseNumber = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val number = responseNumber.getAndIncrement()
+            val body = when (number) {
+                0 -> """{"items":[],"next_cursor":null}"""
+                1 -> """{"items":[],"next_cursor":"page-2"}"""
+                else -> """{"message":"Offline"}"""
+            }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(if (number < 2) 200 else 503).message("Gallery fixture")
+                .body(body.toResponseBody()).build()
+        }.build()
+        val profile = deviceProfileKey("https://backup.example.test", UUID.randomUUID().toString())
+        val api = BackupApi("https://backup.example.test", "fixture-token", client)
+        fun page() = GalleryCache.page(context, profile, api, "page-2",
+            trash = false, favorite = false, album = null, filters = CloudFilters())
+
+        assertFalse(page().cached)
+        repeat(2) {
+            val cached = page()
+            assertTrue(cached.cached)
+            assertNull(cached.nextCursor)
+        }
+    }
+
     @Test fun queuedDownloadSurvivesLeavingCloudComposition() {
         val profile = "view-queue-${UUID.randomUUID()}"
         val workerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

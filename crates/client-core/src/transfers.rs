@@ -4,6 +4,15 @@ use serde_json::{json, Value};
 const PROFILE_BINDING_QUERY: &str =
     "SELECT server,account_id,device_id FROM profile_binding WHERE singleton=1";
 
+type ProfileBinding = (String, String, String);
+
+fn profile_binding(tx: &mut Transaction<'_>) -> Result<Option<ProfileBinding>, sqlx::Error> {
+    tx.query_row(PROFILE_BINDING_QUERY, params![], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .optional()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TransferRequest {
@@ -120,14 +129,7 @@ impl Client {
             TransferCommand::Gallery { .. } => unreachable!(),
             TransferCommand::FailUpload { .. } => unreachable!(),
             TransferCommand::Binding {} => {
-                let binding: Option<(String, String, String)> = tx
-                    .query_row(
-                        PROFILE_BINDING_QUERY,
-                        params![],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()?;
-                binding.map_or(Value::Null, |(server, account_id, device_id)|
+                profile_binding(&mut tx)?.map_or(Value::Null, |(server, account_id, device_id)|
                     json!({"server":server,"account_id":account_id,"device_id":device_id}))
             }
             TransferCommand::Bind {
@@ -143,14 +145,7 @@ impl Client {
                         "invalid backup account identity".into(),
                     ));
                 }
-                let existing: Option<(String, String, String)> = tx
-                    .query_row(
-                        PROFILE_BINDING_QUERY,
-                        params![],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()?;
-                if let Some((bound_server, bound_account, bound_device)) = existing {
+                if let Some((bound_server, bound_account, bound_device)) = profile_binding(&mut tx)? {
                     if bound_server != server
                         || Uuid::parse_str(&bound_account).ok() != Some(account)
                         || Uuid::parse_str(&bound_device).ok() != Some(device)
@@ -271,9 +266,15 @@ impl Client {
                     "UPDATE backup_batches SET cancelled=0 WHERE id=?1",
                     params![batch_id],
                 )?;
-                tx.execute("UPDATE backup_batch_items SET state='pending',error=NULL WHERE batch_id=?1 AND state='blocked'", params![batch_id])?;
+                tx.execute("UPDATE backup_batch_items SET state='pending',error=NULL WHERE batch_id=?1
+                    AND (state='blocked' OR EXISTS(
+                        SELECT 1 FROM batch_jobs r JOIN jobs j ON j.id=r.job_id
+                        WHERE r.batch_id=backup_batch_items.batch_id AND r.item_id=backup_batch_items.id
+                          AND j.state IN ('failed','retry_wait') AND j.error LIKE 'prepared parts unavailable%'))",
+                    params![batch_id])?;
                 tx.execute("UPDATE jobs SET state=CASE WHEN prepared_json IS NULL THEN 'discovered' ELSE 'ready' END, next_retry_ms=0,error=NULL,retry_blocked=0
-                    WHERE state IN ('failed','retry_wait') AND id IN (SELECT job_id FROM batch_jobs WHERE batch_id=?1)", params![batch_id])?;
+                    WHERE state IN ('failed','retry_wait') AND COALESCE(error,'') NOT LIKE 'prepared parts unavailable%'
+                      AND id IN (SELECT job_id FROM batch_jobs WHERE batch_id=?1)", params![batch_id])?;
                 Value::Null
             }
             TransferCommand::ClearCompletedBatch { batch_id } => {
@@ -361,10 +362,14 @@ impl Client {
                 modified_ms,
                 source_size,
             } => {
-                let candidate: Option<(String, String, bool)> = tx.query_row("SELECT id,state,prepared_json IS NOT NULL FROM jobs WHERE source_asset_id=?1 AND source_resource_id=?2 AND modified_ms=?3 AND (?4 IS NULL OR source_size=?4) ORDER BY updated_at_ms DESC LIMIT 1", params![asset,resource,modified_ms,source_size], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-                let id = candidate.and_then(|(id, state, prepared)| {
-                    (prepared || !matches!(state.as_str(), "failed" | "retry_wait")).then_some(id)
-                });
+                let candidate: Option<(String, bool)> = tx.query_row(
+                    "SELECT id,state NOT IN ('failed','retry_wait') OR
+                        (prepared_json IS NOT NULL AND COALESCE(error,'') NOT LIKE 'prepared parts unavailable%')
+                     FROM jobs WHERE source_asset_id=?1 AND source_resource_id=?2 AND modified_ms=?3
+                         AND (?4 IS NULL OR source_size=?4) ORDER BY updated_at_ms DESC LIMIT 1",
+                    params![asset,resource,modified_ms,source_size], |r| Ok((r.get(0)?,r.get(1)?)),
+                ).optional()?;
+                let id = candidate.and_then(|(id, linkable)| linkable.then_some(id));
                 if let Some(id) = &id {
                     tx.execute("INSERT OR IGNORE INTO batch_jobs(batch_id,item_id,job_id) VALUES (?1,?2,?3)", params![batch_id,item_id,id])?;
                     tx.execute("UPDATE jobs SET state='ready',error=NULL,next_retry_ms=0,retry_blocked=0 WHERE id=?1 AND prepared_json IS NOT NULL AND state IN ('failed','retry_wait')", params![id])?;

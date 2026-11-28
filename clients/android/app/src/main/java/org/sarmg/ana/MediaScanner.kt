@@ -2,8 +2,10 @@ package org.sarmg.ana
 
 import android.content.ContentUris
 import android.content.Context
+import android.database.Cursor
 import android.graphics.Bitmap
 import android.media.ThumbnailUtils
+import android.net.Uri
 import android.provider.MediaStore
 import android.util.Size
 import kotlinx.coroutines.CancellationException
@@ -34,10 +36,62 @@ data class ScanResult(
 
 data class ScannedAlbum(val name: String, val sourceAssetIds: Set<String>)
 
+internal data class MediaSourceVersion(val modifiedMs: Long, val generation: Long) {
+    fun requireUnchanged(context: Context, uri: Uri) {
+        context.contentResolver.query(uri, columns, null, null, null)?.use {
+            check(read(it) == this) { "媒体在准备期间发生变化，请重试" }
+        } ?: error("无法确认媒体版本，请重试")
+    }
+
+    companion object {
+        private val columns = arrayOf(MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.GENERATION_MODIFIED)
+
+        fun read(cursor: Cursor): MediaSourceVersion {
+            check(cursor.moveToFirst()) { "所选媒体已不可访问，请重新选择" }
+            val modifiedColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+            val generationColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.GENERATION_MODIFIED)
+            check(!cursor.isNull(modifiedColumn) && !cursor.isNull(generationColumn)) {
+                "无法读取媒体版本，请重试"
+            }
+            return MediaSourceVersion(cursor.getLong(modifiedColumn) * 1000L, cursor.getLong(generationColumn))
+        }
+    }
+}
+
 class MediaScanner(private val context: Context) {
+    internal fun stageSource(uri: Uri, output: File, reportedSize: Long? = null, checkCurrent: () -> Unit) {
+        // Reserve room for preparing upload chunks as well as the staged copy.
+        val directory = requireNotNull(output.parentFile)
+        val budget = minOf(2L * 1024 * 1024 * 1024, (directory.usableSpace - 128L * 1024 * 1024) / 2)
+        check(budget > 0 && (reportedSize == null || reportedSize <= budget)) {
+            "暂存空间不足；单项上限 2 GiB，请释放空间后重试"
+        }
+        checkCurrent()
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            output.outputStream().use { target ->
+                val buffer = ByteArray(64 * 1024)
+                var copied = 0L
+                var lastCheck = System.nanoTime()
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    copied += count
+                    check(copied <= budget) { "媒体超过暂存预算" }
+                    target.write(buffer, 0, count)
+                    val now = System.nanoTime()
+                    if (now - lastCheck >= 100_000_000) {
+                        checkCurrent()
+                        lastCheck = now
+                    }
+                }
+            }
+        } ?: error("需要重新授权访问媒体")
+        checkCurrent()
+    }
+
     suspend fun scan(handle: Long, stagingRoot: File, options: ScanOptions,
         checkCurrent: () -> Unit, drain: suspend () -> Unit): ScanResult {
-        val sourceDir = File(stagingRoot, "sources").also { it.mkdirs() }
+        val sourceDir = File(stagingRoot, "sources").also { check(it.mkdirs() || it.isDirectory) }
         var discovered = 0
         var stagedAssets = 0
         var discoveredBytes = 0L
@@ -101,7 +155,7 @@ class MediaScanner(private val context: Context) {
 
     private suspend fun scanCollection(
         handle: Long,
-        collection: android.net.Uri,
+        collection: Uri,
         mediaKind: String,
         sourceDir: File,
         options: ScanOptions,
@@ -120,6 +174,7 @@ class MediaScanner(private val context: Context) {
             MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME,
             MediaStore.Images.ImageColumns.BUCKET_ID,
             MediaStore.MediaColumns.RELATIVE_PATH,
+            MediaStore.MediaColumns.GENERATION_MODIFIED,
         )
         var queued = 0
         var stagedAssets = 0
@@ -146,6 +201,7 @@ class MediaScanner(private val context: Context) {
             val bucketColumn = cursor.getColumnIndex(MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME)
             val bucketIdColumn = cursor.getColumnIndex(MediaStore.Images.ImageColumns.BUCKET_ID)
             val relativePathColumn = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+            val generationColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.GENERATION_MODIFIED)
             while (cursor.moveToNext()) {
                 if (stagedAssets >= limit) break
                 coroutineContext.ensureActive()
@@ -174,24 +230,20 @@ class MediaScanner(private val context: Context) {
                 val output = File(sourceDir, UUID.randomUUID().toString())
                 var primaryEnqueued = false
                 try {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        output.outputStream().use { target ->
-                            val budget = minOf(2L * 1024 * 1024 * 1024, (sourceDir.usableSpace - 128L * 1024 * 1024) / 2)
-                            val buffer = ByteArray(64 * 1024)
-                            var bytes = 0L
-                            while (true) {
-                                val n = input.read(buffer); if (n < 0) break
-                                bytes += n; check(bytes <= budget) { "媒体超过暂存预算" }
-                                target.write(buffer, 0, n)
-                            }
-                        }
-                    } ?: error("无法读取媒体内容，请重新授权")
+                    check(!cursor.isNull(modifiedColumn) && !cursor.isNull(generationColumn)) { "无法读取媒体版本，请重试" }
+                    val version = MediaSourceVersion(modifiedMs, cursor.getLong(generationColumn))
+                    val operation = coroutineContext
+                    stageSource(uri, output) {
+                        operation.ensureActive()
+                        checkCurrent()
+                    }
+                    version.requireUnchanged(context, uri)
                     // MediaStore.SIZE may lag behind the actual stream. Recheck using the bytes
                     // that will be queued, otherwise a stale size creates endless "new" work.
                     if (needsPrimary && !NativeBridgeV1.needsWithSize(handle, sourceId, sourceId,
                             modifiedMs, output.length())) {
                         needsPrimary = false
-                        if (!needsThumbnail) { output.delete(); continue }
+                        if (!needsThumbnail) continue
                     }
                     // A same-second source size change also invalidates the old thumbnail.
                     // MediaStore cannot distinguish same-second edits that keep both source
@@ -205,6 +257,8 @@ class MediaScanner(private val context: Context) {
                         .put("date_modified_ms", modifiedMs)
                     if (needsPrimary) {
                         readCaptureLocation(context, uri, output, mediaKind)?.putIn(metadata)
+                        operation.ensureActive()
+                        checkCurrent()
                         enqueue(
                             handle,
                             sourceId,
@@ -225,9 +279,12 @@ class MediaScanner(private val context: Context) {
                     }
                     if (needsThumbnail) {
                         createThumbnail(output, mediaKind, sourceDir)?.let { thumbnail ->
-                            if (needsPrimary || NativeBridgeV1.needsWithSize(handle, sourceId, thumbnailId,
-                                    modifiedMs, thumbnail.length())) {
-                                try {
+                            var thumbnailEnqueued = false
+                            try {
+                                operation.ensureActive()
+                                checkCurrent()
+                                if (needsPrimary || NativeBridgeV1.needsWithSize(handle, sourceId, thumbnailId,
+                                        modifiedMs, thumbnail.length())) {
                                     enqueue(
                                         handle,
                                         sourceId,
@@ -243,23 +300,21 @@ class MediaScanner(private val context: Context) {
                                             .put("source_size", output.length()),
                                         true,
                                     )
+                                    thumbnailEnqueued = true
                                     queued++
                                     bytes += thumbnail.length()
-                                } catch (error: Exception) {
-                                    thumbnail.delete()
-                                    throw error
                                 }
-                            } else thumbnail.delete()
+                            } finally {
+                                if (!thumbnailEnqueued) thumbnail.delete()
+                            }
                         }
-                        if (!needsPrimary) output.delete()
                     }
-                } catch (error: CancellationException) {
-                    if (!primaryEnqueued) output.delete()
-                    throw error
                 } catch (error: Exception) {
-                    if (!primaryEnqueued) output.delete()
+                    if (error is CancellationException || error is ConfigStorageException) throw error
                     failure = failure ?: error.message ?: "无法准备媒体"
                     skipped++
+                } finally {
+                    if (!primaryEnqueued) output.delete()
                 }
                 if (queued != before) {
                     stagedAssets++

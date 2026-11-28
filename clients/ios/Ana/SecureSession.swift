@@ -1,7 +1,7 @@
 import Foundation
 
 /// Credential-bearing requests never follow redirects, including login and image requests.
-final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }

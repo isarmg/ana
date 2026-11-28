@@ -107,9 +107,10 @@ from pathlib import Path
 source = Path("clients/android/app/src/main/java/org/sarmg/ana/CloudGalleryScreen.kt").read_text()
 page = source.split("suspend fun loadPage(reset: Boolean)", 1)[1].split("    fun load(reset:", 1)[0]
 metadata = page.split("if (reset) scope.launch {", 1)[1]
-assert page.index("assets = (assets + page.items)") < page.index("source.albums()")
+assert page.index("assets = (assets + page.items)") < page.index("if (reset) scope.launch {")
+assert metadata.index("val latest = read()") < metadata.index("if (requestGeneration == generation) apply(latest)")
 for kind in ("albums", "devices", "tags"):
-    assert f"val latest = source.{kind}()\n                    if (requestGeneration != generation) return@launch\n                    {kind} = latest" in metadata
+    assert f"refreshOptions(source::{kind}) {{ {kind} = it }}" in metadata
 print("Android filter metadata refresh source contract passed (native UI not executed)")
 PYMETADATA
 

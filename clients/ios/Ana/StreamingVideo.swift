@@ -10,16 +10,24 @@ final class VideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     let resource: RemoteResource
     private let lock = NSLock()
     private var streams: [ObjectIdentifier: VideoByteStream] = [:]
+    private var stopped = false
     init(library: RemoteLibrary, resource: RemoteResource) { self.library = library; self.resource = resource }
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
         do {
             let url = try SecureSession.resolve(resource.contentPath, base: library.serverURL)
             let id = ObjectIdentifier(request)
             let stream = VideoByteStream(request: request, url: url, token: library.token, resource: resource) { [weak self] in
-                self?.lock.lock(); self?.streams.removeValue(forKey: id); self?.lock.unlock()
+                guard let self else { return }
+                self.lock.lock()
+                self.streams.removeValue(forKey: id)
+                self.lock.unlock()
             }
-            lock.lock(); streams[id] = stream; lock.unlock()
-            stream.start(); return true
+            lock.lock()
+            let shouldStart = !stopped
+            if shouldStart { streams[id] = stream }
+            lock.unlock()
+            if shouldStart { stream.start() } else { stream.cancel() }
+            return true
         } catch { request.finishLoading(with: error); return true }
     }
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel request: AVAssetResourceLoadingRequest) {
@@ -27,11 +35,15 @@ final class VideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
         stream?.cancel()
     }
     func cancel() {
-        lock.lock(); let pending = Array(streams.values); streams.removeAll(); lock.unlock()
+        lock.lock()
+        stopped = true
+        let pending = Array(streams.values)
+        streams.removeAll()
+        lock.unlock()
         pending.forEach { $0.cancel() }
     }
 }
-private final class VideoByteStream: NSObject, URLSessionDataDelegate {
+private final class VideoByteStream: NoRedirectDelegate, URLSessionDataDelegate, @unchecked Sendable {
     let request: AVAssetResourceLoadingRequest
     let url: URL
     let token: String
@@ -71,7 +83,6 @@ private final class VideoByteStream: NSObject, URLSessionDataDelegate {
         outgoing.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         session.dataTask(with: outgoing).resume()
     }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         lock.lock(); defer { lock.unlock() }
         guard !finished, let http = response as? HTTPURLResponse,
@@ -82,7 +93,8 @@ private final class VideoByteStream: NSObject, URLSessionDataDelegate {
             completionHandler(.cancel); finish(CoordinatorFailure.message("云端资源已更新，请刷新图库后重试")); return
         }
         if http.statusCode == 206 {
-            guard http.value(forHTTPHeaderField: "Content-Range")?.hasPrefix("bytes \(offset)-") == true else {
+            let expectedRange = "bytes \(offset)-\(offset + remaining - 1)/\(resource.contentSize)"
+            guard http.value(forHTTPHeaderField: "Content-Range") == expectedRange else {
                 completionHandler(.cancel); finish(CoordinatorFailure.message("视频字节范围不匹配")); return
             }
         }

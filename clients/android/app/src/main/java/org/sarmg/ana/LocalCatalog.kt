@@ -13,6 +13,13 @@ import java.util.UUID
 
 internal object LocalCatalog {
     const val PAGE_SIZE = 150
+    private val collections = listOf(
+        MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "photo",
+        MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "video",
+    )
+    private val catalogColumns = arrayOf("_id", "_display_name", "_size", "date_modified", "date_added",
+        "datetaken", "bucket_id", "bucket_display_name")
+
     data class Page(val rows: List<JSONObject>, val hasMore: Boolean)
     fun permissions() = arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO,
         Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
@@ -23,19 +30,16 @@ internal object LocalCatalog {
         listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
             .all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
     data class Scan(val albums: Map<String, String>, val sources: Set<String>, val changes: Set<String>? = null)
-    fun scan(context: Context, h: Long): Scan {
-        check(permissions().any { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }) {
-            "需要重新授权访问本地照片"
-        }
+    private fun scan(context: Context, h: Long): Scan {
+        check(hasAccess(context)) { "需要重新授权访问本地照片" }
         TransferStore.gallery(h, "begin_catalog")
         val albums = mutableMapOf<String, String>()
         val sources = mutableSetOf<String>()
-        for ((collection, kind) in listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "photo", MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "video")) {
+        for ((collection, kind) in collections) {
             val permission = if (kind == "photo") Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_MEDIA_VIDEO
             if (ContextCompat.checkSelfPermission(context, permission) != PackageManager.PERMISSION_GRANTED &&
                 ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) != PackageManager.PERMISSION_GRANTED) continue
-            val columns = arrayOf("_id", "_display_name", "_size", "date_modified", "date_added", "datetaken", "bucket_id", "bucket_display_name")
-            val cursor = context.contentResolver.query(collection, columns, null, null, null)
+            val cursor = context.contentResolver.query(collection, catalogColumns, null, null, null)
                 ?: error("无法读取系统媒体库，请稍后重试")
             cursor.use { c ->
                 var page = JSONArray()
@@ -65,7 +69,6 @@ internal object LocalCatalog {
         val sources = mutableSetOf<String>()
         val albums = mutableMapOf<String, String>()
         val changes = mutableSetOf<String>()
-        val collections = listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "photo", MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "video")
         // The small ID/bucket walk reconciles deletions; full metadata is read only for changed rows.
         for ((collection, _) in collections) {
             val cursor = context.contentResolver.query(collection, arrayOf("_id", "bucket_id", "bucket_display_name"), null, null, null)
@@ -75,9 +78,8 @@ internal object LocalCatalog {
                 albums[c.getString(1) ?: ""] = c.getString(2) ?: "其他相册"
             } }
         }
-        val columns = arrayOf("_id", "_display_name", "_size", "date_modified", "date_added", "datetaken", "bucket_id", "bucket_display_name")
         for ((collection, kind) in collections) {
-            val cursor = context.contentResolver.query(collection, columns, "${MediaStore.MediaColumns.GENERATION_MODIFIED} > ?", arrayOf(since.toString()), null)
+            val cursor = context.contentResolver.query(collection, catalogColumns, "${MediaStore.MediaColumns.GENERATION_MODIFIED} > ?", arrayOf(since.toString()), null)
                 ?: error("无法读取系统媒体变更，请稍后重试")
             cursor.use { c ->
                 var items = JSONArray()
@@ -133,7 +135,8 @@ internal object LocalCatalog {
             ?: return emptyMap()
         return runCatching { val json = JSONObject(raw); json.keys().asSequence().associateWith(json::getString) }.getOrDefault(emptyMap())
     }
-    /** A MediaStore version reset or permission change needs reconciliation. */
+    /** Serialize the staged catalog scan against refreshes from a recreated screen. */
+    @Synchronized
     fun refresh(context: Context, h: Long, profile: String): Scan? {
         val preferences = context.getSharedPreferences("local_catalog_sync", Context.MODE_PRIVATE)
         val permissionKey = permissions().joinToString { ContextCompat.checkSelfPermission(context, it).toString() }

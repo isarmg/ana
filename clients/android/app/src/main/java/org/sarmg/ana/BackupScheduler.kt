@@ -22,15 +22,20 @@ object BackupScheduler {
     private const val NOW_WORK = MobileContractV1.NOW_WORK
     private const val PERIODIC_WORK = MobileContractV1.PERIODIC_WORK
     private const val PERIOD_HOURS = 6L
+    private const val BACKOFF_SECONDS = 30L
 
     fun syncAutomatic(context: Context, config: SecureConfig) =
         syncAutomatic(context, config.settingsSnapshot())
 
     internal fun syncAutomatic(context: Context, settings: SecureConfig.SettingsSnapshot, restart: Boolean = false) {
         val manager = WorkManager.getInstance(context)
-        if (restart) manager.cancelAllWorkByTag(TAG)
+        if (restart && settings.connection.token.isNotBlank()) {
+            // One worker can drain every durable selection. Replace the old chain so
+            // pending selections still run with the new constraints when auto backup is off.
+            manager.enqueueUniqueWork(nowWorkName(settings), ExistingWorkPolicy.REPLACE, nowRequest(settings, false))
+        }
         if (!allowsAutomatic(settings)) {
-            if (!restart) manager.cancelUniqueWork(PERIODIC_WORK)
+            manager.cancelUniqueWork(PERIODIC_WORK)
             return
         }
         manager.enqueueUniquePeriodicWork(
@@ -42,16 +47,21 @@ object BackupScheduler {
 
     fun enqueueNow(context: Context, config: SecureConfig, automatic: Boolean = false): UUID {
         val settings = config.settingsSnapshot()
-        val request = OneTimeWorkRequestBuilder<BackupWorker>()
-            .setConstraints(constraints(settings.preferences))
-            .setInputData(workDataOf(SOURCE_KEY to (if (automatic) SOURCE_AUTOMATIC else SOURCE_MANUAL), "profile" to settings.connection.profile))
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30L, TimeUnit.SECONDS)
-            .addTag(TAG)
-            .build()
+        val request = nowRequest(settings, automatic)
         WorkManager.getInstance(context)
-            .enqueueUniqueWork("$NOW_WORK-${settings.connection.profile}", ExistingWorkPolicy.APPEND_OR_REPLACE, request)
+            .enqueueUniqueWork(nowWorkName(settings), ExistingWorkPolicy.APPEND_OR_REPLACE, request)
         return request.id
     }
+
+    private fun nowWorkName(settings: SecureConfig.SettingsSnapshot) = "$NOW_WORK-${settings.connection.profile}"
+
+    private fun nowRequest(settings: SecureConfig.SettingsSnapshot, automatic: Boolean) =
+        OneTimeWorkRequestBuilder<BackupWorker>()
+            .setConstraints(constraints(settings.preferences))
+            .setInputData(workInput(settings, automatic))
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_SECONDS, TimeUnit.SECONDS)
+            .addTag(TAG)
+            .build()
 
     private fun allowsAutomatic(settings: SecureConfig.SettingsSnapshot): Boolean = with(settings.preferences) {
         auto && settings.connection.token.isNotBlank() && (photos || videos) && (camera || albums.isNotEmpty())
@@ -60,10 +70,15 @@ object BackupScheduler {
     private fun periodicRequest(settings: SecureConfig.SettingsSnapshot) =
         PeriodicWorkRequestBuilder<BackupWorker>(PERIOD_HOURS, TimeUnit.HOURS)
             .setConstraints(constraints(settings.preferences))
-            .setInputData(workDataOf(SOURCE_KEY to SOURCE_AUTOMATIC, "profile" to settings.connection.profile))
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30L, TimeUnit.SECONDS)
+            .setInputData(workInput(settings, automatic = true))
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_SECONDS, TimeUnit.SECONDS)
             .addTag(TAG)
             .build()
+
+    private fun workInput(settings: SecureConfig.SettingsSnapshot, automatic: Boolean) = workDataOf(
+        SOURCE_KEY to (if (automatic) SOURCE_AUTOMATIC else SOURCE_MANUAL),
+        "profile" to settings.connection.profile,
+    )
 
     private fun constraints(preferences: SecureConfig.BackupPreferences): Constraints = Constraints.Builder()
         .setRequiredNetworkType(if (preferences.wifi) NetworkType.UNMETERED else NetworkType.CONNECTED)

@@ -5,6 +5,7 @@ import java.util.Locale
 import java.util.UUID
 
 /** Monotonic, two-second byte window. Confirmed server parts never count as network traffic. */
+@ConsistentCopyVisibility
 internal data class TransferRate private constructor(private val samples: List<Sample>) {
     private data class Sample(val time: Double, val bytes: Double)
     constructor() : this(emptyList())

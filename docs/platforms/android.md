@@ -8,7 +8,7 @@ ana 支持 Android 17/API 37 及以上的 arm64-v8a 设备。Windows、Linux 和
 
 ### 安装正式 APK
 
-在 [GitHub Releases](https://github.com/isarmg/ana/releases) 下载 `ana-android-1.0.2-arm64.apk` 和同版 `SHA256SUMS`。核对 APK 的 SHA-256 后，在手机打开文件，按系统提示为本次来源允许安装。
+在 [GitHub Releases](https://github.com/isarmg/ana/releases) 下载 `ana-android-1.0.3-arm64.apk` 和同版 `SHA256SUMS`。核对 APK 的 SHA-256 后，在手机打开文件，按系统提示为本次来源允许安装。
 
 电脑计算哈希：Linux 使用 `sha256sum 文件名`，macOS 使用 `shasum -a 256 文件名`，Windows PowerShell 使用 `Get-FileHash 文件名 -Algorithm SHA256`。结果应与同版清单对应行一致。
 
@@ -17,7 +17,7 @@ ana 支持 Android 17/API 37 及以上的 arm64-v8a 设备。Windows、Linux 和
 ```sh
 adb devices
 adb shell getprop ro.product.cpu.abilist
-adb install -r ./ana-android-1.0.2-arm64.apk
+adb install -r ./ana-android-1.0.3-arm64.apk
 adb shell am start -n org.sarmg.ana/.MainActivity
 ```
 

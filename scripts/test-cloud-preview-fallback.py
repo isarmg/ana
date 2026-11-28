@@ -15,6 +15,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
 parser.add_argument('--before-dir', type=Path)
 args, remaining = parser.parse_known_args()
+cancel_handler = r'catch \(e: (?:kotlinx\.coroutines\.)?CancellationException\)\s*\{\s*throw e\s*\}'
 
 
 def block(source, marker):
@@ -63,7 +64,7 @@ class Contract:
             if not eligible or not primary:
                 return False  # No progressive-placeholder path on these screens.
             if cancelled:
-                return not bool(re.search(r'catch \(e: kotlinx.coroutines.CancellationException\)\s*\{\s*throw e\s*\}', self.thumbnail)) if 'catch' in self.thumbnail else False
+                return 'catch' in self.thumbnail and not re.search(cancel_handler, self.thumbnail)
             return bool(re.search(r'catch \(_: Exception\)\s*\{\s*\}', self.thumbnail))
         if self.condition is None:
             return False  # Thumbnail failure reaches the enclosing view catch.
@@ -85,6 +86,8 @@ class Contract:
         calls.append('primary-preview')
         if full == 'ok':
             image = 'primary'
+        elif self.platform == 'android' and full == 'empty' and 'if (loaded != null) bitmap = loaded' not in self.view:
+            image = None
         return calls, image
 
 
@@ -110,8 +113,8 @@ class PreviewFallback(unittest.TestCase):
 
     def test_android_outer_handler_propagates_cancellation_without_ui_error(self):
         contract = Contract('android')
-        tail = contract.view.split('bitmap = RemoteImageCache.load(context, api, profile, resource, preview)', 1)[1]
-        self.assertRegex(tail, r'catch \(e: kotlinx.coroutines.CancellationException\)\s*\{\s*throw e\s*\}\s*catch \(e: Exception\)')
+        tail = contract.view.split('RemoteImageCache.load(context, api, profile, resource, preview)', 1)[1]
+        self.assertRegex(tail, cancel_handler + r'\s*catch \(e: Exception\)')
 
     def test_normal_progressive_preview(self):
         for platform, contract in self.each():
@@ -122,6 +125,9 @@ class PreviewFallback(unittest.TestCase):
         for platform, contract in self.each():
             with self.subTest(platform=platform):
                 self.assertEqual((['thumbnail', 'primary-preview'], 'thumbnail'), contract.run(full='error'))
+
+    def test_android_undecodable_full_preview_keeps_successful_thumbnail(self):
+        self.assertEqual((['thumbnail', 'primary-preview'], 'thumbnail'), Contract('android').run(full='empty'))
 
     def test_both_fail_leave_placeholder(self):
         for platform, contract in self.each():
