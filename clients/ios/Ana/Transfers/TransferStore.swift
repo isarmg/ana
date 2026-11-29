@@ -71,8 +71,22 @@ final class TransferStore: @unchecked Sendable {
         try client.transfer(["op": "gallery", "command": command])
     }
 
-    func presentationSnapshot() throws -> (batches: [TransferBatch], photos: [UploadPhoto]) {
-        let value = try client.transfer(["op": "presentation_snapshot"])
+    func presentationUpdate(knownRevision: String?) throws ->
+        (revision: String, snapshot: (batches: [TransferBatch], photos: [UploadPhoto])?) {
+        var command: [String: Any] = ["op": "presentation_snapshot_if_changed"]
+        if let knownRevision { command["known_revision"] = knownRevision }
+        guard let update = try client.transfer(command) as? [String: Any],
+            let revision = update["revision"] as? String, !revision.isEmpty else {
+            throw ClientFailure.message("本地传输列表结构无效")
+        }
+        guard let snapshot = update["snapshot"] else {
+            guard revision == knownRevision else { throw ClientFailure.message("本地传输列表结构无效") }
+            return (revision, nil)
+        }
+        return (revision, try decodePresentationSnapshot(snapshot))
+    }
+
+    private func decodePresentationSnapshot(_ value: Any) throws -> (batches: [TransferBatch], photos: [UploadPhoto]) {
         // Preserve the full list for queues larger than the native response budget.
         if value is NSNull {
             let batches = try self.batches()

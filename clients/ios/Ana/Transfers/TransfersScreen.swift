@@ -108,9 +108,12 @@ struct TransfersScreen: View {
       .onChange(of: isPinching) { _, active in if !active { pinchStartColumns = nil } }
     }
     .task {
+      guard !Task.isCancelled else { return }
+      coordinator.refreshTransfers()
       while !Task.isCancelled {
-        coordinator.refreshTransfers()
         do { try await Task.sleep(for: .seconds(2)) } catch { break }
+        guard !Task.isCancelled else { break }
+        coordinator.refreshTransfers(ifChanged: true)
       }
     }
     .sheet(isPresented: $cancelledBatchesVisible, onDismiss: {

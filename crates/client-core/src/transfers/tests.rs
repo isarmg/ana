@@ -346,6 +346,87 @@ fn presentation_limits_use_a_null_fallback_without_truncating_items() {
         .transfer(request(json!({"op":"items","batch_id":first})))
         .unwrap();
     assert_eq!(items[0]["source"], "content://picked/1");
+
+    let fallback = client
+        .presentation_snapshot_if_changed(
+            None,
+            SnapshotBudget {
+                rows: 1,
+                bytes: 4096,
+            },
+        )
+        .unwrap();
+    assert_eq!(fallback.get("snapshot"), Some(&Value::Null));
+    let unchanged = client
+        .presentation_snapshot_if_changed(fallback["revision"].as_str(), SnapshotBudget::new())
+        .unwrap();
+    assert_eq!(unchanged, json!({"revision":fallback["revision"]}));
+}
+
+#[test]
+fn conditional_presentation_observes_own_and_other_connection_commits() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("client.sqlite");
+    let client = Client::open(&db, config()).unwrap();
+    let second_handle = Client::open(&db, config()).unwrap();
+    let query = |client: &Client, known_revision: &Value| {
+        client
+            .transfer(request(json!({"op":"presentation_snapshot_if_changed",
+            "known_revision":known_revision})))
+            .unwrap()
+    };
+    let first = client
+        .transfer(request(json!({"op":"presentation_snapshot_if_changed"})))
+        .unwrap();
+    assert!(first["revision"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty()));
+    assert_eq!(first["snapshot"]["batches"], json!([]));
+    assert_eq!(
+        query(&client, &first["revision"]),
+        json!({"revision":first["revision"]})
+    );
+    assert_eq!(query(&client, &Value::Null), first);
+
+    let own = batch(&client);
+    let after_own = query(&client, &first["revision"]);
+    assert_ne!(after_own["revision"], first["revision"]);
+    assert_eq!(after_own["snapshot"]["batches"][0]["id"], own);
+
+    let external = batch(&second_handle);
+    let after_external = query(&client, &after_own["revision"]);
+    assert_ne!(after_external["revision"], after_own["revision"]);
+    let batches = after_external["snapshot"]["batches"].as_array().unwrap();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0]["id"], own);
+    assert_eq!(batches[1]["id"], external);
+    assert_eq!(
+        query(&client, &after_external["revision"]),
+        json!({"revision":after_external["revision"]})
+    );
+    assert_eq!(query(&client, &json!("unrecognized")), after_external);
+}
+
+#[test]
+fn conditional_revision_does_not_reuse_a_snapshot_across_clients() {
+    let root = tempfile::tempdir().unwrap();
+    let first = Client::open(root.path().join("original.sqlite"), config()).unwrap();
+    let second = Client::open(root.path().join("other.sqlite"), config()).unwrap();
+    // These two fresh profile databases have the same SQLite counters.
+    let original = first
+        .presentation_snapshot_if_changed(None, SnapshotBudget::new())
+        .unwrap();
+    let token = original["revision"].as_str().unwrap();
+    let changed = second
+        .presentation_snapshot_if_changed(Some(token), SnapshotBudget::new())
+        .unwrap();
+    let second_token = changed["revision"].as_str().unwrap();
+    assert_eq!(
+        token.split_once(':').unwrap().1,
+        second_token.split_once(':').unwrap().1
+    );
+    assert_ne!(token, second_token);
+    assert_eq!(changed["snapshot"], original["snapshot"]);
 }
 
 #[test]

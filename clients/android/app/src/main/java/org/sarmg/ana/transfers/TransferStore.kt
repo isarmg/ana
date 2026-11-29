@@ -20,6 +20,7 @@ internal object TransferStore {
         val isCompleted get() = count > 0 && complete == count
     }
     data class Presentation(val batches: List<Batch>, val photos: List<UploadPhoto>)
+    data class VersionedPresentation(val revision: String, val presentation: Presentation)
     private val sessions = mutableMapOf<String, Session>()
 
     @Synchronized fun open(context: Context, profile: String): Session = sessions.getOrPut(profile) {
@@ -60,8 +61,19 @@ internal object TransferStore {
     }
     fun items(handle: Long, batch: String) = command(handle, "items", JSONObject().put("batch_id", batch)) as JSONArray
 
-    fun presentation(handle: Long): Presentation {
-        val value = command(handle, "presentation_snapshot")
+    fun presentationUpdate(handle: Long, knownRevision: String?): VersionedPresentation? {
+        val fields = JSONObject().put("known_revision", knownRevision ?: JSONObject.NULL)
+        val result = command(handle, "presentation_snapshot_if_changed", fields) as JSONObject
+        val revision = result.get("revision") as String
+        check(revision.isNotBlank()) { "本地传输列表版本无效" }
+        if (!result.has("snapshot")) {
+            check(revision == knownRevision) { "本地传输列表缺少更新内容" }
+            return null
+        }
+        return VersionedPresentation(revision, decodePresentation(handle, result.get("snapshot")))
+    }
+
+    private fun decodePresentation(handle: Long, value: Any): Presentation {
         // A null snapshot means the queue exceeded the native response budget.
         val snapshot = if (value === JSONObject.NULL) null else value as JSONObject
         val summaries = snapshot?.getJSONArray("batches")?.objects() ?: batches(handle).objects().asReversed()

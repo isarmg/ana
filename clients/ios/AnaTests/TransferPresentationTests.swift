@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 @testable import Ana
@@ -286,5 +287,68 @@ final class TransferPresentationTests: XCTestCase {
       XCTAssertEqual(try store.batches().map(\.id), ids)
     }
     XCTAssertEqual(try TransferStore(profile: profile).batches().map(\.id), ids)
+  }
+
+  @MainActor func testConditionalRefreshDetectsClientAndExternalWritesAndResetsOnCredentials() throws {
+    let device = AccountDevice(server: "https://transfer-refresh.test", username: "fixture",
+      accountId: UUID(), deviceId: UUID())
+    var accounts = AccountState()
+    accounts.signIn(AccountSession(device: device, bearerToken: "first"))
+    let coordinator = BackupCoordinator(accounts: accounts, replaceBackgroundRequest: { _ in })
+    let profile = coordinator.profile
+    let support = try FileManager.default.url(
+      for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+    defer { try? FileManager.default.removeItem(at: support.appendingPathComponent(profile)) }
+    func addBatch(_ name: String, store: TransferStore) throws {
+      let source = "{\"kind\":\"photokit\",\"id\":\"\(name)\",\"name\":\"\(name)\"}"
+      try store.client.transfer(["op": "create_batch", "id": UUID().uuidString,
+        "items": [["id": name, "source": source]]])
+    }
+
+    coordinator.refreshTransfers()
+    var publications: [[String]] = []
+    let observation = coordinator.$uploadPhotos.dropFirst().sink { publications.append($0.map(\.name)) }
+    defer { observation.cancel() }
+    coordinator.refreshTransfers(ifChanged: true)
+    XCTAssertTrue(publications.isEmpty)
+
+    let store = try coordinator.store()
+    try addBatch("same-client", store: store)
+    coordinator.refreshTransfers(ifChanged: true)
+    XCTAssertEqual(publications, [["same-client"]])
+
+    let external = try TransferStore(profile: profile)
+    try addBatch("other-client", store: external)
+    coordinator.refreshTransfers(ifChanged: true)
+    XCTAssertEqual(publications, [["same-client"], ["same-client", "other-client"]])
+
+    coordinator.refreshTransfers()
+    XCTAssertEqual(publications.count, 3, "Explicit refresh still publishes a full snapshot")
+
+    accounts.signIn(AccountSession(device: device, bearerToken: "replacement"))
+    coordinator.applyAccountState(accounts)
+    XCTAssertTrue(coordinator.uploadPhotos.isEmpty)
+    XCTAssertTrue(try coordinator.store() === store)
+    coordinator.refreshTransfers(ifChanged: true)
+    XCTAssertEqual(coordinator.uploadPhotos.map(\.name), ["same-client", "other-client"])
+  }
+
+  func testConditionalRefreshDecodesOversizeSnapshotThroughLegacyReads() throws {
+    let profile = "transfer-oversize-\(UUID().uuidString)"
+    let support = try FileManager.default.url(
+      for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+    defer { try? FileManager.default.removeItem(at: support.appendingPathComponent(profile)) }
+    let store = try TransferStore(profile: profile)
+    let padding = String(repeating: " ", count: 4 * 1024 * 1024)
+    for name in ["first", "second"] {
+      let source = "{\"kind\":\"photokit\",\"id\":\"\(name)\",\"name\":\"\(name)\"}" + padding
+      try store.client.transfer(["op": "create_batch", "id": UUID().uuidString,
+        "items": [["id": name, "source": source]]])
+    }
+    let raw = try store.client.transfer(["op": "presentation_snapshot_if_changed"]) as? [String: Any]
+    XCTAssertTrue(raw?["snapshot"] is NSNull)
+    let update = try store.presentationUpdate(knownRevision: nil)
+    XCTAssertEqual(try XCTUnwrap(update.snapshot).photos.map(\.name), ["first", "second"])
+    XCTAssertNil(try store.presentationUpdate(knownRevision: update.revision).snapshot)
   }
 }

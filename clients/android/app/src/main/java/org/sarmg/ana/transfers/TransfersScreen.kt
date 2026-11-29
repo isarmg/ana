@@ -15,7 +15,12 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
 private data class BatchAction(val id: String, val count: Int, val retry: Boolean)
@@ -31,8 +36,9 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, connection:
     val scope = rememberCoroutineScope()
     val downloads by DownloadTransfers.rows.collectAsState()
     val currentDownloads = downloads.filter { it.profile == profile }
-    var presentation by remember(profile) { mutableStateOf(TransferStore.Presentation(emptyList(), emptyList())) }
-    val batches = presentation.batches
+    var snapshot by remember(context, connection) { mutableStateOf<TransferStore.VersionedPresentation?>(null) }
+    val refreshLock = remember(context, connection) { Mutex() }
+    val batches = snapshot?.presentation?.batches.orEmpty()
     var notice by remember(profile) { mutableStateOf("") }
     var uploadsExpanded by rememberSaveable(profile) { mutableStateOf(false) }
     var downloadsExpanded by rememberSaveable(profile) { mutableStateOf(false) }
@@ -50,8 +56,13 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, connection:
     var clearHistory by remember(profile) { mutableStateOf<String?>(null) }
     val api = remember(profile, connection) { if (loggedIn) BackupApi(connection.server, connection.token) else null }
     suspend fun refresh() {
-        presentation = withContext(Dispatchers.IO) {
-            TransferStore.presentation(TransferStore.open(context, profile).handle)
+        // Poll and manual actions share one reader so an older result cannot replace a newer one.
+        refreshLock.withLock {
+            val knownRevision = snapshot?.revision
+            val updated = withContext(Dispatchers.IO) {
+                TransferStore.presentationUpdate(TransferStore.open(context, profile).handle, knownRevision)
+            }
+            if (updated != null) snapshot = updated
         }
     }
     fun changeBatch(id: String, retry: Boolean) { scope.launch {
@@ -68,15 +79,18 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, connection:
         val batch = batches.firstOrNull { it.id == id } ?: return
         batchAction = BatchAction(id, batch.count, retry)
     }
-    LaunchedEffect(profile) {
-        while (true) {
-            try { refresh() }
-            catch (error: CancellationException) { throw error }
-            catch (error: Exception) { notice = error.message ?: "读取任务失败" }
-            delay(1500)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(context, connection, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                try { refresh() }
+                catch (error: CancellationException) { throw error }
+                catch (error: Exception) { notice = error.message ?: "读取任务失败" }
+                delay(1500)
+            }
         }
     }
-    val photos = presentation.photos
+    val photos = snapshot?.presentation?.photos.orEmpty()
     val pendingUploads = photos.filterNot { it.isCompleted }
     val pendingDownloads = currentDownloads.filterNot { it.isCompleted }
     val active = uploadState?.asset?.let { mapOf(it to uploadState.progress) } ?: emptyMap()

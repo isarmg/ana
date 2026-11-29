@@ -242,6 +242,29 @@ class NativeStorageInstrumentedTest {
         } finally { NativeBridgeV1.close(handle) }
     }
 
+    @Test fun transferPresentationSkipsUnchangedPollsAndPicksUpCommittedChanges() {
+        val handle = open(storage())
+        try {
+            val empty = checkNotNull(TransferStore.presentationUpdate(handle, null))
+            assertTrue(empty.presentation.photos.isEmpty())
+            assertNull(TransferStore.presentationUpdate(handle, empty.revision))
+
+            val batch = UUID.randomUUID().toString()
+            TransferStore.command(handle, "create_batch", JSONObject().put("id", batch)
+                .put("items", JSONArray().put(JSONObject().put("id", "selection").put("source", "fixture"))))
+            val created = checkNotNull(TransferStore.presentationUpdate(handle, empty.revision))
+            assertNotEquals(empty.revision, created.revision)
+            assertEquals(batch, created.presentation.batches.single().id)
+            assertEquals("$batch.selection", created.presentation.photos.single().id)
+            assertNull(TransferStore.presentationUpdate(handle, created.revision))
+
+            TransferStore.command(handle, "cancel_batch", JSONObject().put("batch_id", batch))
+            val cancelled = checkNotNull(TransferStore.presentationUpdate(handle, created.revision))
+            assertTrue(cancelled.presentation.batches.single().cancelled)
+            assertTrue(cancelled.presentation.photos.isEmpty())
+        } finally { NativeBridgeV1.close(handle) }
+    }
+
     @Test fun resolvesOnlySystemProvidedRootAlias() {
         val alias = File(root, "system-root-alias")
         Os.symlink(root.path, alias.path)

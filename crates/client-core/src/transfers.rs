@@ -229,6 +229,9 @@ pub enum TransferCommand {
     Batches {},
     AutomaticUploads {},
     PresentationSnapshot {},
+    PresentationSnapshotIfChanged {
+        known_revision: Option<String>,
+    },
     NextPendingItem {},
     Binding {},
     Bind {
@@ -324,12 +327,19 @@ impl Client {
             self.save_receipt(&job_id, &asset_id, &resource_id, &content_blake3)?;
             return Ok(Value::Null);
         }
+        if let TransferCommand::PresentationSnapshotIfChanged { known_revision } = request.command {
+            return self.presentation_snapshot_if_changed(
+                known_revision.as_deref(),
+                SnapshotBudget::new(),
+            );
+        }
         let mut connection = self.lock_connection()?;
         let mut tx = connection.transaction()?;
         let result = match request.command {
             TransferCommand::Gallery { .. } => unreachable!(),
             TransferCommand::FailUpload { .. } => unreachable!(),
             TransferCommand::Receipt { .. } => unreachable!(),
+            TransferCommand::PresentationSnapshotIfChanged { .. } => unreachable!(),
             TransferCommand::Binding {} => {
                 profile_binding(&mut tx)?.map_or(Value::Null, |(server, account_id, device_id)|
                     json!({"server":server,"account_id":account_id,"device_id":device_id}))
@@ -514,6 +524,34 @@ impl Client {
         };
         tx.commit()?;
         Ok(result)
+    }
+
+    fn presentation_snapshot_if_changed(
+        &self,
+        known_revision: Option<&str>,
+        budget: SnapshotBudget,
+    ) -> Result<Value, ClientError> {
+        let mut connection = self.lock_connection()?;
+        // Sample outside the read transaction. A concurrent external commit may
+        // make the ensuing snapshot newer, in which case the next probe refreshes
+        // once more. It must not mark an older snapshot with a newer revision.
+        let (changes, data_version): (i64, i64) = connection.query_row(
+            "SELECT total_changes(), data_version FROM pragma_data_version",
+            params![],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let revision = format!("{}:{changes}:{data_version}", self.presentation_epoch);
+        if known_revision == Some(revision.as_str()) {
+            return Ok(json!({ "revision": revision }));
+        }
+
+        let mut tx = connection.transaction()?;
+        let snapshot = presentation_snapshot(&mut tx, budget)?;
+        tx.commit()?;
+        Ok(Value::Object(serde_json::Map::from_iter([
+            ("revision".into(), Value::String(revision)),
+            ("snapshot".into(), snapshot),
+        ])))
     }
 
     fn save_receipt(

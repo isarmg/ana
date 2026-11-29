@@ -61,6 +61,7 @@ final class BackupCoordinator: ObservableObject {
     private var downloadingAssetIds = Set<UUID>()
     private var downloadTask: Task<Void, Never>?
     private var stores: [String: TransferStore] = [:]
+    private var transferPresentationRevision: String?
     private var credentialGeneration = 0
     private var activeUploadJobID: String?
     private var activeDownloadID: UUID?
@@ -80,6 +81,7 @@ final class BackupCoordinator: ObservableObject {
 
     private func credentialsChanged() {
         credentialGeneration += 1
+        transferPresentationRevision = nil
         pendingForegroundRun = nil
         galleryRefreshPending = false
         invalidateLibraryPages()
@@ -179,23 +181,27 @@ final class BackupCoordinator: ObservableObject {
         if enabled { updated.selectedAlbumIds.insert(id) } else { updated.selectedAlbumIds.remove(id) }
         updateBackupPreferences(updated)
     }
-    func refreshTransfers() {
+    func refreshTransfers(ifChanged: Bool = false) {
         do {
-            let snapshot = try store().presentationSnapshot()
+            let update = try store().presentationUpdate(knownRevision: ifChanged ? transferPresentationRevision : nil)
+            guard let snapshot = update.snapshot else { return }
             batches = snapshot.batches
             uploadPhotos = snapshot.photos
+            transferPresentationRevision = update.revision
         }
         catch { status = error.localizedDescription }
     }
-    func clearCompletedBatch(_ id: String) {
-        guard batches.contains(where: { $0.id == id && $0.isCompleted }) else { return }
-        do {
-            try store().clearCompletedBatch(id)
-            refreshTransfers()
-        } catch { status = error.localizedDescription }
-    }
     func clearCompletedUploads() {
-        for id in batches.filter(\.isCompleted).map(\.id) { clearCompletedBatch(id) }
+        let completed = batches.filter(\.isCompleted)
+        guard !completed.isEmpty else { return }
+        do {
+            let cache = try store()
+            for batch in completed {
+                do { try cache.clearCompletedBatch(batch.id) }
+                catch { status = error.localizedDescription }
+            }
+            refreshTransfers(ifChanged: true)
+        } catch { status = error.localizedDescription }
     }
     func clearCompletedDownloads() {
         downloads.removeAll { $0.isCompleted }
@@ -508,7 +514,7 @@ final class BackupCoordinator: ObservableObject {
         let identity = credentialIdentity
         defer {
             if identity == credentialIdentity {
-                activeUploadJobID = nil; uploadProgress = [:]; uploadRate.reset(); refreshTransfers()
+                activeUploadJobID = nil; uploadProgress = [:]; uploadRate.reset(); refreshTransfers(ifChanged: true)
             }
         }
         do {

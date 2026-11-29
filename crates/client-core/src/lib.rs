@@ -25,10 +25,12 @@ use std::{
     path::Path,
     sync::{Mutex, MutexGuard},
 };
+use uuid::Uuid;
 
 pub struct Client {
     connection: Mutex<Connection>,
     config: ClientConfig,
+    presentation_epoch: Uuid,
 }
 
 impl Client {
@@ -47,6 +49,7 @@ impl Client {
         Ok(Self {
             connection: Mutex::new(connection),
             config,
+            presentation_epoch: Uuid::new_v4(),
         })
     }
 }
