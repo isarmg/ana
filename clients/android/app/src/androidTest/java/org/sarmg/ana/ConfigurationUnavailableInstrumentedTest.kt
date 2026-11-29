@@ -24,15 +24,24 @@ class ConfigurationUnavailableInstrumentedTest {
     private val alias get() = "${context.packageName}.$name.aes-gcm"
     private val file get() = File(context.noBackupFilesDir, "$name.bin")
     private fun configured(): SecureConfig = SecureConfig(context, name).also { it.verifyWritable() }
+
+    private fun showNavigation(config: SecureConfig, onRetry: () -> Unit = {}) {
+        // Navigation first opens the local gallery. Keep its system permission dialog out of these tests.
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        for (permission in MediaAccess.permissions(includePartial = false)) {
+            automation.grantRuntimePermission(context.packageName, permission)
+        }
+        val snapshot = config.settingsSnapshot()
+        compose.setContent { AppTheme { AppNavigation(context, config, snapshot, onRetry) } }
+    }
+
     @After fun cleanThisTestState() {
         KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) }
         listOf(file, File("${file.path}.new"), File("${file.path}.bak")).forEach { it.delete() }
     }
 
     @Test fun settingsHandleAKeyLostAfterThePageIsDisplayed() {
-        val config = configured()
-        val snapshot = config.settingsSnapshot()
-        compose.setContent { AppTheme { AppNavigation(context, config, snapshot) {} } }
+        showNavigation(configured())
         compose.onNodeWithTag("navigation.3").performClick()
         compose.onNodeWithText("仅 Wi-Fi 上传").performScrollTo().assertIsDisplayed()
         val before = file.readBytes()
@@ -43,14 +52,8 @@ class ConfigurationUnavailableInstrumentedTest {
     }
 
     @Test fun navigationHandlesCiphertextDamagedAfterTheAppIsDisplayed() {
-        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        for (permission in MediaAccess.permissions(includePartial = false)) {
-            automation.grantRuntimePermission(context.packageName, permission)
-        }
-        val config = configured()
-        val snapshot = config.settingsSnapshot()
         var retries = 0
-        compose.setContent { AppTheme { AppNavigation(context, config, snapshot) { retries++ } } }
+        showNavigation(configured()) { retries++ }
         compose.onNodeWithTag("navigation.3").assertIsDisplayed()
         val broken = "damaged-config-test-fixture".toByteArray()
         compose.runOnIdle { file.writeBytes(broken) }
