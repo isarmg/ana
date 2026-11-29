@@ -106,6 +106,7 @@ class MediaScanner(private val context: Context) {
                 "photo",
                 sourceDir,
                 options,
+                albums,
                 options.maxItems,
                 checkCurrent,
                 drain,
@@ -114,7 +115,6 @@ class MediaScanner(private val context: Context) {
             stagedAssets += result.stagedAssets
             discoveredBytes += result.bytes
             skipped += result.skipped
-            mergeAlbums(albums, result.albums)
             failure = failure ?: result.error
         }
         if (options.includeVideos && stagedAssets < options.maxItems) {
@@ -124,6 +124,7 @@ class MediaScanner(private val context: Context) {
                 "video",
                 sourceDir,
                 options,
+                albums,
                 options.maxItems - stagedAssets,
                 checkCurrent,
                 drain,
@@ -132,7 +133,6 @@ class MediaScanner(private val context: Context) {
             stagedAssets += result.stagedAssets
             discoveredBytes += result.bytes
             skipped += result.skipped
-            mergeAlbums(albums, result.albums)
             failure = failure ?: result.error
         }
         return ScanResult(
@@ -159,6 +159,7 @@ class MediaScanner(private val context: Context) {
         mediaKind: String,
         sourceDir: File,
         options: ScanOptions,
+        albums: MutableMap<String, MutableAlbum>,
         limit: Int,
         checkCurrent: () -> Unit,
         drain: suspend () -> Unit,
@@ -181,7 +182,6 @@ class MediaScanner(private val context: Context) {
         var bytes = 0L
         var skipped = 0
         var failure: String? = null
-        val albums = mutableMapOf<String, MutableAlbum>()
         try {
             val cursor = context.contentResolver.query(
                 collection,
@@ -189,7 +189,7 @@ class MediaScanner(private val context: Context) {
                 null,
                 null,
                 "${MediaStore.MediaColumns.DATE_ADDED} ASC",
-            ) ?: return CollectionResult(0, 0, 0, 1, emptyMap(), "无法读取系统媒体库，请稍后重试")
+            ) ?: return CollectionResult(0, 0, 0, 1, "无法读取系统媒体库，请稍后重试")
             cursor.use {
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
             val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
@@ -326,7 +326,7 @@ class MediaScanner(private val context: Context) {
             failure = "需要重新授权访问照片或视频"
             skipped++
         }
-        return CollectionResult(queued, stagedAssets, bytes, skipped, albums, failure)
+        return CollectionResult(queued, stagedAssets, bytes, skipped, failure)
     }
 
     private fun isCameraMedia(bucketName: String?, relativePath: String?): Boolean {
@@ -394,19 +394,12 @@ class MediaScanner(private val context: Context) {
         }
     }
 
-    private fun mergeAlbums(target: MutableMap<String, MutableAlbum>, source: Map<String, MutableAlbum>) {
-        for ((id, album) in source) {
-            target.getOrPut(id) { MutableAlbum(album.name) }.sourceAssetIds += album.sourceAssetIds
-        }
-    }
-
     private data class MutableAlbum(val name: String, val sourceAssetIds: MutableSet<String> = mutableSetOf())
     private data class CollectionResult(
         val discovered: Int,
         val stagedAssets: Int,
         val bytes: Long,
         val skipped: Int,
-        val albums: Map<String, MutableAlbum>,
         val error: String?,
     )
 }

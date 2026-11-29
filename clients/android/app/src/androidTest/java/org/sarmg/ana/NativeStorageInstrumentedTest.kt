@@ -1,6 +1,11 @@
 package org.sarmg.ana
 
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.ContextWrapper
+import android.graphics.Bitmap
+import android.net.Uri
+import android.provider.MediaStore
 import android.system.Os
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -13,6 +18,8 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.util.UUID
 
@@ -42,6 +49,87 @@ class NativeStorageInstrumentedTest {
         paths.database.path,
         MobileContractV1.putIdentity(JSONObject()).put("part_size", 16).toString(),
     )
+
+    @Test fun automaticScanCollectsQueuedPhotoAndVideoInTheSameAlbum() = runBlocking {
+        val resolver = context.contentResolver
+        val album = "AnaScan-${UUID.randomUUID()}"
+        val photos = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val videos = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val inserted = mutableListOf<Uri>()
+        val paths = storage()
+        val handle = open(paths)
+        val scanner = MediaScanner(context)
+
+        fun insert(collection: Uri, name: String, mime: String, write: (OutputStream) -> Unit): Uri {
+            val uri = requireNotNull(resolver.insert(collection, ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/$album")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }))
+            inserted += uri
+            requireNotNull(resolver.openOutputStream(uri)).use(write)
+            assertEquals(1, resolver.update(uri, ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }, null, null))
+            return uri
+        }
+
+        fun photo(name: String) = insert(photos, name, "image/png") { output ->
+            val bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+            try { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) }
+            finally { bitmap.recycle() }
+        }
+
+        fun mergedId(collection: Uri, uri: Uri): String = ContentUris.withAppendedId(collection, ContentUris.parseId(uri)).toString()
+
+        fun queueExisting(id: String, kind: String, mime: String) {
+            val columns = arrayOf(MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.SIZE)
+            val (modified, size) = requireNotNull(resolver.query(Uri.parse(id), columns, null, null, null)).use {
+                check(it.moveToFirst() && !it.isNull(0))
+                val size = if (it.isNull(1)) 1L else it.getLong(1).coerceAtLeast(1L)
+                (it.getLong(0) * 1_000L) to size
+            }
+            val file = File(root, "queued-$kind")
+            // A queued record only needs the provider's reported version and size for this scan.
+            RandomAccessFile(file, "rw").use { it.setLength(size) }
+            Os.chmod(file.path, 0x180)
+            scanner.enqueue(handle, id, id, kind, "primary", file, file.name, mime, modified, modified, JSONObject(), false)
+            scanner.enqueue(handle, id, "$id#thumbnail-v1", kind, "thumbnail", file, file.name, "image/jpeg",
+                modified, modified, JSONObject(), false)
+        }
+
+        try {
+            val photo = photo("scan.png")
+            val excluded = photo("excluded.png")
+            val video = insert(videos, "scan.mp4", "video/mp4") { output ->
+                InstrumentationRegistry.getInstrumentation().context.assets.open("video-preview.mp4").use { it.copyTo(output) }
+            }
+            val bucket = requireNotNull(resolver.query(photo, arrayOf(MediaStore.MediaColumns.BUCKET_ID), null, null, null)).use {
+                check(it.moveToFirst())
+                requireNotNull(it.getString(0))
+            }
+            val photoId = mergedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, photo)
+            val videoId = mergedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, video)
+            queueExisting(photoId, "photo", "image/png")
+            queueExisting(videoId, "video", "video/mp4")
+            TransferStore.gallery(handle, "exclude", JSONObject()
+                .put("source_id", mergedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, excluded)).put("excluded", true))
+
+            val result = scanner.scan(handle, paths.staging, ScanOptions(true, true, false, setOf(bucket)),
+                checkCurrent = { error("Previously queued media entered staging") },
+                drain = { error("Previously queued media created new upload work") })
+            assertNull(result.error)
+            assertFalse(result.limitReached)
+            assertEquals(setOf(bucket), result.albums.keys)
+            val scanned = result.albums.getValue(bucket)
+            assertEquals(album, scanned.name)
+            assertEquals(listOf(photoId, videoId), scanned.sourceAssetIds.toList())
+        } finally {
+            NativeBridgeV1.close(handle)
+            inserted.forEach { resolver.delete(it, null, null) }
+        }
+    }
 
     @Test fun gallerySourceIdsCrossPageBoundariesAndKeepCommittedVisibility() {
         val handle = open(storage())
