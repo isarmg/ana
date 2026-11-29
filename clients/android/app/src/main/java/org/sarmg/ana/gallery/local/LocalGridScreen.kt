@@ -42,6 +42,17 @@ import org.json.JSONObject
 
 private data class LocalGalleryQuery(val profile: String, val album: String?, val kind: String?, val unbacked: Boolean)
 
+internal fun observeGalleryResumes(lifecycle: Lifecycle, onResume: () -> Unit): LifecycleEventObserver {
+    var catchingUp = true
+    val observer = LifecycleEventObserver { _, event ->
+        if (!catchingUp && event == Lifecycle.Event.ON_RESUME) onResume()
+    }
+    // The initial composition handles loading; registration may replay the current RESUMED state.
+    lifecycle.addObserver(observer)
+    catchingUp = false
+    return observer
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connection: SecureConfig.Connection,
@@ -218,8 +229,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
     val refresh by rememberUpdatedState(newValue = { load(scan = true) })
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, profile) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) refresh() }
-        lifecycle.addObserver(observer)
+        val observer = observeGalleryResumes(lifecycle) { refresh() }
         var refreshJob: Job? = null
         val mediaObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
             override fun onChange(selfChange: Boolean) {

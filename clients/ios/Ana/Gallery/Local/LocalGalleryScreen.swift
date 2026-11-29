@@ -372,9 +372,11 @@ struct LocalGalleryScreen: View {
                 details.reset(directory: next, store: store)
                 message = membership.isUnavailable ? "所选相册不可访问，请重新选择" : ""
             }
-            // Existing metadata is visible immediately, before any PhotoKit reconciliation.
-            if status == .authorized { try await readDirectory() }
-            else { directory = LocalGalleryDirectory(); details.stop() }
+            // Paint a new authorized query from disk while its catalog catches up.
+            // A query already on screen can keep its directory during reconciliation.
+            let readCachedDirectory = status == .authorized && loadedQuery != query
+            if readCachedDirectory { try await readDirectory() }
+            else if status == .limited { directory = LocalGalleryDirectory(); details.stop() }
             guard alive() else { return }
             guard current() else { queuedRefresh = true; return }
             let change = photoChanges.takeChanges()
@@ -409,7 +411,7 @@ struct LocalGalleryScreen: View {
                 guard alive() else { return }
                 albums = nextAlbums
             }
-            if changedCatalog { try await readDirectory() }
+            if changedCatalog || !readCachedDirectory { try await readDirectory() }
             guard alive() else { return }
             guard current() else { queuedRefresh = true; return }
         } catch is CancellationError {

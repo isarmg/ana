@@ -113,6 +113,19 @@ class PhotoObserverLifecycleTests(unittest.TestCase):
         self.assertIn('await load(scan: firstLoad)', source)
         self.assertNotIn('trackLibrary()', source)
 
+    def test_reconciliation_reads_the_directory_once_for_a_displayed_query(self):
+        load = block(IOS.read_text(), 'private func load(scan:')
+        cached = 'let readCachedDirectory = status == .authorized && loadedQuery != query'
+        early = 'if readCachedDirectory { try await readDirectory() }'
+        late = 'if changedCatalog || !readCachedDirectory { try await readDirectory() }'
+        self.assertLess(load.index(cached), load.index(early))
+        self.assertLess(load.index(early), load.index('photoChanges.takeChanges()'))
+        self.assertLess(load.index('try await worker.value'), load.index(late))
+        self.assertLess(load.index('if change.albumsChanged && !full'), load.index(late))
+        self.assertEqual(load.count('try await readDirectory()'), 2)
+        limited = block(load, 'else if status == .limited')
+        self.assertIn('directory = LocalGalleryDirectory(); details.stop()', limited)
+
     def test_selected_album_members_are_observed_and_read_without_reconciling_catalog(self):
         screen = IOS.read_text()
         observer = (IOS_LOCAL / 'LocalPhotoLibraryChanges.swift').read_text()

@@ -28,6 +28,14 @@ fn transfer(client: &Client, command: Value) -> Result<Value, ClientError> {
     .unwrap();
     client.transfer(request)
 }
+fn transfer_snapshot(client: &Client, known_revision: Option<&str>) -> Value {
+    transfer(
+        client,
+        json!({"op":"presentation_snapshot_if_changed","known_revision":known_revision}),
+    )
+    .unwrap()
+}
+
 fn asset(id: Uuid, favorite: bool) -> Value {
     json!({"asset_id":id,"source_asset_id":"local","media_kind":"photo","source_created_at_ms":1,"favorite":favorite,"archived":false,"trashed_at_ms":null,"tag_names":[],"resources":[]})
 }
@@ -44,13 +52,6 @@ fn identical_resource_declarations_keep_transfer_revision() {
     let root = tempfile::tempdir().unwrap();
     let client = open(&root.path().join("client.sqlite"));
     let other_profile = open(&root.path().join("other.sqlite"));
-    let snapshot = |client: &Client, known_revision: Option<&str>| {
-        transfer(
-            client,
-            json!({"op":"presentation_snapshot_if_changed","known_revision":known_revision}),
-        )
-        .unwrap()
-    };
     let declare = |originals| {
         call(&client, json!({"op":"declare_resources","source_id":"local","modified_ms":1,"originals":originals})).unwrap();
     };
@@ -61,28 +62,28 @@ fn identical_resource_declarations_keep_transfer_revision() {
             |row| row.get::<_, u32>(0),
         ).unwrap()
     };
-    let origin = snapshot(&client, None);
-    let other = snapshot(&other_profile, None);
+    let origin = transfer_snapshot(&client, None);
+    let other = transfer_snapshot(&other_profile, None);
 
     declare(1);
-    let inserted = snapshot(&client, origin["revision"].as_str());
+    let inserted = transfer_snapshot(&client, origin["revision"].as_str());
     assert_ne!(inserted["revision"], origin["revision"]);
     assert!(inserted["snapshot"].is_object());
     assert_eq!(stored_originals(), 1);
 
     declare(1);
     assert_eq!(
-        snapshot(&client, inserted["revision"].as_str()),
+        transfer_snapshot(&client, inserted["revision"].as_str()),
         json!({"revision":inserted["revision"]})
     );
 
     declare(2);
-    let updated = snapshot(&client, inserted["revision"].as_str());
+    let updated = transfer_snapshot(&client, inserted["revision"].as_str());
     assert_ne!(updated["revision"], inserted["revision"]);
     assert!(updated["snapshot"].is_object());
     assert_eq!(stored_originals(), 2);
     assert_eq!(
-        snapshot(&other_profile, other["revision"].as_str()),
+        transfer_snapshot(&other_profile, other["revision"].as_str()),
         json!({"revision":other["revision"]})
     );
 }
@@ -513,6 +514,59 @@ fn incremental_catalog_updates_reconcile_availability_and_retain_backup_exclusio
     )
     .is_err());
     assert_eq!(directory(&c, None, None, false), index);
+}
+
+#[test]
+fn identical_visible_patches_keep_revision_but_changes_are_visible_on_both_handles() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("client.sqlite");
+    let writer = open(&db);
+    let reader = open(&db);
+    let original = local_asset(1);
+    let source_id = "media-000001";
+    let update = |items, removed| {
+        call(
+            &writer,
+            json!({"op":"patch_catalog","items":items,"removed_source_ids":removed}),
+        )
+        .unwrap()
+    };
+    let revisions =
+        || [&writer, &reader].map(|client| transfer_snapshot(client, None)["revision"].clone());
+    let assert_unchanged = |known: &[Value; 2]| {
+        for (client, revision) in [&writer, &reader].into_iter().zip(known) {
+            assert_eq!(
+                transfer_snapshot(client, revision.as_str()),
+                json!({"revision":revision})
+            );
+        }
+    };
+
+    let initial = revisions();
+    update(vec![original.clone()], vec![]);
+    let inserted = revisions();
+    assert_ne!(initial[0], inserted[0]);
+    assert_ne!(initial[1], inserted[1]);
+    update(vec![original.clone()], vec![]);
+    assert_unchanged(&inserted);
+
+    let mut renamed = original;
+    renamed["name"] = json!("renamed");
+    update(vec![renamed.clone()], vec![]);
+    let edited = revisions();
+    assert_ne!(inserted[0], edited[0]);
+    assert_ne!(inserted[1], edited[1]);
+    assert_eq!(directory(&reader, None, None, false)[0]["name"], "renamed");
+
+    update(vec![], vec![source_id]);
+    let removed = revisions();
+    assert_ne!(edited[0], removed[0]);
+    assert_ne!(edited[1], removed[1]);
+    assert_eq!(directory(&reader, None, None, false), json!([]));
+    update(vec![], vec![source_id]);
+    assert_unchanged(&removed);
+    update(vec![renamed], vec![]);
+    assert_eq!(directory(&reader, None, None, false)[0]["name"], "renamed");
 }
 
 #[test]

@@ -164,6 +164,8 @@ fn save_local_assets(
     mode: CatalogWrite,
 ) -> Result<(), ClientError> {
     let availability = mode as i32;
+    // Full scans still stage each observed asset. Visible patches can be repeated
+    // when the platform reports a change that does not affect the saved metadata.
     for asset in items {
         tx.execute(
             "INSERT INTO local_catalog(source_id,name,media_kind,album_id,created_ms,modified_ms,size,descriptor,available)
@@ -172,7 +174,12 @@ fn save_local_assets(
                     album_id=excluded.album_id,created_ms=excluded.created_ms,modified_ms=excluded.modified_ms,
                     size=excluded.size,descriptor=excluded.descriptor,
                     available=CASE WHEN excluded.available=2 AND local_catalog.available IN (1,3)
-                        THEN 3 ELSE excluded.available END",
+                        THEN 3 ELSE excluded.available END
+                WHERE excluded.available=2 OR local_catalog.available<>excluded.available
+                    OR (local_catalog.name,local_catalog.media_kind,local_catalog.album_id,
+                        local_catalog.created_ms,local_catalog.modified_ms,local_catalog.size,local_catalog.descriptor)
+                    IS NOT (excluded.name,excluded.media_kind,excluded.album_id,
+                        excluded.created_ms,excluded.modified_ms,excluded.size,excluded.descriptor)",
             params![asset.source_id,asset.name,asset.media_kind,asset.album_id,asset.created_ms,
                 asset.modified_ms,asset.size,asset.descriptor,availability],
         )?;
@@ -251,40 +258,31 @@ fn local_row(r: &Row) -> Result<Value, sqlx::Error> {
 impl Client {
     pub(super) fn gallery(&self, command: GalleryCommand) -> Result<Value, ClientError> {
         let mut connection = self.lock_connection()?;
-        let mut tx = connection.transaction()?;
-        let value=match command {
-            GalleryCommand::DeclareResources {source_id,modified_ms,originals}=>{
-                if originals==0{return Err(ClientError::InvalidContract("empty resource set".into()));}
-                tx.execute(
-                    "INSERT INTO source_resource_sets(source_id,modified_ms,originals) VALUES (?1,?2,?3)
-                     ON CONFLICT(source_id,modified_ms) DO UPDATE SET originals=excluded.originals
-                     WHERE source_resource_sets.originals<>excluded.originals",
-                    params![source_id,modified_ms,originals],
-                )?;
-                Value::Null
+        // These reads each get a consistent SQLite statement snapshot without
+        // a separate transaction. Cached page reads use two statements below.
+        let command = match command {
+            GalleryCommand::LocalPage {
+                album,
+                media_kind,
+                unbacked,
+                offset,
+                limit,
+            } => {
+                let mut q = connection.prepare(sqlx::AssertSqlSafe(LOCAL_QUERIES.page.as_str()))?;
+                let rows = q
+                    .query_map(
+                        params![album, media_kind, unbacked, limit.clamp(1, 1000), offset],
+                        local_row,
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                return Ok(Value::Array(rows));
             }
-            GalleryCommand::BeginCatalog {}=>{
-                // A prior scan may have stopped between pages. Keep its previously
-                // committed rows visible and discard only its staged additions.
-                tx.execute("UPDATE local_catalog SET available=0 WHERE available=2",params![])?;
-                tx.execute("UPDATE local_catalog SET available=1 WHERE available=3",params![])?;
-                Value::Null
-            }
-            GalleryCommand::FinishCatalog {}=>{
-                tx.execute("UPDATE local_catalog SET available=CASE WHEN available=1 THEN 0 ELSE 1 END WHERE available IN (1,2,3)",params![])?;
-                Value::Null
-            }
-            GalleryCommand::Catalog {items}=>{
-                if items.len()>1000{return Err(ClientError::InvalidContract("catalog page exceeds 1000".into()));}
-                save_local_assets(&mut tx, items, CatalogWrite::Scan)?;
-                Value::Null
-            }
-            GalleryCommand::LocalPage {album,media_kind,unbacked,offset,limit}=>{
-                let mut q = tx.prepare(sqlx::AssertSqlSafe(LOCAL_QUERIES.page.as_str()))?;
-                let rows = q.query_map(params![album,media_kind,unbacked,limit.clamp(1,1000),offset],local_row)?.collect::<Result<Vec<_>,_>>()?;
-                Value::Array(rows)
-            }
-            GalleryCommand::LocalIndex { album, media_kind, unbacked, source_ids } => {
+            GalleryCommand::LocalIndex {
+                album,
+                media_kind,
+                unbacked,
+                source_ids,
+            } => {
                 let (sql, arguments) = if let Some(ids) = source_ids {
                     if ids.len() > MAX_LOOKUP_IDS {
                         return Err(ClientError::InvalidContract(
@@ -292,7 +290,9 @@ impl Client {
                         ));
                     }
                     if ids.iter().any(|id| {
-                        id.is_empty() || id.len() > MAX_SOURCE_ID_BYTES || id.chars().any(char::is_control)
+                        id.is_empty()
+                            || id.len() > MAX_SOURCE_ID_BYTES
+                            || id.chars().any(char::is_control)
                     }) {
                         return Err(ClientError::InvalidContract(
                             "local index source ID is invalid".into(),
@@ -305,62 +305,206 @@ impl Client {
                 } else {
                     (&LOCAL_QUERIES.index, params![album, media_kind, unbacked])
                 };
-                let mut q = tx.prepare(sqlx::AssertSqlSafe(sql.as_str()))?;
-                let rows = q.query_map(arguments, |row| {
-                    Ok(json!({
-                        "source_id": row.get::<_, String>(0)?,
-                        "name": row.get::<_, String>(1)?,
-                        "media_kind": row.get::<_, String>(2)?,
-                        "created_ms": row.get::<_, i64>(3)?,
-                        "modified_ms": row.get::<_, i64>(4)?,
-                    }))
-                })?.collect::<Result<Vec<_>, _>>()?;
-                Value::Array(rows)
+                let mut q = connection.prepare(sqlx::AssertSqlSafe(sql.as_str()))?;
+                let rows = q
+                    .query_map(arguments, |row| {
+                        Ok(json!({
+                            "source_id": row.get::<_, String>(0)?,
+                            "name": row.get::<_, String>(1)?,
+                            "media_kind": row.get::<_, String>(2)?,
+                            "created_ms": row.get::<_, i64>(3)?,
+                            "modified_ms": row.get::<_, i64>(4)?,
+                        }))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                return Ok(Value::Array(rows));
             }
-            GalleryCommand::LocalItems {source_ids}=>{
-                if source_ids.len()>MAX_LOOKUP_IDS{return Err(ClientError::InvalidContract("visible item batch exceeds 1000".into()));}
-                let mut q = tx.prepare(sqlx::AssertSqlSafe(LOCAL_QUERIES.items.as_str()))?;
-                let rows = q.query_map(params![serde_json::to_string(&source_ids)?],local_row)?.collect::<Result<Vec<_>,_>>()?;
-                Value::Array(rows)
+            GalleryCommand::LocalItems { source_ids } => {
+                if source_ids.len() > MAX_LOOKUP_IDS {
+                    return Err(ClientError::InvalidContract(
+                        "visible item batch exceeds 1000".into(),
+                    ));
+                }
+                let mut q =
+                    connection.prepare(sqlx::AssertSqlSafe(LOCAL_QUERIES.items.as_str()))?;
+                let rows = q
+                    .query_map(params![serde_json::to_string(&source_ids)?], local_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                return Ok(Value::Array(rows));
             }
-            GalleryCommand::PatchCatalog {items,removed_source_ids}=>{
-                if items.len()+removed_source_ids.len()>1000{return Err(ClientError::InvalidContract("catalog change batch exceeds 1000".into()));}
+            GalleryCommand::IsExcluded { source_id } => {
+                let excluded = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM automatic_exclusions WHERE source_id=?1)",
+                    params![source_id],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                return Ok(Value::Bool(excluded));
+            }
+            GalleryCommand::State {} => {
+                return Ok(connection
+                    .query_row(
+                        "SELECT sequence,snapshot_cursor,snapshot_complete FROM gallery_state",
+                        params![],
+                        |row| {
+                            Ok(json!({
+                                "sequence": row.get::<_, i64>(0)?,
+                                "snapshot_cursor": row.get::<_, Option<String>>(1)?,
+                                "snapshot_complete": row.get::<_, bool>(2)?,
+                            }))
+                        },
+                    )
+                    .optional()?
+                    .unwrap_or(Value::Null));
+            }
+            command => command,
+        };
+        let mut tx = connection.transaction()?;
+        let value = match command {
+            GalleryCommand::LocalPage { .. }
+            | GalleryCommand::LocalIndex { .. }
+            | GalleryCommand::LocalItems { .. }
+            | GalleryCommand::IsExcluded { .. }
+            | GalleryCommand::State {} => {
+                unreachable!("single-statement gallery reads return above")
+            }
+            GalleryCommand::DeclareResources {
+                source_id,
+                modified_ms,
+                originals,
+            } => {
+                if originals == 0 {
+                    return Err(ClientError::InvalidContract("empty resource set".into()));
+                }
+                tx.execute(
+                    "INSERT INTO source_resource_sets(source_id,modified_ms,originals) VALUES (?1,?2,?3)
+                     ON CONFLICT(source_id,modified_ms) DO UPDATE SET originals=excluded.originals
+                     WHERE source_resource_sets.originals<>excluded.originals",
+                    params![source_id,modified_ms,originals],
+                )?;
+                Value::Null
+            }
+            GalleryCommand::BeginCatalog {} => {
+                // A prior scan may have stopped between pages. Keep its previously
+                // committed rows visible and discard only its staged additions.
+                tx.execute(
+                    "UPDATE local_catalog SET available=0 WHERE available=2",
+                    params![],
+                )?;
+                tx.execute(
+                    "UPDATE local_catalog SET available=1 WHERE available=3",
+                    params![],
+                )?;
+                Value::Null
+            }
+            GalleryCommand::FinishCatalog {} => {
+                tx.execute("UPDATE local_catalog SET available=CASE WHEN available=1 THEN 0 ELSE 1 END WHERE available IN (1,2,3)",params![])?;
+                Value::Null
+            }
+            GalleryCommand::Catalog { items } => {
+                if items.len() > 1000 {
+                    return Err(ClientError::InvalidContract(
+                        "catalog page exceeds 1000".into(),
+                    ));
+                }
+                save_local_assets(&mut tx, items, CatalogWrite::Scan)?;
+                Value::Null
+            }
+            GalleryCommand::PatchCatalog {
+                items,
+                removed_source_ids,
+            } => {
+                if items.len() + removed_source_ids.len() > 1000 {
+                    return Err(ClientError::InvalidContract(
+                        "catalog change batch exceeds 1000".into(),
+                    ));
+                }
                 let removed: std::collections::HashSet<_> = removed_source_ids.iter().collect();
-                if items.iter().any(|a| removed.contains(&a.source_id)){return Err(ClientError::InvalidContract("catalog change adds and removes the same source".into()));}
+                if items.iter().any(|a| removed.contains(&a.source_id)) {
+                    return Err(ClientError::InvalidContract(
+                        "catalog change adds and removes the same source".into(),
+                    ));
+                }
                 // Availability changes retain backup jobs, receipts and exclusions.
-                tx.execute("UPDATE local_catalog SET available=0 WHERE source_id IN (SELECT value FROM json_each(?1))",
-                    params![serde_json::to_string(&removed_source_ids)?])?;
+                if !removed_source_ids.is_empty() {
+                    tx.execute("UPDATE local_catalog SET available=0 WHERE available<>0 AND source_id IN (SELECT value FROM json_each(?1))",
+                        params![serde_json::to_string(&removed_source_ids)?])?;
+                }
                 save_local_assets(&mut tx, items, CatalogWrite::Visible)?;
                 Value::Null
             }
-            GalleryCommand::Exclude {source_id,excluded}=>{
-                if excluded {tx.execute("INSERT OR IGNORE INTO automatic_exclusions(source_id) VALUES (?1)",params![source_id])?;
+            GalleryCommand::Exclude {
+                source_id,
+                excluded,
+            } => {
+                if excluded {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO automatic_exclusions(source_id) VALUES (?1)",
+                        params![source_id],
+                    )?;
                     tx.execute("UPDATE jobs SET automatic=0 WHERE source_asset_id=?1 AND state!='complete'",params![source_id])?;
-                }else{tx.execute("DELETE FROM automatic_exclusions WHERE source_id=?1",params![source_id])?;}Value::Null
+                } else {
+                    tx.execute(
+                        "DELETE FROM automatic_exclusions WHERE source_id=?1",
+                        params![source_id],
+                    )?;
+                }
+                Value::Null
             }
-            GalleryCommand::IsExcluded {source_id}=>json!(tx.query_row("SELECT EXISTS(SELECT 1 FROM automatic_exclusions WHERE source_id=?1)",params![source_id],|r|r.get::<_,bool>(0))?),
-            GalleryCommand::State {}=>tx.query_row("SELECT sequence,snapshot_cursor,snapshot_complete FROM gallery_state",params![],|r|Ok(json!({"sequence":r.get::<_,i64>(0)?,"snapshot_cursor":r.get::<_,Option<String>>(1)?,"snapshot_complete":r.get::<_,bool>(2)?}))).optional()?.unwrap_or(Value::Null),
-            GalleryCommand::BeginSnapshot {sequence}=>{
-                if sequence<0{return Err(ClientError::InvalidContract("negative sync sequence".into()));}
-                tx.execute("DELETE FROM gallery_assets",params![])?;tx.execute("DELETE FROM gallery_pages",params![])?;
-                tx.execute("INSERT INTO gallery_state(singleton,sequence,snapshot_cursor,snapshot_complete) VALUES (1,?1,NULL,0) ON CONFLICT(singleton) DO UPDATE SET sequence=excluded.sequence,snapshot_cursor=NULL,snapshot_complete=0",params![sequence])?;Value::Null
+            GalleryCommand::BeginSnapshot { sequence } => {
+                if sequence < 0 {
+                    return Err(ClientError::InvalidContract(
+                        "negative sync sequence".into(),
+                    ));
+                }
+                tx.execute("DELETE FROM gallery_assets", params![])?;
+                tx.execute("DELETE FROM gallery_pages", params![])?;
+                tx.execute("INSERT INTO gallery_state(singleton,sequence,snapshot_cursor,snapshot_complete) VALUES (1,?1,NULL,0) ON CONFLICT(singleton) DO UPDATE SET sequence=excluded.sequence,snapshot_cursor=NULL,snapshot_complete=0",params![sequence])?;
+                Value::Null
             }
-            GalleryCommand::SnapshotPage {cursor,items,next_cursor}=>{
-                let (saved,complete):(Option<String>,bool)=tx.query_row("SELECT snapshot_cursor,snapshot_complete FROM gallery_state",params![],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                if complete||saved!=cursor||next_cursor.is_some()&&next_cursor==cursor{return Err(ClientError::InvalidContract("snapshot cursor conflict".into()));}
-                save_assets(&mut tx,&items)?;
-                tx.execute("UPDATE gallery_state SET snapshot_cursor=?1,snapshot_complete=?2",params![next_cursor,next_cursor.is_none()])?;Value::Null
+            GalleryCommand::SnapshotPage {
+                cursor,
+                items,
+                next_cursor,
+            } => {
+                let (saved, complete): (Option<String>, bool) = tx.query_row(
+                    "SELECT snapshot_cursor,snapshot_complete FROM gallery_state",
+                    params![],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if complete || saved != cursor || next_cursor.is_some() && next_cursor == cursor {
+                    return Err(ClientError::InvalidContract(
+                        "snapshot cursor conflict".into(),
+                    ));
+                }
+                save_assets(&mut tx, &items)?;
+                tx.execute(
+                    "UPDATE gallery_state SET snapshot_cursor=?1,snapshot_complete=?2",
+                    params![next_cursor, next_cursor.is_none()],
+                )?;
+                Value::Null
             }
-            GalleryCommand::ApplySyncPage {expected_sequence,page}=>{
+            GalleryCommand::ApplySyncPage {
+                expected_sequence,
+                page,
+            } => {
                 apply_sync_page(&mut tx, expected_sequence, page)?;
                 Value::Null
             }
-            GalleryCommand::SavePage {query_key,cursor,next_cursor,items}=>{
-                save_assets(&mut tx,&items)?;
-                let ids=items.iter().map(|a|a.asset_id.to_string()).collect::<Vec<_>>();
-                tx.execute("INSERT INTO gallery_pages(query_key,cursor,next_cursor,asset_ids) VALUES (?1,?2,?3,?4) ON CONFLICT(query_key,cursor) DO UPDATE SET next_cursor=excluded.next_cursor,asset_ids=excluded.asset_ids",params![query_key,cursor.unwrap_or_default(),next_cursor,serde_json::to_string(&ids)?])?;Value::Null
+            GalleryCommand::SavePage {
+                query_key,
+                cursor,
+                next_cursor,
+                items,
+            } => {
+                save_assets(&mut tx, &items)?;
+                let ids = items
+                    .iter()
+                    .map(|a| a.asset_id.to_string())
+                    .collect::<Vec<_>>();
+                tx.execute("INSERT INTO gallery_pages(query_key,cursor,next_cursor,asset_ids) VALUES (?1,?2,?3,?4) ON CONFLICT(query_key,cursor) DO UPDATE SET next_cursor=excluded.next_cursor,asset_ids=excluded.asset_ids",params![query_key,cursor.unwrap_or_default(),next_cursor,serde_json::to_string(&ids)?])?;
+                Value::Null
             }
-            GalleryCommand::ReadPage {query_key,cursor}=>{
+            GalleryCommand::ReadPage { query_key, cursor } => {
                 let page:Option<(Option<String>,String)>=tx.query_row("SELECT next_cursor,asset_ids FROM gallery_pages WHERE query_key=?1 AND cursor=?2",params![query_key,cursor.unwrap_or_default()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
                 if let Some((next, ids)) = page {
                     // Reject malformed cached page order just as before. Join the ordered JSON
@@ -370,12 +514,16 @@ impl Client {
                         "SELECT asset.summary FROM json_each(?1) AS item
                          JOIN gallery_assets AS asset ON asset.asset_id = item.value ORDER BY item.key",
                     )?;
-                    let items = query.query_map(params![ids], |row| row.get::<_, String>(0))?
+                    let items = query
+                        .query_map(params![ids], |row| row.get::<_, String>(0))?
                         .map(|summary| Ok(serde_json::from_str::<Value>(&summary?)?))
                         .collect::<Result<Vec<_>, ClientError>>()?;
                     Value::Object(serde_json::Map::from_iter([
                         ("items".into(), Value::Array(items)),
-                        ("next_cursor".into(), next.map_or(Value::Null, Value::String)),
+                        (
+                            "next_cursor".into(),
+                            next.map_or(Value::Null, Value::String),
+                        ),
                     ]))
                 } else {
                     Value::Null
