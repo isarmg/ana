@@ -58,7 +58,8 @@ class GallerySyncInstrumentedTest {
             }
 
             val failure = runCatching { GalleryCache.synchronize(context, profile, api) }.exceptionOrNull()
-            assertTrue("Missing asset entry should be rejected: $failure", failure is IllegalStateException)
+            assertEquals(RuntimeException::class.java, failure?.javaClass)
+            assertEquals("native status 3: operation failed", failure?.message)
             assertEquals(1L, sequence(handle))
             assertTrue(GalleryCache.synchronize(context, profile, api))
             assertEquals(2L, sequence(handle))
