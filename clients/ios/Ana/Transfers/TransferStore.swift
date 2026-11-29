@@ -23,6 +23,13 @@ struct TransferBatch: Identifiable {
     var isCompleted: Bool { count > 0 && complete == count }
 }
 
+// The native JSON rows are immutable snapshots, handed from one reader to the UI actor.
+struct TransferPresentationUpdate: @unchecked Sendable {
+    let revision: String
+    let batches: [TransferBatch]
+    let photos: [UploadPhoto]
+}
+
 final class TransferStore: @unchecked Sendable {
     static func bindAccount(server: String, accountId: UUID, deviceId: UUID,
                             open: (String) throws -> TransferStore = { try TransferStore(profile: $0) }) throws -> (profile: String, store: TransferStore) {
@@ -72,44 +79,81 @@ final class TransferStore: @unchecked Sendable {
         try client.transfer(["op": "gallery", "command": command])
     }
 
-    func presentationUpdate(knownRevision: String?) throws ->
-        (revision: String, snapshot: (batches: [TransferBatch], photos: [UploadPhoto])?) {
-        var command: [String: Any] = ["op": "presentation_snapshot_if_changed"]
-        if let knownRevision { command["known_revision"] = knownRevision }
-        guard let update = try client.transfer(command) as? [String: Any],
-            let revision = update["revision"] as? String, !revision.isEmpty else {
-            throw ClientFailure.message("本地传输列表结构无效")
-        }
-        guard let snapshot = update["snapshot"] else {
-            guard revision == knownRevision else { throw ClientFailure.message("本地传输列表结构无效") }
-            return (revision, nil)
-        }
-        return (revision, try decodePresentationSnapshot(snapshot))
-    }
-
-    private func decodePresentationSnapshot(_ value: Any) throws -> (batches: [TransferBatch], photos: [UploadPhoto]) {
-        // Preserve the full list for queues larger than the native response budget.
-        if value is NSNull {
-            let batches = try self.batches()
-            guard let automatic = try client.transfer(["op": "automatic_uploads"]) as? [[String: Any]] else {
-                throw ClientFailure.message("自动上传列表结构无效")
+    func presentationUpdate(knownRevision: String?) throws -> TransferPresentationUpdate? {
+        let invalid = ClientFailure.message("本地传输列表结构无效")
+        var revision: String?
+        var cursor: String?
+        var seenCursors = Set<String>()
+        var summaries: [[String: Any]] = []
+        var items: [[String: Any]] = []
+        var automatic: [UploadPhoto] = []
+        var fragmentSection: String?
+        var fragmentBytes = Data()
+        repeat {
+            try Task.checkCancellation()
+            var command: [String: Any] = ["op": "presentation_snapshot_if_changed"]
+            if let cursor { command["cursor"] = cursor }
+            else if let knownRevision { command["known_revision"] = knownRevision }
+            guard let update = try client.transfer(command) as? [String: Any],
+                let token = update["revision"] as? String, !token.isEmpty else { throw invalid }
+            try Task.checkCancellation()
+            if let stale = update["stale"] {
+                guard jsonBool(stale) == true, update.count == 2 else { throw invalid }
+                return nil
             }
-            return (batches, try automaticPhotos(automatic) + UploadPhoto.photos(in: batches))
-        }
-        guard let snapshot = value as? [String: Any],
-            let summaries = snapshot["batches"] as? [[String: Any]],
-            let items = snapshot["items"] as? [[String: Any]],
-            let automatic = snapshot["automatic_uploads"] as? [[String: Any]] else {
-            throw ClientFailure.message("本地传输列表结构无效")
-        }
+            guard let value = update["snapshot"] else {
+                guard cursor == nil, token == knownRevision, update.count == 1 else { throw invalid }
+                return nil
+            }
+            guard revision == nil || revision == token,
+                let page = value as? [String: Any],
+                let pageBatches = page["batches"] as? [[String: Any]], cursor == nil || pageBatches.isEmpty,
+                let pageItems = page["items"] as? [[String: Any]],
+                let pageAutomatic = page["automatic_uploads"] as? [[String: Any]] else { throw invalid }
+            revision = token
+            summaries += pageBatches
+            if let next = update["next_cursor"] {
+                guard let next = next as? String, !next.isEmpty, seenCursors.insert(next).inserted else { throw invalid }
+                cursor = next
+            } else { cursor = nil }
+            if let raw = update["fragment"] {
+                guard cursor != nil, pageItems.isEmpty, pageAutomatic.isEmpty,
+                    let fragment = raw as? [String: Any],
+                    let section = fragment["section"] as? String, section == "items" || section == "automatic_uploads",
+                    fragmentSection == nil || fragmentSection == section,
+                    let last = jsonBool(fragment["last"]),
+                    let encoded = fragment["data"] as? String,
+                    let bytes = Data(base64Encoded: encoded), !bytes.isEmpty,
+                    bytes.count <= 4 * 1024 * 1024 else { throw invalid }
+                fragmentSection = section
+                fragmentBytes.append(bytes)
+                if last {
+                    guard let row = try JSONSerialization.jsonObject(with: fragmentBytes) as? [String: Any] else { throw invalid }
+                    if section == "items" { items.append(row) }
+                    else { automatic += try automaticPhotos([row]) }
+                    fragmentSection = nil
+                    fragmentBytes = Data()
+                }
+            } else {
+                guard fragmentSection == nil else { throw invalid }
+                items += pageItems
+                automatic += try automaticPhotos(pageAutomatic)
+            }
+        } while cursor != nil
+        guard fragmentSection == nil, let revision else { throw invalid }
+        try Task.checkCancellation()
         let byBatch = try Dictionary(grouping: items) { item in
-            guard let id = item["batch_id"] as? String else {
-                throw ClientFailure.message("本地传输项目结构无效")
-            }
+            guard let id = item["batch_id"] as? String else { throw invalid }
             return id
         }
         let batches = try decodeBatches(summaries) { byBatch[$0] ?? [] }
-        return (batches, try automaticPhotos(automatic) + UploadPhoto.photos(in: batches))
+        return TransferPresentationUpdate(revision: revision, batches: batches,
+            photos: automatic + UploadPhoto.photos(in: batches))
+    }
+
+    private func jsonBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
     }
 
     func batches() throws -> [TransferBatch] {
@@ -154,11 +198,10 @@ final class TransferStore: @unchecked Sendable {
         }
     }
     func batchActive(_ id: String) throws -> Bool {
-        let value = try client.transfer(["op": "batch_active", "batch_id": id])
-        guard let active = value as? NSNumber, CFGetTypeID(active) == CFBooleanGetTypeID() else {
+        guard let active = jsonBool(try client.transfer(["op": "batch_active", "batch_id": id])) else {
             throw ClientFailure.message("本地传输批次状态无效")
         }
-        return active.boolValue
+        return active
     }
 
     func nextPendingUpload() throws -> (batch: String, item: String, source: String)? {

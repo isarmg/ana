@@ -11,7 +11,7 @@ fn request(command: Value) -> TransferRequest {
             "state_epoch": MOBILE_STATE_EPOCH, "command": command}))
     .unwrap()
 }
-fn config() -> ClientConfig {
+pub(super) fn config() -> ClientConfig {
     ClientConfig {
         product: MOBILE_PRODUCT.into(),
         application_version: MOBILE_APPLICATION_VERSION.into(),
@@ -381,49 +381,152 @@ fn presentation_snapshot_keeps_fifo_and_honors_cancelled_batches() {
 }
 
 #[test]
-fn presentation_limits_use_a_null_fallback_without_truncating_items() {
+fn presentation_pages_keep_full_rows_and_reject_stale_continuations() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("client.sqlite");
+    let client = Client::open(&db, config()).unwrap();
+    let other = Client::open(&db, config()).unwrap();
+    let id = Uuid::new_v4().to_string();
+    let source = "x".repeat(5 * 1024 * 1024);
+    client
+        .transfer(request(json!({"op":"create_batch","id":id,
+            "items":[{"id":"first","source":source},{"id":"second","source":source}]})))
+        .unwrap();
+    let query = |client: &Client, command: Value| client.transfer(request(command)).unwrap();
+    let initial = || query(&client, json!({"op":"presentation_snapshot_if_changed"}));
+    let first = initial();
+    assert_eq!(first["snapshot"]["batches"][0]["id"], id);
+    assert_eq!(first["snapshot"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(first["snapshot"]["items"][0]["id"], "first");
+    assert_eq!(first["snapshot"]["items"][0]["source"], source);
+    assert!(first.get("fragment").is_none());
+    let more = json!({"op":"presentation_snapshot_if_changed","cursor":first["next_cursor"]});
+    let last = query(&client, more.clone());
+    assert_eq!(last["snapshot"]["batches"], json!([]));
+    assert_eq!(last["snapshot"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(last["snapshot"]["items"][0]["id"], "second");
+    assert_eq!(last["snapshot"]["items"][0]["source"], source);
+    assert_eq!(last["revision"], first["revision"]);
+    assert!(last.get("next_cursor").is_none());
+    assert_eq!(
+        query(
+            &client,
+            json!({"op":"presentation_snapshot_if_changed",
+        "known_revision":last["revision"]})
+        ),
+        json!({"revision":last["revision"]})
+    );
+    assert!(client
+        .transfer(request(json!({"op":"presentation_snapshot_if_changed",
+        "known_revision":last["revision"],"cursor":first["next_cursor"]})))
+        .is_err());
+    assert!(client
+        .transfer(request(json!({"op":"presentation_snapshot_if_changed",
+        "cursor":"x".repeat(1024)})))
+        .is_err());
+
+    let foreign = query(&other, more.clone());
+    assert_eq!(foreign["stale"], true);
+    assert_ne!(foreign["revision"], first["revision"]);
+    assert!(foreign.get("snapshot").is_none());
+    batch(&other);
+    let external = query(&client, more);
+    assert_eq!(external["stale"], true);
+    assert_ne!(external["revision"], first["revision"]);
+    assert_eq!(initial()["revision"], external["revision"]);
+
+    let updated = initial();
+    batch(&client);
+    let own = query(
+        &client,
+        json!({"op":"presentation_snapshot_if_changed",
+        "cursor":updated["next_cursor"]}),
+    );
+    assert_eq!(own["stale"], true);
+    assert_ne!(own["revision"], updated["revision"]);
+}
+
+#[test]
+fn presentation_fragments_one_large_row_without_losing_unicode_or_neighbors() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
     let root = tempfile::tempdir().unwrap();
     let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
-    let first = batch(&client);
-    let bounded = |budget| {
-        let mut connection = client.lock_connection().unwrap();
-        let mut tx = connection.transaction().unwrap();
-        presentation_snapshot(&mut tx, budget).unwrap()
-    };
-    assert_eq!(
-        bounded(SnapshotBudget {
-            rows: 1,
-            bytes: 4096
-        }),
-        Value::Null
-    );
-    assert_eq!(bounded(SnapshotBudget { rows: 5, bytes: 10 }), Value::Null);
-    assert_eq!(
-        bounded(SnapshotBudget {
-            rows: 2,
-            bytes: 4096
-        }),
-        current_presentation(&client)
-    );
-    let items = client
-        .transfer(request(json!({"op":"items","batch_id":first})))
+    let batch_id = Uuid::new_v4().to_string();
+    let unicode = "✓".repeat(3 * 1024 * 1024);
+    client
+        .transfer(request(json!({"op":"create_batch","id":batch_id,"items":[
+            {"id":"first","source":"first"},{"id":"oversized","source":unicode},
+            {"id":"last","source":"last"}
+        ]})))
         .unwrap();
-    assert_eq!(items[0]["source"], "content://picked/1");
+    client
+        .transfer(request(json!({"op":"set_item","batch_id":batch_id,
+            "item_id":"oversized","state":"blocked","error":unicode})))
+        .unwrap();
 
-    let fallback = client
-        .presentation_snapshot_if_changed(
-            None,
-            SnapshotBudget {
-                rows: 1,
-                bytes: 4096,
-            },
+    let query = |command| client.transfer(request(command)).unwrap();
+    let mut page = query(json!({"op":"presentation_snapshot_if_changed"}));
+    let revision = page["revision"].clone();
+    assert_eq!(page["snapshot"]["batches"][0]["id"], batch_id);
+    assert_eq!(page["snapshot"]["items"][0]["id"], "first");
+    assert!(page.get("fragment").is_none());
+    let mut bytes = Vec::new();
+    for fragment_number in 0..5 {
+        page = query(json!({"op":"presentation_snapshot_if_changed","cursor":page["next_cursor"]}));
+        assert_eq!(page["revision"], revision);
+        assert_eq!(
+            page["snapshot"],
+            json!({"items":[],"batches":[],"automatic_uploads":[]})
+        );
+        let fragment = &page["fragment"];
+        assert_eq!(fragment["section"], "items");
+        assert_eq!(fragment["last"], fragment_number == 4);
+        let part = STANDARD.decode(fragment["data"].as_str().unwrap()).unwrap();
+        assert!(part.len() <= 4 * 1024 * 1024);
+        bytes.extend_from_slice(&part);
+    }
+    let assembled: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(assembled["id"], "oversized");
+    assert_eq!(assembled["source"], unicode);
+    assert_eq!(assembled["error"], unicode);
+
+    let last = query(json!({"op":"presentation_snapshot_if_changed","cursor":page["next_cursor"]}));
+    assert_eq!(last["snapshot"]["items"][0]["id"], "last");
+    assert!(last.get("next_cursor").is_none());
+}
+
+#[test]
+fn presentation_selects_exactly_the_newest_thousand_batches_before_cancel_filter() {
+    let root = tempfile::tempdir().unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let mut connection = client.lock_connection().unwrap();
+    connection
+        .execute_batch(
+            "WITH RECURSIVE sequence(i) AS (
+            VALUES(0) UNION ALL SELECT i+1 FROM sequence WHERE i<1000
+        )
+        INSERT INTO backup_batches (id,created_at_ms,cancelled)
+        SELECT printf('%08x-0000-4000-8000-000000000000',i),1,i=1 FROM sequence;
+        INSERT INTO backup_batch_items (batch_id,id,source,state)
+        SELECT id,id,'source','pending' FROM backup_batches",
         )
         .unwrap();
-    assert_eq!(fallback.get("snapshot"), Some(&Value::Null));
-    let unchanged = client
-        .presentation_snapshot_if_changed(fallback["revision"].as_str(), SnapshotBudget::new())
-        .unwrap();
-    assert_eq!(unchanged, json!({"revision":fallback["revision"]}));
+    drop(connection);
+
+    let snapshot = current_presentation(&client);
+    let batches = snapshot["batches"].as_array().unwrap();
+    let items = snapshot["items"].as_array().unwrap();
+    assert_eq!(batches.len(), 1000);
+    assert_eq!(
+        batches.first().unwrap()["id"],
+        "00000001-0000-4000-8000-000000000000"
+    );
+    assert_eq!(batches.first().unwrap()["cancelled"], true);
+    assert_eq!(items.len(), 999);
+    for (item, batch) in items.iter().zip(&batches[1..]) {
+        assert_eq!(item["batch_id"], batch["id"]);
+    }
 }
 
 #[test]
@@ -476,12 +579,10 @@ fn conditional_revision_does_not_reuse_a_snapshot_across_clients() {
     let first = Client::open(root.path().join("original.sqlite"), config()).unwrap();
     let second = Client::open(root.path().join("other.sqlite"), config()).unwrap();
     // These two fresh profile databases have the same SQLite counters.
-    let original = first
-        .presentation_snapshot_if_changed(None, SnapshotBudget::new())
-        .unwrap();
+    let original = first.presentation_snapshot_if_changed(None, None).unwrap();
     let token = original["revision"].as_str().unwrap();
     let changed = second
-        .presentation_snapshot_if_changed(Some(token), SnapshotBudget::new())
+        .presentation_snapshot_if_changed(Some(token), None)
         .unwrap();
     let second_token = changed["revision"].as_str().unwrap();
     assert_eq!(

@@ -136,6 +136,7 @@ final class TransferPresentationTests: XCTestCase {
     release?.resume()
     release = nil
     await initial.value
+    await coordinator!.refreshTransfers().value
     XCTAssertEqual(runs, [.foregroundAutomatic, .manual])
   }
   @MainActor func testAddingDownloadsAccumulatesPhotosInOrderAndRetainsOldProgress() {
@@ -295,7 +296,7 @@ final class TransferPresentationTests: XCTestCase {
     XCTAssertEqual(try TransferStore(profile: profile).batches().map(\.id), ids)
   }
 
-  @MainActor func testConditionalRefreshDetectsClientAndExternalWritesAndResetsOnCredentials() throws {
+  @MainActor func testConditionalRefreshDetectsClientAndExternalWritesAndResetsOnCredentials() async throws {
     let device = AccountDevice(server: "https://transfer-refresh.test", username: "fixture",
       accountId: UUID(), deviceId: UUID())
     var accounts = AccountState()
@@ -311,50 +312,90 @@ final class TransferPresentationTests: XCTestCase {
         "items": [["id": name, "source": source]]])
     }
 
-    coordinator.refreshTransfers()
+    await coordinator.refreshTransfers().value
     var publications: [[String]] = []
     let observation = coordinator.$uploadPhotos.dropFirst().sink { publications.append($0.map(\.name)) }
     defer { observation.cancel() }
-    coordinator.refreshTransfers()
+    await coordinator.refreshTransfers().value
     XCTAssertTrue(publications.isEmpty)
 
     let store = try coordinator.store()
     try addBatch("same-client", store: store)
-    coordinator.refreshTransfers()
+    await coordinator.refreshTransfers().value
     XCTAssertEqual(publications, [["same-client"]])
 
     let external = try TransferStore(profile: profile)
     try addBatch("other-client", store: external)
-    coordinator.refreshTransfers()
+    await coordinator.refreshTransfers().value
     XCTAssertEqual(publications, [["same-client"], ["same-client", "other-client"]])
 
-    coordinator.refreshTransfers()
+    await coordinator.refreshTransfers().value
     XCTAssertEqual(publications.count, 2, "An explicit check also skips unchanged snapshots")
 
+    let oldRefresh = coordinator.refreshTransfers()
     accounts.signIn(AccountSession(device: device, bearerToken: "replacement"))
     coordinator.applyAccountState(accounts)
+    await oldRefresh.value
     XCTAssertTrue(coordinator.uploadPhotos.isEmpty)
     XCTAssertTrue(try coordinator.store() === store)
-    coordinator.refreshTransfers()
+    await coordinator.refreshTransfers().value
     XCTAssertEqual(coordinator.uploadPhotos.map(\.name), ["same-client", "other-client"])
   }
 
-  func testConditionalRefreshDecodesOversizeSnapshotThroughLegacyReads() throws {
-    let profile = "transfer-oversize-\(UUID().uuidString)"
+  func testConditionalRefreshPagesOrdinaryRowsAndRejectsAStaleCursor() throws {
+    let profile = "transfer-paged-\(UUID().uuidString)"
     let support = try FileManager.default.url(
       for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
     defer { try? FileManager.default.removeItem(at: support.appendingPathComponent(profile)) }
     let store = try TransferStore(profile: profile)
     let padding = String(repeating: " ", count: 4 * 1024 * 1024)
-    for name in ["first", "second"] {
+    let first = UUID().uuidString
+    let second = UUID().uuidString
+    for (id, name) in [(first, "first"), (second, "second")] {
       let source = "{\"kind\":\"photokit\",\"id\":\"\(name)\",\"name\":\"\(name)\"}" + padding
-      try store.client.transfer(["op": "create_batch", "id": UUID().uuidString,
+      try store.client.transfer(["op": "create_batch", "id": id,
         "items": [["id": name, "source": source]]])
     }
-    let raw = try store.client.transfer(["op": "presentation_snapshot_if_changed"]) as? [String: Any]
-    XCTAssertTrue(raw?["snapshot"] is NSNull)
-    let update = try store.presentationUpdate(knownRevision: nil)
-    XCTAssertEqual(try XCTUnwrap(update.snapshot).photos.map(\.name), ["first", "second"])
-    XCTAssertNil(try store.presentationUpdate(knownRevision: update.revision).snapshot)
+    let raw = try XCTUnwrap(store.client.transfer(["op": "presentation_snapshot_if_changed"]) as? [String: Any])
+    let cursor = try XCTUnwrap(raw["next_cursor"] as? String)
+    XCTAssertNil(raw["fragment"])
+    let update = try XCTUnwrap(store.presentationUpdate(knownRevision: nil))
+    XCTAssertEqual(update.batches.map(\.id), [first, second])
+    XCTAssertEqual(update.photos.map(\.name), ["first", "second"])
+    XCTAssertNil(try store.presentationUpdate(knownRevision: update.revision))
+
+    let external = try TransferStore(profile: profile)
+    try external.setItem(batch: second, item: "second", state: "blocked", error: "fixture write")
+    let stale = try XCTUnwrap(store.client.transfer([
+      "op": "presentation_snapshot_if_changed", "cursor": cursor,
+    ]) as? [String: Any])
+    XCTAssertEqual(stale["stale"] as? Bool, true)
+    XCTAssertNil(stale["snapshot"])
+    let changed = try XCTUnwrap(store.presentationUpdate(knownRevision: update.revision))
+    XCTAssertNotEqual(changed.revision, update.revision)
+    XCTAssertEqual(changed.photos.map(\.name), ["first", "second"])
+    XCTAssertEqual(changed.photos.map(\.error), [nil, "fixture write"])
+  }
+
+  func testConditionalRefreshReassemblesOneRowLargerThanTheNativeResponseLimit() throws {
+    let profile = "transfer-fragment-\(UUID().uuidString)"
+    let support = try FileManager.default.url(
+      for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+    defer { try? FileManager.default.removeItem(at: support.appendingPathComponent(profile)) }
+    let store = try TransferStore(profile: profile)
+    let id = UUID().uuidString
+    let source = "{\"kind\":\"photokit\",\"id\":\"large\",\"name\":\"原片\"}"
+      + String(repeating: " ", count: 9 * 1024 * 1024)
+    let message = String(repeating: "e", count: 9 * 1024 * 1024) + "失败"
+    try store.client.transfer(["op": "create_batch", "id": id, "items": [["id": "large", "source": source]]])
+    try store.setItem(batch: id, item: "large", state: "blocked", error: message)
+
+    let update = try XCTUnwrap(store.presentationUpdate(knownRevision: nil))
+    XCTAssertEqual(update.batches.map(\.id), [id])
+    XCTAssertEqual(update.photos.map(\.name), ["原片"])
+    XCTAssertEqual(update.photos.first?.state, "blocked")
+    XCTAssertTrue(update.photos.first?.error == message)
+    XCTAssertTrue(update.batches.first?.items.first?["source"] as? String == source)
+    XCTAssertNil(try store.presentationUpdate(knownRevision: update.revision))
   }
 }

@@ -15,6 +15,7 @@ dependencies = [
  "ana-crypto",
  "ana-protocol",
  "anyhow",
+ "base64",
  "blake3",
  "futures-executor",
  "futures-util",

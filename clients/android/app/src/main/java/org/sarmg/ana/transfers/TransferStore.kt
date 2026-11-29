@@ -1,8 +1,12 @@
 package org.sarmg.ana
 
 import android.content.Context
+import android.util.Base64
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 
 // Keep the existing local gallery directory used before login.
@@ -61,37 +65,88 @@ internal object TransferStore {
     }
     fun items(handle: Long, batch: String) = command(handle, "items", JSONObject().put("batch_id", batch)) as JSONArray
 
-    fun presentationUpdate(handle: Long, knownRevision: String?): VersionedPresentation? {
-        val fields = JSONObject().put("known_revision", knownRevision ?: JSONObject.NULL)
-        val result = command(handle, "presentation_snapshot_if_changed", fields) as JSONObject
-        val revision = result.get("revision") as String
-        check(revision.isNotBlank()) { "本地传输列表版本无效" }
-        if (!result.has("snapshot")) {
-            check(revision == knownRevision) { "本地传输列表缺少更新内容" }
-            return null
+    suspend fun presentationUpdate(handle: Long, knownRevision: String?): VersionedPresentation? {
+        val operation = currentCoroutineContext()
+        var revision: String? = null
+        var cursor: String? = null
+        val seenCursors = mutableSetOf<String>()
+        val batches = mutableListOf<Batch>()
+        val photos = mutableListOf<UploadPhoto>()
+        val manualPhotos = mutableMapOf<String, MutableList<UploadPhoto>>()
+        var pendingFragment: PresentationFragment? = null
+
+        fun addItem(row: JSONObject) {
+            val batch = row.getString("batch_id")
+            manualPhotos.getOrPut(batch, ::mutableListOf) += UploadPhoto.fromItem("$batch.${row.getString("id")}", batch, row)
         }
-        return VersionedPresentation(revision, decodePresentation(handle, result.get("snapshot")))
+        fun addAutomatic(row: JSONObject) {
+            photos += UploadPhoto.fromItem("automatic.${row.getString("asset")}.${row.getLong("modified_ms")}",
+                null, row, automatic = true)
+        }
+        do {
+            operation.ensureActive()
+            val fields = JSONObject().apply {
+                if (cursor != null) put("cursor", cursor) else put("known_revision", knownRevision)
+            }
+            val result = command(handle, "presentation_snapshot_if_changed", fields) as JSONObject
+            operation.ensureActive()
+            val pageRevision = result.get("revision") as String
+            check(pageRevision.isNotBlank()) { "本地传输列表版本无效" }
+            if (result.opt("stale") == true) return null
+            if (!result.has("snapshot")) {
+                check(cursor == null && pageRevision == knownRevision) { "本地传输列表缺少更新内容" }
+                return null
+            }
+            check(revision == null || pageRevision == revision) { "本地传输列表版本在读取时改变" }
+            revision = pageRevision
+            val snapshot = result.getJSONObject("snapshot")
+            val summaries = snapshot.getJSONArray("batches")
+            check(cursor == null || summaries.length() == 0) { "本地传输列表重复提供批次" }
+            for (index in 0 until summaries.length()) {
+                val row = summaries.getJSONObject(index)
+                batches += Batch(row.getString("id"), row.getInt("items"), row.getInt("complete"), row.getBoolean("cancelled"))
+            }
+            val items = snapshot.getJSONArray("items")
+            val automatic = snapshot.getJSONArray("automatic_uploads")
+            cursor = if (result.has("next_cursor")) result.get("next_cursor") as String else null
+            cursor?.let { check(it.isNotBlank() && seenCursors.add(it)) { "本地传输列表分页游标未前进" } }
+
+            if (result.has("fragment")) {
+                check(items.length() == 0 && automatic.length() == 0 && cursor != null) { "本地传输项目分片无效" }
+                val fragment = result.getJSONObject("fragment")
+                val section = fragment.get("section") as String
+                check(section == "items" || section == "automatic_uploads") { "本地传输项目分片类型无效" }
+                val pending = pendingFragment ?: PresentationFragment(section)
+                check(pending.section == section) { "本地传输项目分片顺序无效" }
+                val bytes = Base64.decode(fragment.get("data") as String, Base64.DEFAULT)
+                check(bytes.isNotEmpty()) { "本地传输项目分片为空" }
+                pending.bytes.write(bytes)
+                pendingFragment = pending
+                if (fragment.get("last") as Boolean) {
+                    val row = JSONObject(pending.bytes.toString(Charsets.UTF_8.name()))
+                    if (section == "items") addItem(row) else addAutomatic(row)
+                    pendingFragment = null
+                }
+            } else {
+                check(pendingFragment == null) { "本地传输项目分片未完成" }
+                for (index in 0 until items.length()) addItem(items.getJSONObject(index))
+                for (index in 0 until automatic.length()) addAutomatic(automatic.getJSONObject(index))
+            }
+        } while (cursor != null)
+
+        operation.ensureActive()
+        for (batch in batches) {
+            val rows = manualPhotos.remove(batch.id).orEmpty()
+            check(rows.size == if (batch.cancelled) 0 else batch.count) { "本地传输批次项目数不符" }
+            photos += rows
+        }
+        check(manualPhotos.isEmpty()) { "本地传输项目缺少所属批次" }
+        return VersionedPresentation(checkNotNull(revision), Presentation(batches, photos))
     }
 
-    private fun decodePresentation(handle: Long, value: Any): Presentation {
-        // A null snapshot means the queue exceeded the native response budget.
-        val snapshot = if (value === JSONObject.NULL) null else value as JSONObject
-        val summaries = snapshot?.getJSONArray("batches")?.objects() ?: batches(handle).objects().asReversed()
-        val entries = snapshot?.getJSONArray("items")?.objects()?.groupBy { it.getString("batch_id") }
-        val automatic = snapshot?.getJSONArray("automatic_uploads") ?: command(handle, "automatic_uploads") as JSONArray
-        val batches = summaries.map { row ->
-            Batch(row.getString("id"), row.getInt("items"), row.getInt("complete"), row.getBoolean("cancelled"))
-        }
-        val photos = automatic.objects().map { row ->
-            UploadPhoto.fromItem("automatic.${row.getString("asset")}.${row.getLong("modified_ms")}", null, row, automatic = true)
-        } + batches.filterNot { it.cancelled }.flatMap { batch ->
-            val rows = if (entries == null) items(handle, batch.id).objects() else entries[batch.id].orEmpty()
-            rows.map { UploadPhoto.fromItem("${batch.id}.${it.getString("id")}", batch.id, it) }
-        }
-        return Presentation(batches, photos)
+    private class PresentationFragment(val section: String) {
+        val bytes = ByteArrayOutputStream()
     }
-
-    private fun JSONArray.objects(): List<JSONObject> = List(length(), ::getJSONObject)
 
     fun setItem(handle: Long, batch: String, item: String, state: String, error: String? = null) {
         command(handle, "set_item", JSONObject().put("batch_id", batch).put("item_id", item)

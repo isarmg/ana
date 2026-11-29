@@ -1,14 +1,15 @@
 use crate::{
     contract::validate_contract,
-    database::connection::{params, OptionalExtension, Parameters, Row, Transaction},
+    database::connection::{params, OptionalExtension, Transaction},
     queue::{now_ms, prepared_manifest, record_completion},
     Client, ClientError,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::{self, Write as _};
 use url::Url;
 use uuid::Uuid;
+
+mod presentation;
 
 const PROFILE_BINDING_QUERY: &str =
     "SELECT server,account_id,device_id FROM profile_binding WHERE singleton=1";
@@ -16,173 +17,6 @@ const PROFILE_BINDING_QUERY: &str =
 const BATCH_ACTIVE: &str = "SELECT EXISTS(SELECT 1 FROM backup_batches b
     WHERE b.id=?1 AND b.cancelled=0
       AND EXISTS(SELECT 1 FROM backup_batch_items i WHERE i.batch_id=b.id))";
-
-const BATCH_SUMMARIES: &str = "SELECT b.id, b.created_at_ms, b.cancelled,
-    (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id),
-    (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id AND i.state='queued'
-        AND EXISTS(SELECT 1 FROM batch_jobs r WHERE r.batch_id=i.batch_id AND r.item_id=i.id)
-        AND NOT EXISTS(SELECT 1 FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.state!='complete'))
-    FROM backup_batches b ORDER BY b.created_at_ms DESC,b.rowid DESC LIMIT 1000";
-
-const BATCH_ITEMS: &str = "SELECT i.batch_id, i.id, i.source, i.state, i.error,
-    (SELECT COUNT(*) FROM batch_jobs r WHERE r.batch_id=i.batch_id AND r.item_id=i.id),
-    (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.state='complete'),
-    (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.role!='thumbnail' AND j.state='complete'),
-    (SELECT j.error FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.error IS NOT NULL LIMIT 1),
-    COALESCE((SELECT MAX(s.originals) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id JOIN source_resource_sets s ON s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms WHERE r.batch_id=i.batch_id AND r.item_id=i.id),0)
-    FROM backup_batch_items i JOIN backup_batches b ON b.id=i.batch_id
-    WHERE i.batch_id IN (SELECT value FROM json_each(?1)) AND b.cancelled=0
-    ORDER BY i.rowid LIMIT ?2";
-
-const AUTOMATIC_UPLOADS: &str = "SELECT j.source_asset_id,j.modified_ms,
-    COALESCE(MAX(CASE WHEN j.role!='thumbnail' THEN j.filename END),MAX(j.filename)),
-    COUNT(*),SUM(j.state='complete'),MAX(j.error),
-    COALESCE((SELECT s.originals FROM source_resource_sets s
-        WHERE s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms),0)
-    FROM jobs j WHERE j.automatic=1
-        AND NOT EXISTS(SELECT 1 FROM jobs linked JOIN batch_jobs r ON r.job_id=linked.id
-            JOIN backup_batches b ON b.id=r.batch_id
-            WHERE linked.source_asset_id=j.source_asset_id AND linked.modified_ms=j.modified_ms AND b.cancelled=0)
-    GROUP BY j.source_asset_id,j.modified_ms
-    ORDER BY MIN(j.rowid) LIMIT ?1";
-
-fn batch_summary(row: &Row) -> Result<Value, sqlx::Error> {
-    Ok(
-        json!({"id": row.get::<_,String>(0)?, "created_at_ms": row.get::<_,i64>(1)?,
-        "cancelled": row.get::<_,bool>(2)?, "items": row.get::<_,u64>(3)?, "complete": row.get::<_,u64>(4)?}),
-    )
-}
-
-fn batch_item(row: &Row) -> Result<Value, sqlx::Error> {
-    Ok(
-        json!({"id": row.get::<_,String>(1)?, "source": row.get::<_,String>(2)?,
-        "state": row.get::<_,String>(3)?, "error": row.get::<_,Option<String>>(4)?,
-        "resources": row.get::<_,u64>(5)?, "complete": row.get::<_,u64>(6)?,
-        "originals_complete": row.get::<_,u64>(7)?, "upload_error": row.get::<_,Option<String>>(8)?,
-        "originals_expected": row.get::<_,u64>(9)?}),
-    )
-}
-
-fn automatic_upload(row: &Row) -> Result<Value, sqlx::Error> {
-    Ok(
-        json!({"asset":row.get::<_,String>(0)?, "modified_ms":row.get::<_,i64>(1)?,
-        "name":row.get::<_,String>(2)?, "resources":row.get::<_,u64>(3)?,
-        "complete":row.get::<_,u64>(4)?, "upload_error":row.get::<_,Option<String>>(5)?,
-        "originals_expected":row.get::<_,u64>(6)?, "state":"queued"}),
-    )
-}
-
-struct SnapshotBudget {
-    rows: usize,
-    bytes: usize,
-}
-
-impl SnapshotBudget {
-    fn new() -> Self {
-        // Leave room for the enclosing JSON and the native 16 MiB result limit.
-        Self {
-            rows: 16_000,
-            bytes: 8 * 1024 * 1024,
-        }
-    }
-
-    fn take(&mut self, row: &Value) -> bool {
-        if self.rows == 0
-            || serde_json::to_writer(&mut *self, row).is_err()
-            || self.write_all(b",").is_err()
-        {
-            return false;
-        }
-        self.rows -= 1;
-        true
-    }
-}
-
-impl io::Write for SnapshotBudget {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_sub(bytes.len())
-            .ok_or(io::ErrorKind::WriteZero)?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn read_rows(
-    tx: &mut Transaction<'_>,
-    sql: &'static str,
-    args: impl Parameters,
-    map: impl FnMut(&Row) -> Result<Value, sqlx::Error>,
-    mut budget: Option<&mut SnapshotBudget>,
-) -> Result<Value, ClientError> {
-    let mut statement = tx.prepare(sql)?;
-    let mut result = Vec::new();
-    for row in statement.query_map(args, map)? {
-        let row = row?;
-        if let Some(budget) = budget.as_deref_mut() {
-            if !budget.take(&row) {
-                return Ok(Value::Null);
-            }
-        }
-        result.push(row);
-    }
-    Ok(Value::Array(result))
-}
-
-fn presentation_snapshot(
-    tx: &mut Transaction<'_>,
-    mut budget: SnapshotBudget,
-) -> Result<Value, ClientError> {
-    let mut batches = read_rows(
-        tx,
-        BATCH_SUMMARIES,
-        params![],
-        batch_summary,
-        Some(&mut budget),
-    )?;
-    let Some(summaries) = batches.as_array_mut() else {
-        return Ok(Value::Null);
-    };
-    summaries.reverse();
-    let ids: Vec<_> = summaries
-        .iter()
-        .filter_map(|row| row["id"].as_str())
-        .collect();
-    let selection = serde_json::to_string(&ids)?;
-    let items = read_rows(
-        tx,
-        BATCH_ITEMS,
-        params![selection, budget.rows + 1],
-        |row| {
-            let mut item = batch_item(row)?;
-            item["batch_id"] = Value::String(row.get(0)?);
-            Ok(item)
-        },
-        Some(&mut budget),
-    )?;
-    if items.is_null() {
-        return Ok(Value::Null);
-    }
-    let automatic = read_rows(
-        tx,
-        AUTOMATIC_UPLOADS,
-        params![budget.rows + 1],
-        automatic_upload,
-        Some(&mut budget),
-    )?;
-    if automatic.is_null() {
-        return Ok(Value::Null);
-    }
-    Ok(Value::Object(serde_json::Map::from_iter([
-        ("batches".into(), batches),
-        ("items".into(), items),
-        ("automatic_uploads".into(), automatic),
-    ])))
-}
 
 type ProfileBinding = (String, String, String);
 
@@ -237,6 +71,7 @@ pub enum TransferCommand {
     AutomaticUploads {},
     PresentationSnapshotIfChanged {
         known_revision: Option<String>,
+        cursor: Option<String>,
     },
     NextPendingItem {},
     Binding {},
@@ -333,11 +168,13 @@ impl Client {
             self.save_receipt(&job_id, &asset_id, &resource_id, &content_blake3)?;
             return Ok(Value::Null);
         }
-        if let TransferCommand::PresentationSnapshotIfChanged { known_revision } = request.command {
-            return self.presentation_snapshot_if_changed(
-                known_revision.as_deref(),
-                SnapshotBudget::new(),
-            );
+        if let TransferCommand::PresentationSnapshotIfChanged {
+            known_revision,
+            cursor,
+        } = request.command
+        {
+            return self
+                .presentation_snapshot_if_changed(known_revision.as_deref(), cursor.as_deref());
         }
         let mut connection = self.lock_connection()?;
         let mut tx = connection.transaction()?;
@@ -396,10 +233,7 @@ impl Client {
                 }
                 json!(id)
             }
-            TransferCommand::Items { batch_id } => {
-                let selection = serde_json::to_string(&[batch_id])?;
-                read_rows(&mut tx, BATCH_ITEMS, params![selection, -1], batch_item, None)?
-            }
+            TransferCommand::Items { batch_id } => presentation::items(&mut tx, &batch_id)?,
             TransferCommand::BatchActive { batch_id } => {
                 let active = tx.query_row(BATCH_ACTIVE, params![batch_id], |row| row.get::<_, bool>(0))?;
                 Value::Bool(active)
@@ -411,12 +245,8 @@ impl Client {
                         "batch_id":r.get::<_,String>(0)?,"id":r.get::<_,String>(1)?,"source":r.get::<_,String>(2)?
                     }))).optional()?.unwrap_or(Value::Null)
             }
-            TransferCommand::Batches {} => {
-                read_rows(&mut tx, BATCH_SUMMARIES, params![], batch_summary, None)?
-            }
-            TransferCommand::AutomaticUploads {} => {
-                read_rows(&mut tx, AUTOMATIC_UPLOADS, params![-1], automatic_upload, None)?
-            }
+            TransferCommand::Batches {} => presentation::batches(&mut tx)?,
+            TransferCommand::AutomaticUploads {} => presentation::automatic_uploads(&mut tx)?,
             TransferCommand::SetItem {
                 batch_id,
                 item_id,
@@ -531,34 +361,6 @@ impl Client {
         };
         tx.commit()?;
         Ok(result)
-    }
-
-    fn presentation_snapshot_if_changed(
-        &self,
-        known_revision: Option<&str>,
-        budget: SnapshotBudget,
-    ) -> Result<Value, ClientError> {
-        let mut connection = self.lock_connection()?;
-        // Sample outside the read transaction. A concurrent external commit may
-        // make the ensuing snapshot newer, in which case the next probe refreshes
-        // once more. It must not mark an older snapshot with a newer revision.
-        let (changes, data_version): (i64, i64) = connection.query_row(
-            "SELECT total_changes(), data_version FROM pragma_data_version",
-            params![],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let revision = format!("{}:{changes}:{data_version}", self.presentation_epoch);
-        if known_revision == Some(revision.as_str()) {
-            return Ok(json!({ "revision": revision }));
-        }
-
-        let mut tx = connection.transaction()?;
-        let snapshot = presentation_snapshot(&mut tx, budget)?;
-        tx.commit()?;
-        Ok(Value::Object(serde_json::Map::from_iter([
-            ("revision".into(), Value::String(revision)),
-            ("snapshot".into(), snapshot),
-        ])))
     }
 
     fn save_receipt(

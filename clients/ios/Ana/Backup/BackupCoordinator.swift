@@ -62,6 +62,8 @@ final class BackupCoordinator: ObservableObject {
     private var downloadTask: Task<Void, Never>?
     private var stores: [String: TransferStore] = [:]
     private var transferPresentationRevision: String?
+    private var transferRefreshTask: Task<Void, Never>?
+    private var transferRefreshPending = false
     private var credentialGeneration = 0
     private var activeUploadJobID: String?
     private var activeDownloadID: UUID?
@@ -82,6 +84,8 @@ final class BackupCoordinator: ObservableObject {
     private func credentialsChanged() {
         credentialGeneration += 1
         transferPresentationRevision = nil
+        transferRefreshPending = false
+        transferRefreshTask?.cancel(); transferRefreshTask = nil
         pendingForegroundRun = nil
         galleryRefreshPending = false
         invalidateLibraryPages()
@@ -181,15 +185,43 @@ final class BackupCoordinator: ObservableObject {
         if enabled { updated.selectedAlbumIds.insert(id) } else { updated.selectedAlbumIds.remove(id) }
         updateBackupPreferences(updated)
     }
-    func refreshTransfers() {
-        do {
-            let update = try store().presentationUpdate(knownRevision: transferPresentationRevision)
-            guard let snapshot = update.snapshot else { return }
-            batches = snapshot.batches
-            uploadPhotos = snapshot.photos
-            transferPresentationRevision = update.revision
+    @discardableResult
+    func refreshTransfers() -> Task<Void, Never> {
+        if let transferRefreshTask {
+            // A write can land between the last page and publication. Check once more
+            // for requests that arrive while the current read is in flight.
+            transferRefreshPending = true
+            return transferRefreshTask
         }
-        catch { status = error.localizedDescription }
+        let identity = credentialIdentity
+        let task = Task {
+            defer { if identity == credentialIdentity { transferRefreshTask = nil } }
+            repeat {
+                guard !Task.isCancelled, identity == credentialIdentity else { return }
+                transferRefreshPending = false
+                do {
+                    let cache = try store()
+                    let known = transferPresentationRevision
+                    let reader = Task.detached(priority: .utility) { try cache.presentationUpdate(knownRevision: known) }
+                    let update = try await withTaskCancellationHandler {
+                        try await reader.value
+                    } onCancel: {
+                        reader.cancel()
+                    }
+                    guard !Task.isCancelled, identity == credentialIdentity else { return }
+                    if let update {
+                        batches = update.batches
+                        uploadPhotos = update.photos
+                        transferPresentationRevision = update.revision
+                    }
+                } catch {
+                    guard !Task.isCancelled, identity == credentialIdentity else { return }
+                    status = error.localizedDescription
+                }
+            } while transferRefreshPending
+        }
+        transferRefreshTask = task
+        return task
     }
     func clearCompletedUploads() {
         let completed = batches.filter(\.isCompleted)
@@ -207,10 +239,11 @@ final class BackupCoordinator: ObservableObject {
         downloads.removeAll { $0.isCompleted }
     }
     func changeBatch(_ id: String, retry: Bool) async {
+        let identity = credentialIdentity
         do {
             try store().client.transfer(["op": retry ? "retry_batch" : "cancel_batch", "batch_id": id])
-            refreshTransfers()
-            if retry { await runBackup() }
+            await refreshTransfers().value
+            if retry && identity == credentialIdentity && !Task.isCancelled { await runBackup() }
         } catch { status = error.localizedDescription }
     }
 
@@ -335,13 +368,15 @@ final class BackupCoordinator: ObservableObject {
         } catch { if !Task.isCancelled && requestIdentity == gallerySyncIdentity { status = "图库缓存待同步：\(error.localizedDescription)" } }
     }
     func enqueueLocal(_ descriptors: [String]) async {
+        let identity = credentialIdentity
         do {
             let cache = try store()
             for start in stride(from: 0, to: descriptors.count, by: 1000) {
                 let items = descriptors[start..<min(start + 1000, descriptors.count)].map { ["id": UUID().uuidString, "source": $0] }
                 try cache.client.transfer(["op": "create_batch", "id": UUID().uuidString, "items": items])
             }
-            refreshTransfers()
+            await refreshTransfers().value
+            guard identity == credentialIdentity, !Task.isCancelled else { return }
             await runBackup()
         } catch { status = error.localizedDescription }
     }

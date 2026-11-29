@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.22"
 libc.workspace = true
 ana-crypto = { path = "../crypto" }
 ana-protocol.workspace = true

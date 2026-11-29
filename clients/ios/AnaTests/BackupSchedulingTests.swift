@@ -22,6 +22,7 @@ final class BackupSchedulingTests: XCTestCase {
             XCTAssertEqual(uploaded, available)
             XCTAssertEqual(coordinator.status, "")
             XCTAssertFalse(coordinator.running)
+            await coordinator.refreshTransfers().value
         }
     }
 
@@ -47,6 +48,7 @@ final class BackupSchedulingTests: XCTestCase {
         XCTAssertEqual(uploaded, 60)
         XCTAssertEqual(coordinator.status, "")
         XCTAssertEqual(requests, [coordinator.backupPreferences])
+        await coordinator.refreshTransfers().value
     }
 
     @MainActor func testOverlappingSystemDeliveryRearmsWithoutStartingASecondRun() async {
@@ -78,6 +80,7 @@ final class BackupSchedulingTests: XCTestCase {
         release = nil
         await foreground.value
         XCTAssertEqual(runs, [.manual])
+        await coordinator.refreshTransfers().value
     }
 
     @MainActor func testRetryHandoffOutlivesTheExpiringBackgroundTask() async throws {
@@ -119,6 +122,7 @@ final class BackupSchedulingTests: XCTestCase {
         XCTAssertEqual(requests, [coordinator.backupPreferences])
         await fulfillment(of: [manualStarted], timeout: 2)
         XCTAssertFalse(coordinator.running)
+        await coordinator.refreshTransfers().value
     }
 
     @MainActor func testPendingForegroundRunDoesNotCrossCredentialChanges() async throws {
@@ -154,6 +158,7 @@ final class BackupSchedulingTests: XCTestCase {
         XCTAssertEqual(coordinator.profile, old.profile)
         XCTAssertEqual(generations, [0, 1])
         XCTAssertEqual(runs, [.manual, .manual])
+        await coordinator.refreshTransfers().value
     }
 
     private func account() -> AccountState {

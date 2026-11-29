@@ -4,6 +4,7 @@ import android.content.ContextWrapper
 import android.system.Os
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.json.JSONArray
 import org.junit.After
@@ -242,7 +243,7 @@ class NativeStorageInstrumentedTest {
         } finally { NativeBridgeV1.close(handle) }
     }
 
-    @Test fun transferPresentationSkipsUnchangedPollsAndPicksUpCommittedChanges() {
+    @Test fun transferPresentationSkipsUnchangedPollsAndPicksUpCommittedChanges() = runBlocking {
         val handle = open(storage())
         try {
             val empty = checkNotNull(TransferStore.presentationUpdate(handle, null))
@@ -262,6 +263,34 @@ class NativeStorageInstrumentedTest {
             val cancelled = checkNotNull(TransferStore.presentationUpdate(handle, created.revision))
             assertTrue(cancelled.presentation.batches.single().cancelled)
             assertTrue(cancelled.presentation.photos.isEmpty())
+        } finally { NativeBridgeV1.close(handle) }
+    }
+
+    @Test fun transferPresentationReassemblesOversizedRowsAndFencesLaterPages() = runBlocking {
+        val handle = open(storage())
+        try {
+            val batch = UUID.randomUUID().toString()
+            TransferStore.command(handle, "create_batch", JSONObject().put("id", batch).put("items", JSONArray().apply {
+                for (id in listOf("first", "large", "last")) put(JSONObject().put("id", id).put("source", "fixture"))
+            }))
+            val error = "开头" + "x".repeat(8 * 1024 * 1024) + "结尾📸"
+            TransferStore.setItem(handle, batch, "large", "blocked", error)
+
+            val firstPage = TransferStore.command(handle, "presentation_snapshot_if_changed") as JSONObject
+            val firstCursor = firstPage.getString("next_cursor")
+            val firstBatch = firstPage.getJSONObject("snapshot").getJSONArray("batches").getJSONObject(0)
+            assertEquals(batch, firstBatch.getString("id"))
+            TransferStore.setItem(handle, batch, "last", "blocked", "读取期间发生修改")
+            val stale = TransferStore.command(handle, "presentation_snapshot_if_changed", JSONObject().put("cursor", firstCursor)) as JSONObject
+            assertTrue(stale.getBoolean("stale"))
+            assertFalse(stale.has("snapshot"))
+
+            val assembled = checkNotNull(TransferStore.presentationUpdate(handle, null))
+            val photos = assembled.presentation.photos
+            assertEquals(listOf("$batch.first", "$batch.large", "$batch.last"), photos.map { it.id })
+            assertTrue("The full fragmented row must retain its exact error", error == photos[1].error)
+            assertEquals("读取期间发生修改", photos[2].error)
+            assertNull(TransferStore.presentationUpdate(handle, assembled.revision))
         } finally { NativeBridgeV1.close(handle) }
     }
 

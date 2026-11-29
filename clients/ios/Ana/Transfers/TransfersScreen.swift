@@ -107,7 +107,7 @@ struct TransfersScreen: View {
     }
     .task {
       while !Task.isCancelled {
-        coordinator.refreshTransfers()
+        await coordinator.refreshTransfers().value
         do { try await Task.sleep(for: .seconds(2)) } catch { break }
       }
     }
