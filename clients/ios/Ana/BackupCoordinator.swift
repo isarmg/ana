@@ -105,6 +105,7 @@ final class BackupCoordinator: ObservableObject {
     @Published private(set) var library: RemoteLibrary?
     private var libraryGeneration = 0
     private var loadedLibraryScope: CloudGalleryPageScope?
+    private var loadedLibraryPageCount = 0
     private var libraryPageTask: Task<Bool, Never>?
     private var seenCursors = Set<String>()
     private var uploader: BackgroundUploader?
@@ -271,21 +272,29 @@ final class BackupCoordinator: ObservableObject {
     private func invalidateLibraryPages() {
         libraryGeneration += 1
         loadedLibraryScope = nil
+        loadedLibraryPageCount = 0
         libraryPageTask?.cancel()
         libraryPageTask = nil
     }
 
-    func refreshLibrary() async {
+    func refreshLibrary(preservingLoadedDepth: Bool = false) async {
         guard !Task.isCancelled else { return }
+        let today = UTCDate.calendar.startOfDay(for: Date())
+        let query = cloudGalleryQuery
+        let preserveDepth = preservingLoadedDepth && loadedLibraryScope == cloudGalleryPageScope &&
+            query.discovery.filters(query.filters, today: galleryToday) == query.discovery.filters(query.filters, today: today)
+        let pageLimit = preserveDepth ? max(1, loadedLibraryPageCount) : 1
         invalidateLibraryPages()
         galleryRefreshPending = false
-        let today = UTCDate.calendar.startOfDay(for: Date())
         if today != galleryToday { galleryToday = today }
         remoteAssets = []; nextCursor = nil; seenCursors = []
         libraryError = nil
         let scope = cloudGalleryPageScope
         loadedLibraryScope = scope
-        _ = await startLibraryPage(in: scope, cursor: nil).value
+        guard await startLibraryPage(in: scope, cursor: nil).value else { return }
+        while loadedLibraryPageCount < pageLimit {
+            guard await loadLibraryPage(in: scope) else { return }
+        }
     }
 
     @discardableResult
@@ -325,6 +334,7 @@ final class BackupCoordinator: ObservableObject {
             if let next = page.nextCursor, !seenCursors.insert(next).inserted { throw RemoteLibraryError.invalidCursor }
             var ids = Set(remoteAssets.map(\.id))
             remoteAssets.append(contentsOf: page.items.filter { ids.insert($0.id).inserted })
+            loadedLibraryPageCount += 1
             nextCursor = page.nextCursor; libraryError = nil
             status = "\(page.cached ? "离线缓存 · " : "")已加载 \(remoteAssets.count) 项云端媒体"
             if cursor == nil { Task {

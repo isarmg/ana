@@ -215,7 +215,7 @@ struct CloudGalleryScreen: View {
             // An unstructured UI action survives its own pending/loading state changes.
             if ready { Task {
                 await coordinator.refreshSynchronizedGallery(when: canRefreshSynchronizedGallery) {
-                    await coordinator.refreshLibrary()
+                    await coordinator.refreshLibrary(preservingLoadedDepth: true)
                 }
             } }
         }

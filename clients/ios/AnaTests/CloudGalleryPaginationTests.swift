@@ -45,6 +45,49 @@ final class CloudGalleryPaginationTests: XCTestCase {
         XCTAssertNil(coordinator.nextCursor)
     }
 
+    @MainActor func testSyncRefreshRestoresOnlyPreviouslyLoadedPages() async throws {
+        let first = UUID(), second = UUID(), third = UUID()
+        let requests = TimelineRequests()
+        let (coordinator, _, cleanup) = try fixture { request in
+            requests.record(request.cursor)
+            switch request.cursor {
+            case nil: request.send([first], next: "second")
+            case .some("second"): request.send([second], next: "third")
+            case .some("third"): request.send([third], next: "unvisited")
+            default:
+                XCTFail("Automatic refresh must not load a previously unseen page")
+                request.send([], next: nil)
+            }
+        }
+        defer { cleanup() }
+
+        await coordinator.refreshLibrary()
+        let scope = coordinator.cloudGalleryPageScope
+        for _ in 0..<2 {
+            let loaded = await coordinator.loadLibraryPage(in: scope)
+            XCTAssertTrue(loaded)
+        }
+        coordinator.recordGalleryChanges(true, for: coordinator.gallerySyncIdentity)
+        await coordinator.refreshSynchronizedGallery(when: true) {
+            await coordinator.refreshLibrary(preservingLoadedDepth: true)
+        }
+
+        XCTAssertEqual(requests.cursors, [nil, "second", "third", nil, "second", "third"])
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [first, second, third])
+        XCTAssertEqual(coordinator.nextCursor, "unvisited")
+
+        // A changed query must not inherit the previously loaded page count.
+        coordinator.favoritesOnly = true
+        await coordinator.refreshLibrary(preservingLoadedDepth: true)
+        XCTAssertEqual(requests.cursors, [nil, "second", "third", nil, "second", "third", nil])
+
+        let next = await coordinator.loadLibraryPage(in: coordinator.cloudGalleryPageScope)
+        XCTAssertTrue(next)
+        await coordinator.refreshLibrary()
+        XCTAssertEqual(requests.cursors, [nil, "second", "third", nil, "second", "third", nil, "second", nil])
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [first])
+    }
+
     @MainActor func testReplacingQueryCancelsOldPageAndRejectsItsScope() async throws {
         let initial = UUID(), replacement = UUID()
         let started = expectation(description: "old cursor requested")
