@@ -7,6 +7,7 @@ import queue
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -142,16 +143,6 @@ def tools(environment):
         if not actual or actual[-1]!=version:raise ValueError('release dependency tool version differs from the pinned gate')
 
 
-def vendor(source,environment):
-    directory=source/'ana-vendor';directory.mkdir(mode=0o700)
-    command=['cargo','vendor','--locked','--versioned-dirs','--manifest-path',str(source/'Cargo.toml'),str(directory)]
-    configuration=run(command,source,environment)
-    if not configuration.strip():raise ValueError('Cargo vendor did not produce a source replacement')
-    controls=source/'.cargo';controls.mkdir(exist_ok=True)
-    (controls/'config.toml').write_bytes(configuration)
-    return directory
-
-
 def inventory(source,manifest,root_name,features,environment,stage,label,local_sources,
               *,target=TARGET,default_features=True,all_features=False):
     if not re.fullmatch(r'[a-zA-Z0-9_-]+',label) or not re.fullmatch(r'[a-zA-Z0-9_.-]+',target):
@@ -192,9 +183,9 @@ def inventory(source,manifest,root_name,features,environment,stage,label,local_s
                          {'checksum':matches[0].get('checksum')})
     (source/'ana-cargo-source-checksums.json').write_text(json.dumps({'format_version':1,'packages':checksums}),encoding='utf-8')
     from upstream_licenses import prepare
-    prepare(source,metadata,set(selection['ids']),environment)
+    prepare(source,metadata,set(selection['ids']))
     notices=stage/'share'/f'THIRD_PARTY_{label.upper()}_LICENSES.txt'
-    run(['node',str(ROOT/'scripts/generate-third-party-notices.mjs'),str(metadata_path),str(source/'ana-vendor'),str(source),str(notices),root_name,str(destination)],source,environment)
+    run(['node',str(ROOT/'scripts/generate-third-party-notices.mjs'),str(metadata_path),str(source/'vendor'),str(source),str(notices),root_name,str(destination)],source,environment)
     if not bounded(notices,16*1024*1024).strip():raise ValueError('release dependency notices are empty')
     destination.chmod(0o644);notices.chmod(0o644)
     return destination
@@ -205,14 +196,14 @@ def produce_runtime_cargo_bom(source,manifest,root_name,stage,label,local_source
     """Inventory an exported release source workspace; never alter a checkout.
 
     The caller supplies the exact target/features used for its actual build and
-    local source revisions. Vendoring happens only in this private export.
+    local source revisions. The private export contains the compiled vendor source.
     """
     source=Path(source).resolve(strict=True)
     if (source/'.git').exists():
         raise ValueError('runtime inventory requires a private exported build workspace')
     environment=dict(os.environ if environment is None else environment)
     tools(environment)
-    if not (source/'ana-vendor').is_dir():vendor(source,environment)
+    run([sys.executable,'-I','-B','tools/sync_vendor.py','--check'],source,environment)
     environment['CARGO_NET_OFFLINE']='true'
     destination=inventory(source,Path(manifest),root_name,features,environment,Path(stage),
                           label,local_sources,target=target,default_features=default_features)

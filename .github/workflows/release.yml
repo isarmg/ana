@@ -34,6 +34,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/check-release-ci.py --sha "$(git rev-parse HEAD)"
       - run: ./scripts/verify-release-version.sh "$RELEASE_TAG"
+      - run: python3 tools/sync_vendor.py --check
 
   android:
     name: Android APK
@@ -85,7 +86,7 @@ jobs:
         run: |
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
           export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-          cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
+          cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked --offline
       - name: Export the exact Android release runtime graph without signing credentials
         run: |
           gradle -p clients/android -I "$PWD/scripts/export-android-runtime.gradle" \

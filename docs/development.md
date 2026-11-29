@@ -4,17 +4,22 @@
 
 ## Rust 和公共检查
 
+Cargo 直接使用本仓库 `vendor/` 中锁定的源码。可在空 Cargo 缓存下离线解析和构建。Rust 工具链、目标标准库和平台 SDK 由构建环境提供。
+
 ```sh
+python3 tools/sync_vendor.py --check
 ./scripts/check-mobile-contract.sh
 ./scripts/check-workflow-supply-chain.sh
 cargo fmt --all -- --check
-cargo check --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo check --workspace --locked --offline
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --locked --offline
 ./scripts/test-mobile-ffi-c.sh
 ```
 
 合同检查覆盖 Rust/Kotlin/Swift、生成的 C 头、状态身份与 DTO。C 测试实际加载宿主动态库；原生设备测试按后续章节执行。
+
+升级依赖时，从仓库外执行 `cargo +1.99.0 update --manifest-path /绝对路径/ana/Cargo.toml -p 包名 --precise 新版本` 更新锁文件，再回到仓库运行 `python3 tools/sync_vendor.py` 更新源码和 `VENDOR.toml`。清单保留压缩包 SHA-256，Cargo 校验文件保留裁剪后每个文件的哈希。裁剪路径记录在清单的 `omitted` 字段。原始 JNI 包省略的许可证正文及来源位于 `vendor-notices/`。
 
 ## Android
 
@@ -36,7 +41,7 @@ iOS 的工具链、构建、设备安装和原生测试见 [iOS 指南](platform
 
 正式工作流生成签名 Android APK、未签名 iOS IPA 和 `SHA256SUMS`。核对同一提交的主 CI、发布工作流及下载资产，再记录设备验收结果。
 
-发布任务从当前干净提交导出仓库内的 `tools/release-support/`。`build-tools-source.json` 记录导入时的代码来源。物料工具按实际 Cargo 目标与 feature、静态 SQLite 原始输入、Android `releaseRuntimeClasspath` 解析图及最终 DEX 和原生库生成 SBOM。iOS 记录最终应用可执行文件。
+发布任务从当前干净提交导出构建使用的 `vendor/`、`vendor-notices/` 和 `tools/release-support/`。`build-tools-source.json` 记录工具导入时的来源。物料工具按实际 Cargo 目标与 feature、静态 SQLite 原始输入、Android `releaseRuntimeClasspath` 解析图及最终 DEX 和原生库生成 SBOM。iOS 记录最终应用可执行文件。
 
 最终交付目录附带 SBOM、`share/package.json` 和 `share/package.sha256`，发行校验使用 SHA-256。Android 固定平台签名身份保持原有流程；iOS 未签名包仍须按平台部署要求完成签名后安装。
 

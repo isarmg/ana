@@ -202,6 +202,41 @@ class AndroidRuntimeExportTests(unittest.TestCase):
                     self.producer.produce(export, stage, "ana", "1.0.0", "a" * 40,
                         packages=[apk], download=self.download)
 
+    def test_bundled_runtime_checks_exact_file_identity_and_bytes(self):
+        spec = importlib.util.spec_from_file_location("ana_bundle_check",
+            ROOT / "scripts" / "check-android-runtime-inventory.py")
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            directory = root / "bundle"
+            directory.mkdir()
+            (directory / "README.md").write_text("fixture bundle")
+            component = self.component
+            original = component["artifacts"][0]
+            name = "central/org/ana/fixture/runtime-kmp/1.0.0/" + original["filename"]
+            artifact = directory / name
+            artifact.parent.mkdir(parents=True)
+            payload = self.originals[original["filename"]]
+            artifact.write_bytes(payload)
+            (directory / "VENDOR.sha256").write_text(original["sha256"] + "  " + name + "\n")
+            tracked = verifier.bundled_files(directory)
+            selected = {**original, "path": str(artifact)}
+            document = {**self.export, "components": [{**component, "artifacts": [selected]}]}
+            verifier.verify_bundled_runtime(document, tracked)
+
+            outside = root / "same-bytes.jar"
+            outside.write_bytes(payload)
+            selected["path"] = str(outside)
+            verifier.verify_bundled_runtime(document, tracked)
+            outside.write_bytes(payload + b"unexpected cached bytes")
+            with self.assertRaisesRegex(ValueError, "bundled artifact does not match its published identity"):
+                verifier.verify_bundled_runtime(document, tracked)
+
+            artifact.write_bytes(payload + b"unexpected edit")
+            with self.assertRaisesRegex(ValueError, "bundle checksum does not match"):
+                verifier.bundled_files(directory)
+
 
 if __name__ == "__main__":
     unittest.main()

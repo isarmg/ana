@@ -3,8 +3,6 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import sys
-import urllib.request
 from urllib.parse import urlsplit
 
 import release_sbom as authority
@@ -31,32 +29,6 @@ def _public(url):
             or parsed.username or parsed.password or parsed.port is not None
             or parsed.query or parsed.fragment or not parsed.path.startswith('/')):
         raise ValueError('upstream license source is not its reviewed public HTTPS endpoint')
-
-
-class _Redirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, response, code, message, headers, url):
-        _public(url)
-        return super().redirect_request(request, response, code, message, headers, url)
-
-
-def _fetch(url):
-    _public(url)
-    with urllib.request.build_opener(_Redirects()).open(url, timeout=20) as response:
-        _public(response.geturl())
-        data = response.read(MAX_LICENSE + 1)
-    if len(data) > MAX_LICENSE:
-        raise ValueError('upstream license text exceeds its bound')
-    return data
-
-
-def _download(url, environment):
-    # The shared runner bounds wall time, output and the entire process tree.
-    # urllib's socket timeout alone cannot bound a peer trickling bytes forever.
-    from sbom import run
-    # A fresh interpreter does not inherit the parent's dont_write_bytecode.
-    # Its imports must not create ignored caches in the immutable tool source.
-    return run([sys.executable, '-B', str(Path(__file__).resolve()), '--download', url],
-               ROOT, environment, maximum=MAX_LICENSE, timeout=90)
 
 
 def _directory(path):
@@ -136,14 +108,14 @@ def _registry(package, directory, definition):
     return definition['revision'], definition['licenses']
 
 
-def prepare(source_root, metadata, selected_ids, environment):
+def prepare(source_root, metadata, selected_ids):
     """Create one current receipt for only the selected actual runtime packages.
 
     Unknown missing texts and existing output are refused. No generic project
     license substitutes for a dependency's actual upstream copyright or grant.
     """
     source_root = _directory(source_root)
-    vendor = _directory(source_root / 'ana-vendor')
+    vendor = _directory(source_root / 'vendor')
     if not isinstance(selected_ids, set) or not all(isinstance(item, str) for item in selected_ids) or len(selected_ids) > 4096:
         raise ValueError('invalid selected runtime package identifiers')
     if not isinstance(metadata.get('packages'), list):
@@ -191,11 +163,11 @@ def prepare(source_root, metadata, selected_ids, environment):
                 raise ValueError('upstream license has an invalid resource name')
             _public(item['source'])
             expected = authority.sha(item['sha256'])
-            data = _download(item['source'], environment)
+            path = package['name'] + '-' + package['version'] + '/' + item['name']
+            data = _file(source_root / 'vendor-notices' / path)
             if not data or len(data) > MAX_LICENSE or b'\0' in data or hashlib.sha256(data).hexdigest() != expected:
                 raise ValueError('upstream original license SHA-256 or text differs')
             data.decode('utf-8', errors='strict')
-            path = package['name'] + '-' + package['version'] + '/' + item['name']
             if path in material:
                 raise ValueError('upstream original license repeats an output')
             material[path] = data
@@ -208,9 +180,3 @@ def prepare(source_root, metadata, selected_ids, environment):
     for path, contents in sorted(material.items()):
         authority.retain(output, path, contents)
     authority.retain(output, 'receipt.json', (json.dumps({'format_version': 1, 'packages': receipts}, sort_keys=True, indent=2) + '\n').encode())
-
-
-if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] != '--download':
-        raise SystemExit('only the bounded upstream download subprocess is supported')
-    sys.stdout.buffer.write(_fetch(sys.argv[2]))

@@ -38,7 +38,7 @@ def record(source,stage,label,target=None,*,files=None,inventory_relative="share
     if len(packages)!=1 or not re.fullmatch('[0-9a-f]{64}',packages[0].get('checksum','')):
         raise ValueError('SQLite wrapper archive is not checksum-bound')
     origin=Path(selected['manifest_path']).parent
-    if not origin.is_relative_to(source/'ana-vendor'):
+    if not origin.is_relative_to(source/'vendor'):
         raise ValueError('SQLite receipt requires the actual private vendored build source')
     checksums=package.loads(bounded(origin/'.cargo-checksum.json',1024*1024))
     if checksums['package']!=packages[0]['checksum']:

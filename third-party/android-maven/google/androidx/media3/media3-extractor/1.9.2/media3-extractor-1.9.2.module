@@ -1,0 +1,124 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "androidx.media3",
+    "module": "media3-extractor",
+    "version": "1.9.2",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.13"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "androidx.media3",
+          "module": "media3-common",
+          "version": {
+            "requires": "1.9.2"
+          }
+        },
+        {
+          "group": "androidx.media3",
+          "module": "media3-container",
+          "version": {
+            "requires": "1.9.2"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "media3-extractor-1.9.2.aar",
+          "url": "media3-extractor-1.9.2.aar",
+          "size": 804214,
+          "sha512": "ff23ac89f68164c5c96d95ef63ed9ff16256bf6980a9626635319f0150b6f64c416599e14e3fd100fc7c74220c94f43b09fa5aca04f248a87cf4f326c93ef6ba",
+          "sha256": "fb1d260cea679efd3568b4b4b02c9aa1dd84cef847cd50f93f50ca02e59cb20b",
+          "sha1": "cee91144126131e73ab1f97802bbbf3398bd5e25",
+          "md5": "5c501ba1818990d25313fe370d217c30"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "androidx.annotation",
+          "module": "annotation",
+          "version": {
+            "requires": "1.6.0"
+          }
+        },
+        {
+          "group": "androidx.media3",
+          "module": "media3-decoder",
+          "version": {
+            "requires": "1.9.2"
+          }
+        },
+        {
+          "group": "androidx.media3",
+          "module": "media3-common",
+          "version": {
+            "requires": "1.9.2"
+          }
+        },
+        {
+          "group": "androidx.media3",
+          "module": "media3-container",
+          "version": {
+            "requires": "1.9.2"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "media3-extractor-1.9.2.aar",
+          "url": "media3-extractor-1.9.2.aar",
+          "size": 804214,
+          "sha512": "ff23ac89f68164c5c96d95ef63ed9ff16256bf6980a9626635319f0150b6f64c416599e14e3fd100fc7c74220c94f43b09fa5aca04f248a87cf4f326c93ef6ba",
+          "sha256": "fb1d260cea679efd3568b4b4b02c9aa1dd84cef847cd50f93f50ca02e59cb20b",
+          "sha1": "cee91144126131e73ab1f97802bbbf3398bd5e25",
+          "md5": "5c501ba1818990d25313fe370d217c30"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseSourcePublication",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "media3-extractor-1.9.2-sources.jar",
+          "url": "media3-extractor-1.9.2-sources.jar",
+          "size": 695717,
+          "sha512": "67859eb9188ac6a216feaf39e0a4e4dfb80f55c55b5729f89b488f4ee662c1d5f28545cdd8ec36af5e75b5d14cc9f425153ff8d0aa92659397aeedf101e7d964",
+          "sha256": "59a1459d453b3dfce937f9bb857d5544758a9a9138633005c6c4436fcdcb581d",
+          "sha1": "12f27ca580692f32f32143ef2badb3f20e5eb028",
+          "md5": "028ba9c72c2c90b9544b9a6cb9207b0c"
+        }
+      ]
+    }
+  ]
+}

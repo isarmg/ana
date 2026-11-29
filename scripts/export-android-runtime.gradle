@@ -8,9 +8,15 @@ import java.security.MessageDigest
 // Export only the exact release runtime resolution. Plugin, test and debug
 // configurations never become delivered Android runtime components.
 def repositories = []
+// The local Maven mirrors are build inputs. Retain the public repositories
+// so verification can compare resolved bytes to the original publishers.
+def upstreamRepositories = { artifactRepositories ->
+    artifactRepositories.withType(MavenArtifactRepository).findAll {
+        !(it.url.scheme == 'file' && (it.name in ['anaBundledGoogle', 'anaBundledMavenCentral']))
+    }.collect { it.url.toString() }
+}
 gradle.settingsEvaluated { settings ->
-    repositories = settings.dependencyResolutionManagement.repositories
-        .withType(MavenArtifactRepository).collect { it.url.toString() }
+    repositories = upstreamRepositories(settings.dependencyResolutionManagement.repositories)
 }
 gradle.projectsEvaluated {
     def app = gradle.rootProject.project(':app')
@@ -62,8 +68,7 @@ gradle.projectsEvaluated {
                 visit(component)
                 children.toList().sort()
             }
-            def publicRepositories = (repositories + app.repositories
-                .withType(MavenArtifactRepository).collect { it.url.toString() }).unique().sort()
+            def publicRepositories = (repositories + upstreamRepositories(app.repositories)).unique().sort()
             def document = [format_version: 1, configuration: 'releaseRuntimeClasspath',
                 root: [id: result.root.id.displayName, dependencies: dependencies(result.root)],
                 repositories: publicRepositories,
