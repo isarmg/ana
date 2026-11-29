@@ -20,6 +20,7 @@ internal object RemoteImageCache {
     private val requests = Semaphore(3)
     private val diskLock = Any()
     private val disk = RemoteImageDiskCache()
+    @Volatile
     private var generation = 0L
     private val idPattern = Regex("[0-9a-fA-F-]{36}")
     private const val THUMBNAIL_BUDGET = 8L * 1024 * 1024
@@ -45,7 +46,8 @@ internal object RemoteImageCache {
     }
 
     suspend fun load(context: Context, api: BackupApi, profile: String, resource: RemoteResource, preview: Boolean): Bitmap? {
-        val stamp = synchronized(diskLock) { generation }
+        // Capture the generation before queuing without waiting for disk work on the caller's thread.
+        val stamp = generation
         return requests.withPermit {
             withContext(Dispatchers.IO) {
                 fun checkCache() { if (stamp != generation) throw CancellationException("浏览缓存已清空") }
