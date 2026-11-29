@@ -92,12 +92,7 @@ enum LocalCatalog {
                     log.debug("catalog progress \(index + 1, privacy: .public)/\(fetch.count, privacy: .public); enumeration \(enumerationSeconds, privacy: .public)s; filename metadata \(filenameSeconds, privacy: .public)s")
                 }
 #endif
-                let descriptor = try JSONSerialization.data(withJSONObject: ["kind": "photokit", "id": asset.localIdentifier, "name": name])
-                page.append(["source_id": asset.localIdentifier, "name": name, "media_kind": asset.mediaType == .video ? "video" : "photo",
-                    "album_id": "",
-                    "created_ms": Int64((asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000),
-                    "modified_ms": Int64((asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000),
-                    "size": 0, "descriptor": String(decoding: descriptor, as: UTF8.self)])
+                page.append(try catalogRow(for: asset, name: name))
                 if page.count == 200 {
 #if DEBUG
                     let writeStarted = ProcessInfo.processInfo.systemUptime
@@ -226,15 +221,19 @@ enum LocalCatalog {
                 try Task.checkCancellation()
                 guard asset.mediaType == .image || asset.mediaType == .video else { continue }
                 let name = asset.extendedMetadata.originalFilename ?? "媒体"
-                let descriptor = try JSONSerialization.data(withJSONObject: ["kind": "photokit", "id": asset.localIdentifier, "name": name])
-                items.append(["source_id": asset.localIdentifier, "name": name, "media_kind": asset.mediaType == .video ? "video" : "photo",
-                    "album_id": "",
-                    "created_ms": Int64((asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000),
-                    "modified_ms": Int64((asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000),
-                    "size": 0, "descriptor": String(decoding: descriptor, as: UTF8.self)])
+                items.append(try catalogRow(for: asset, name: name))
                 if items.count == 200 { try store.gallery(["op": "patch_catalog", "items": items, "removed_source_ids": []]); items.removeAll(keepingCapacity: true) }
             }
             if !items.isEmpty { try store.gallery(["op": "patch_catalog", "items": items, "removed_source_ids": []]) }
         }
+    }
+
+    private static func catalogRow(for asset: PHAsset, name: String) throws -> [String: Any] {
+        let descriptor = try JSONSerialization.data(withJSONObject: ["kind": "photokit", "id": asset.localIdentifier, "name": name])
+        return ["source_id": asset.localIdentifier, "name": name, "media_kind": asset.mediaType == .video ? "video" : "photo",
+            "album_id": "",
+            "created_ms": Int64((asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000),
+            "modified_ms": Int64((asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000),
+            "size": 0, "descriptor": String(decoding: descriptor, as: UTF8.self)]
     }
 }

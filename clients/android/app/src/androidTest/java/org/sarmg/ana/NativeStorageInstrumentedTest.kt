@@ -138,13 +138,19 @@ class NativeStorageInstrumentedTest {
             val page = TransferStore.gallery(handle, "local_index_page", JSONObject().put("unbacked", false)) as JSONObject
             val next = JSONObject().put("unbacked", false).put("revision", page.getString("revision"))
             if (page.has("next")) next.put("after", page.getLong("next"))
-            patch(item("new", "newest", 2))
+            patch(item("new", "newest", 86_400_000L))
             val stale = TransferStore.gallery(handle, "local_index_page", next) as JSONObject
             assertTrue(stale.getBoolean("stale"))
             assertFalse(stale.has("rows"))
 
             val updated = checkNotNull(LocalCatalog.directory(handle, null, null, false))
             assertEquals(listOf("new", "a", bmp, supplementary), updated.entries.map { it.id })
+            assertEquals(listOf("day-1970-01-02", "new", "day-1970-01-01", "a", bmp, supplementary),
+                updated.grid.map { it.key })
+            assertEquals(mapOf("new" to 0, "a" to 1, bmp to 2, supplementary to 3), updated.positions)
+            assertEquals(listOf("1970-01-02", "1970-01-01"), updated.days.keys.toList())
+            assertEquals(listOf(listOf("new"), listOf("a", bmp, supplementary)),
+                updated.days.values.map { entries -> entries.map { it.id } })
             assertTrue("The oversized row name must remain exact", name == updated.entries[1].name)
         } finally { NativeBridgeV1.close(handle) }
     }

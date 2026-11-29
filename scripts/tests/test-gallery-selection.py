@@ -143,10 +143,13 @@ class PhotoObserverLifecycleTests(unittest.TestCase):
         self.assertIn('self.albumAssets = details.fetchResultAfterChanges', members_changed)
         self.assertIn('changed = true', members_changed)
         self.assertNotIn('fullScan', members_changed)
+        row = block(catalog, 'private static func catalogRow(')
+        self.assertIn('"album_id": ""', row)
+        self.assertNotIn('PHAssetCollection', row)
         for name in ['scan', 'patch']:
             operation = block(catalog, f'static func {name}(store:')
             self.assertNotIn('PHAssetCollection', operation)
-            self.assertIn('"album_id": ""', operation)
+            self.assertIn('append(try catalogRow(for: asset, name: name))', operation)
 
 
 class LoginInputSynchronizationTests(unittest.TestCase):

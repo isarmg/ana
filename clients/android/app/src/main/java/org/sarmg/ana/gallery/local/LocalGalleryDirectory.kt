@@ -42,14 +42,21 @@ internal data class LocalGalleryDirectory(
         fun from(rows: List<JSONObject>): LocalGalleryDirectory = fromOrderedEntries(rows.map(LocalGalleryEntry::from))
 
         fun fromOrderedEntries(entries: List<LocalGalleryEntry>): LocalGalleryDirectory {
+            val positions = linkedMapOf<String, Int>()
+            val days = linkedMapOf<String, MutableList<LocalGalleryEntry>>()
             val grid = buildList {
-                var previous: String? = null
-                entries.forEach { entry ->
-                    if (entry.day != previous) { add(LocalGalleryGridItem.Day(entry.day)); previous = entry.day }
+                var previousDay: String? = null
+                entries.forEachIndexed { index, entry ->
+                    if (entry.day != previousDay) {
+                        add(LocalGalleryGridItem.Day(entry.day))
+                        previousDay = entry.day
+                    }
                     add(LocalGalleryGridItem.Media(entry))
+                    positions[entry.id] = index
+                    days.getOrPut(entry.day) { mutableListOf() }.add(entry)
                 }
             }
-            return LocalGalleryDirectory(entries, grid, entries.mapIndexed { index, entry -> entry.id to index }.toMap(), entries.groupBy { it.day })
+            return LocalGalleryDirectory(entries, grid, positions, days)
         }
     }
 }
