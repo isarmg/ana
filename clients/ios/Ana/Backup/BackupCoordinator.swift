@@ -28,7 +28,7 @@ final class BackupCoordinator: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var backupPreferences: BackupPreferences
     @Published var albums: [PhotoAlbum] = []
-    @Published var remoteAssets: [RemoteAsset] = []
+    @Published private(set) var remoteAssets: [RemoteAsset] = []
     @Published var showingTrash = false
     @Published var remoteTags: [RemoteTag] = []
     @Published var remoteAlbums: [RemoteAlbum] = []
@@ -43,7 +43,7 @@ final class BackupCoordinator: ObservableObject {
     @Published var libraryLoading = false
     @Published private(set) var galleryRefreshPending = false
     @Published var libraryError: String? = nil
-    @Published var nextCursor: String?
+    @Published private(set) var nextCursor: String?
     @Published var downloads: [DownloadTransfer] = []
     @Published var batches: [TransferBatch] = []
     @Published var uploadPhotos: [UploadPhoto] = []
@@ -56,6 +56,7 @@ final class BackupCoordinator: ObservableObject {
     private var loadedLibraryPageCount = 0
     private var libraryPageTask: Task<Bool, Never>?
     private var seenCursors = Set<String>()
+    private var seenAssetIDs = Set<UUID>()
     private var uploader: BackgroundUploader?
     private var downloadQueue: [(id: UUID, asset: RemoteAsset)] = []
     private var downloadingAssetIds = Set<UUID>()
@@ -95,8 +96,8 @@ final class BackupCoordinator: ObservableObject {
         uploadProgress = [:]; activeUploadJobID = nil
         activeDownloadID = nil; uploadRate.reset(); downloadRate.reset()
         uploadPhotos = []
-        downloads = []; library = nil; remoteAssets = []; remoteAlbums = []; remoteTags = []; duplicateGroups = []; selectedRemoteAlbum = nil; nextCursor = nil; batches = []; libraryLoading = false; libraryError = nil
-        showingTrash = false; favoritesOnly = false; cloudFilters = CloudFilters(); remoteDevices = []; seenCursors = []
+        downloads = []; library = nil; remoteAlbums = []; remoteTags = []; duplicateGroups = []; selectedRemoteAlbum = nil; batches = []; libraryLoading = false
+        showingTrash = false; favoritesOnly = false; cloudFilters = CloudFilters(); remoteDevices = []
     }
     func stopTransfers() { uploader?.cancel(); uploader = nil }
     func store() throws -> TransferStore {
@@ -262,6 +263,11 @@ final class BackupCoordinator: ObservableObject {
         loadedLibraryPageCount = 0
         libraryPageTask?.cancel()
         libraryPageTask = nil
+        seenCursors = []
+        seenAssetIDs = []
+        remoteAssets = []
+        nextCursor = nil
+        libraryError = nil
     }
 
     func refreshLibrary(preservingLoadedDepth: Bool = false) async {
@@ -274,8 +280,6 @@ final class BackupCoordinator: ObservableObject {
         invalidateLibraryPages()
         galleryRefreshPending = false
         if today != galleryToday { galleryToday = today }
-        remoteAssets = []; nextCursor = nil; seenCursors = []
-        libraryError = nil
         let scope = cloudGalleryPageScope
         loadedLibraryScope = scope
         guard await startLibraryPage(in: scope, cursor: nil).value else { return }
@@ -319,8 +323,9 @@ final class BackupCoordinator: ObservableObject {
                 favorite: query.favorite, albumId: query.album, filters: filters, store: cacheStore)
             guard !Task.isCancelled, scope == cloudGalleryPageScope else { return false }
             if let next = page.nextCursor, !seenCursors.insert(next).inserted { throw RemoteLibraryError.invalidCursor }
-            var ids = Set(remoteAssets.map(\.id))
-            remoteAssets.append(contentsOf: page.items.filter { ids.insert($0.id).inserted })
+            let additions = page.items.filter { seenAssetIDs.insert($0.id).inserted }
+            if !additions.isEmpty { remoteAssets.append(contentsOf: additions) }
+            if page.nextCursor == nil { seenAssetIDs = [] }
             loadedLibraryPageCount += 1
             nextCursor = page.nextCursor; libraryError = nil
             status = "\(page.cached ? "离线缓存 · " : "")已加载 \(remoteAssets.count) 项云端媒体"

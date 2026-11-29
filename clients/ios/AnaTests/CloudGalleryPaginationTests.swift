@@ -12,7 +12,7 @@ final class CloudGalleryPaginationTests: XCTestCase {
             requests.record(request.cursor)
             switch request.cursor {
             case nil: gate.pause(request)
-            case .some("second"): request.send([first, second], next: "third")
+            case .some("second"): request.send([first, second, second], next: "third", sourcePrefix: "next-")
             case .some("third"): request.send([third], next: nil)
             default:
                 XCTFail("Unexpected cursor \(String(describing: request.cursor))")
@@ -42,6 +42,7 @@ final class CloudGalleryPaginationTests: XCTestCase {
         while await coordinator.loadLibraryPage(in: scope) { }
         XCTAssertEqual(requests.cursors, [nil, "second", "third"])
         XCTAssertEqual(coordinator.remoteAssets.map(\.id), [first, second, third])
+        XCTAssertEqual(coordinator.remoteAssets.map(\.sourceAssetId), [first.uuidString, "next-\(second.uuidString)", third.uuidString])
         XCTAssertNil(coordinator.nextCursor)
     }
 
@@ -155,6 +156,82 @@ final class CloudGalleryPaginationTests: XCTestCase {
         XCTAssertNil(coordinator.libraryError)
     }
 
+    @MainActor func testCommittedCloudChangeWaitsForPaginationAndRefreshesOnce() async throws {
+        let asset = UUID()
+        let gate = PendingTimelineRequest(started: expectation(description: "continuation requested"))
+        let (coordinator, _, cleanup) = try fixture { request in
+            if request.cursor == nil { request.send([asset], next: "pending") }
+            else { gate.pause(request) }
+        }
+        defer { cleanup() }
+        await coordinator.refreshLibrary()
+        let scope = coordinator.cloudGalleryPageScope
+        let paging = Task { await coordinator.loadLibraryPage(in: scope) }
+        defer { paging.cancel() }
+        await fulfillment(of: [gate.started], timeout: 5)
+
+        coordinator.recordGalleryChanges(true, for: coordinator.gallerySyncIdentity)
+        coordinator.recordGalleryChanges(false, for: coordinator.gallerySyncIdentity)
+        var refreshes = 0
+        await coordinator.refreshSynchronizedGallery(when: true) { refreshes += 1 }
+        XCTAssertEqual(refreshes, 0)
+        XCTAssertTrue(coordinator.galleryRefreshPending)
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [asset])
+
+        try gate.finish([], next: nil)
+        let loaded = await paging.value
+        XCTAssertTrue(loaded)
+        await coordinator.refreshSynchronizedGallery(when: true) { refreshes += 1 }
+        await coordinator.refreshSynchronizedGallery(when: true) { refreshes += 1 }
+        XCTAssertEqual(refreshes, 1)
+        XCTAssertFalse(coordinator.galleryRefreshPending)
+    }
+
+    @MainActor func testCommittedCloudChangeWaitsForPreviewOrInactiveViewToBecomeReady() async throws {
+        let asset = UUID()
+        let (coordinator, _, cleanup) = try fixture { $0.send([asset], next: nil) }
+        defer { cleanup() }
+        await coordinator.refreshLibrary()
+
+        var refreshes = 0
+        // The screen reports false while previewing, selecting, backgrounded or off-tab.
+        coordinator.recordGalleryChanges(true, for: coordinator.gallerySyncIdentity)
+        await coordinator.refreshSynchronizedGallery(when: false) { refreshes += 1 }
+        XCTAssertTrue(coordinator.galleryRefreshPending)
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [asset])
+        XCTAssertEqual(refreshes, 0)
+        await coordinator.refreshSynchronizedGallery(when: true) { refreshes += 1 }
+        XCTAssertEqual(refreshes, 1)
+    }
+
+    @MainActor func testDeferredRefreshFailureIsVisibleAndExplicitRetryIsNotSuppressed() async throws {
+        let asset = UUID()
+        let (coordinator, _, cleanup) = try fixture { request in
+            if request.queryValue("favorite") == "true" {
+                request.client?.urlProtocol(request, didFailWithError: URLError(.cannotConnectToHost))
+            } else { request.send([asset], next: nil) }
+        }
+        defer { cleanup() }
+        await coordinator.refreshLibrary()
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [asset])
+
+        coordinator.favoritesOnly = true
+        coordinator.recordGalleryChanges(true, for: coordinator.gallerySyncIdentity)
+        await coordinator.refreshSynchronizedGallery(when: true) { await coordinator.refreshLibrary() }
+        let error = try XCTUnwrap(coordinator.libraryError)
+        XCTAssertFalse(error.isEmpty)
+        XCTAssertEqual(coordinator.status, error)
+        XCTAssertTrue(coordinator.remoteAssets.isEmpty)
+        XCTAssertFalse(coordinator.libraryLoading)
+        XCTAssertFalse(coordinator.galleryRefreshPending)
+        var repeated = 0
+        await coordinator.refreshSynchronizedGallery(when: true) { repeated += 1 }
+        XCTAssertEqual(repeated, 0, "Do not automatically retry a displayed error in a hot loop")
+        coordinator.libraryError = "old error sentinel"
+        await coordinator.refreshLibrary()
+        XCTAssertEqual(coordinator.libraryError, error, "Explicit retry executes even without a pending sync signal")
+    }
+
     @MainActor private func fixture(_ route: @escaping (TimelineURLProtocol) -> Void) throws
         -> (BackupCoordinator, AccountState, @MainActor () -> Void) {
         let host = "\(UUID().uuidString.lowercased()).timeline.example.test"
@@ -251,9 +328,9 @@ private final class TimelineURLProtocol: URLProtocol {
 
     override func stopLoading() { }
 
-    func send(_ ids: [UUID], next: String?) {
+    func send(_ ids: [UUID], next: String?, sourcePrefix: String = "") {
         let items: [[String: Any]] = ids.map { id in
-            ["asset_id": id.uuidString, "source_asset_id": id.uuidString, "media_kind": "photo", "source_created_at_ms": 1,
+            ["asset_id": id.uuidString, "source_asset_id": sourcePrefix + id.uuidString, "media_kind": "photo", "source_created_at_ms": 1,
              "favorite": false, "archived": false, "trashed_at_ms": NSNull(), "tag_names": [String](), "resources": [String]()]
         }
         do {

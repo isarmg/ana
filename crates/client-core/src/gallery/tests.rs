@@ -131,6 +131,73 @@ fn cached_page_returns_saved_order_and_optional_content_hashes() {
 }
 
 #[test]
+fn identical_cached_page_saves_keep_pinned_directory_and_transfer_reads_valid() {
+    let root = tempfile::tempdir().unwrap();
+    let client = open(&root.path().join("client.sqlite"));
+    let a = asset(Uuid::from_u128(1), false);
+    let b = asset(Uuid::from_u128(2), false);
+    let saved = [a.clone(), b.clone(), a.clone()];
+    let save = |items: &[Value], next_cursor: Option<&str>| {
+        assert_eq!(
+            call(
+                &client,
+                json!({"op":"save_page","query_key":"photos","cursor":null,
+                "items":items,"next_cursor":next_cursor})
+            )
+            .unwrap(),
+            Value::Null
+        );
+    };
+    let read = || {
+        call(
+            &client,
+            json!({"op":"read_page","query_key":"photos","cursor":null}),
+        )
+        .unwrap()
+    };
+    let page = |revision: Option<&str>| {
+        call(
+            &client,
+            json!({"op":"local_index_page","unbacked":false,"revision":revision}),
+        )
+        .unwrap()
+    };
+
+    save(&saved, None);
+    let initial = page(None);
+    let revision = initial["revision"].as_str().unwrap();
+    assert_eq!(read(), json!({"items":saved,"next_cursor":null}));
+    save(&saved, None);
+    assert_eq!(read(), json!({"items":saved,"next_cursor":null}));
+    assert_eq!(page(Some(revision)), json!({"rows":initial["rows"]}));
+    assert_eq!(
+        transfer_snapshot(&client, Some(revision)),
+        json!({"revision":revision})
+    );
+
+    let favorite = asset(Uuid::from_u128(1), true);
+    for (items, next_cursor) in [
+        (saved, Some("next")),
+        ([a.clone(), a, b.clone()], Some("next")),
+        (
+            [favorite.clone(), favorite.clone(), b.clone()],
+            Some("next"),
+        ),
+        ([favorite.clone(), favorite, b], None),
+    ] {
+        let current = page(None);
+        let revision = current["revision"].as_str().unwrap();
+        save(&items, next_cursor);
+        assert_eq!(read(), json!({"items":items,"next_cursor":next_cursor}));
+        assert_eq!(page(Some(revision)), json!({"stale":true}));
+        assert_ne!(
+            transfer_snapshot(&client, Some(revision))["revision"],
+            revision
+        );
+    }
+}
+
+#[test]
 fn snapshot_and_event_application_are_atomic_and_restartable() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("client.sqlite");
@@ -195,11 +262,40 @@ fn snapshot_and_event_application_are_atomic_and_restartable() {
     )
     .unwrap()
     .is_null());
+    // A server event still advances its sequence and invalidates query membership
+    // when a foreground page has already saved the exact same asset summary.
     call(
         &c,
-        sync_page(13, 14, vec![event(14, id)], json!({(id.to_string()):null})),
+        json!({"op":"save_page","query_key":"all","cursor":null,"next_cursor":null,
+            "items":[asset(id,true)]}),
     )
     .unwrap();
+    call(
+        &c,
+        sync_page(
+            13,
+            14,
+            vec![event(14, id)],
+            json!({(id.to_string()):asset(id,true)}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(call(&c, json!({"op":"state"})).unwrap()["sequence"], 14);
+    assert!(call(
+        &c,
+        json!({"op":"read_page","query_key":"all","cursor":null})
+    )
+    .unwrap()
+    .is_null());
+
+    let mut tombstone = event(15, id);
+    tombstone["operation"] = json!("delete");
+    call(
+        &c,
+        sync_page(14, 15, vec![tombstone], json!({(id.to_string()):null})),
+    )
+    .unwrap();
+    assert_eq!(call(&c, json!({"op":"state"})).unwrap()["sequence"], 15);
     let mut conn = c.connection.lock().unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM gallery_assets", params![], |r| r

@@ -43,7 +43,7 @@ internal fun isolatedConfig(context: Context): SecureConfig {
 class CloudGalleryInstrumentedTest {
     @get:Rule val compose = createComposeRule()
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
-    private class Pages(private val secondPage: CompletableDeferred<Unit>? = null) : CloudGallerySource {
+    private class Pages(private val secondPage: CompletableDeferred<Unit>? = null, private val repeatAssets: Boolean = false) : CloudGallerySource {
         val requests = AtomicInteger()
         override suspend fun page(cursor: String?, trash: Boolean, favorite: Boolean, album: String?, filters: CloudFilters): RemoteLibrary.Page {
             requests.incrementAndGet()
@@ -51,7 +51,12 @@ class CloudGalleryInstrumentedTest {
             val all = (0 until 54).map(::cloudFixture).filter { filters.kind == null || it.mediaKind == filters.kind }
             val offset = cursor?.toInt() ?: 0
             val items = all.drop(offset).take(18)
-            return RemoteLibrary.Page(items, (offset + items.size).takeIf { it < all.size }?.toString())
+            val received = if (!repeatAssets) items else buildList {
+                if (offset > 0) add(all[offset - 1].copy(favorite = true))
+                addAll(items)
+                items.firstOrNull()?.let { add(it.copy(favorite = true)) }
+            }
+            return RemoteLibrary.Page(received, (offset + items.size).takeIf { it < all.size }?.toString())
         }
     }
     private fun show(source: CloudGallerySource, download: (List<RemoteAsset>) -> Unit = {}) {
@@ -72,7 +77,7 @@ class CloudGalleryInstrumentedTest {
         File(dir, "$name.png").outputStream().use { InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot().compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
     @Test fun allSelectionDownloadsEveryPageAndToolbarStaysFixed() {
-        val pages = Pages(); var downloaded = emptyList<RemoteAsset>()
+        val pages = Pages(repeatAssets = true); var downloaded = emptyList<RemoteAsset>()
         show(pages) { downloaded = it }
         val before = compose.onNodeWithTag("cloud.filter").fetchSemanticsNode().boundsInRoot
         compose.onNodeWithTag("cloud.select").performClick()
@@ -89,7 +94,7 @@ class CloudGalleryInstrumentedTest {
         screenshot("cloud-selection-scrolled")
         compose.onNodeWithTag("cloud.download").performClick()
         compose.onNodeWithText("保存主资源").performClick()
-        compose.runOnIdle { assertEquals(54, downloaded.map { it.id }.toSet().size) }
+        compose.runOnIdle { assertEquals((0 until 54).map(::cloudFixture), downloaded) }
         compose.onNodeWithTag("cloud.select").assertIsDisplayed()
         compose.onNodeWithTag("cloud.selection-count").assertDoesNotExist()
         compose.onNodeWithText("视图").assertDoesNotExist()
@@ -97,7 +102,7 @@ class CloudGalleryInstrumentedTest {
         compose.onNodeWithTag("cloud.download-notice").assertTextEquals("已加入下载：54 项")
     }
     @Test fun monthSelectionLoadsRemainingPagesAndFiltersResetSelection() {
-        val pages = Pages(); show(pages)
+        val pages = Pages(repeatAssets = true); show(pages)
         compose.onNodeWithTag("cloud.select").performClick()
         compose.onNodeWithTag("cloud.month-all.2026-06 UTC").performClick()
         compose.waitUntil(10_000) { compose.onAllNodesWithText("已选 36 项").fetchSemanticsNodes().isNotEmpty() }

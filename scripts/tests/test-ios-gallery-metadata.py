@@ -53,7 +53,11 @@ class Contract:
             assert body.index('libraryLoading = true') < body.index('let page = try await')
             metadata_start = 'if first { Task {'
             current_scope = 'identity == profile, generation == libraryGeneration'
-        assert 'remoteAssets = []; nextCursor = nil; seenCursors = []' in block(source, 'func refreshLibrary(')
+        reset = block(source, 'func refreshLibrary(')
+        if 'invalidateLibraryPages()' in reset:
+            reset += block(source, 'private func invalidateLibraryPages(')
+        for assignment in ('remoteAssets = []', 'nextCursor = nil', 'seenCursors = []'):
+            assert assignment in reset
         self.background = metadata_start in body
         album_call = 'await connection.albums()'
         assert body.count(album_call) == 1
@@ -82,7 +86,7 @@ class Contract:
         markers = {
             'page': 'let page = try await connection.loadTimelinePage(',
             'metadata': metadata_marker,
-            'append': 'remoteAssets.append(contentsOf: page.items.filter { ids.insert($0.id).inserted })',
+            'append': 'remoteAssets.append(contentsOf:',
             'publish': 'nextCursor = page.nextCursor',
         }
         self.steps = sorted(markers, key=lambda step: body.index(markers[step]))

@@ -105,7 +105,13 @@ pub struct LocalAsset {
 }
 fn save_assets(tx: &mut Transaction<'_>, items: &[AssetSummary]) -> Result<(), ClientError> {
     for asset in items {
-        tx.execute("INSERT INTO gallery_assets(asset_id,summary) VALUES (?1,?2) ON CONFLICT(asset_id) DO UPDATE SET summary=excluded.summary",params![asset.asset_id.to_string(),serde_json::to_string(asset)?])?;
+        // An identical cache save must not invalidate active readers on this connection.
+        tx.execute(
+            "INSERT INTO gallery_assets(asset_id,summary) VALUES (?1,?2)
+             ON CONFLICT(asset_id) DO UPDATE SET summary=excluded.summary
+             WHERE gallery_assets.summary IS NOT excluded.summary",
+            params![asset.asset_id.to_string(), serde_json::to_string(asset)?],
+        )?;
     }
     Ok(())
 }
@@ -609,7 +615,13 @@ impl Client {
                     .iter()
                     .map(|a| a.asset_id.to_string())
                     .collect::<Vec<_>>();
-                tx.execute("INSERT INTO gallery_pages(query_key,cursor,next_cursor,asset_ids) VALUES (?1,?2,?3,?4) ON CONFLICT(query_key,cursor) DO UPDATE SET next_cursor=excluded.next_cursor,asset_ids=excluded.asset_ids",params![query_key,cursor.unwrap_or_default(),next_cursor,serde_json::to_string(&ids)?])?;
+                tx.execute(
+                    "INSERT INTO gallery_pages(query_key,cursor,next_cursor,asset_ids) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(query_key,cursor) DO UPDATE SET next_cursor=excluded.next_cursor,asset_ids=excluded.asset_ids
+                     WHERE gallery_pages.next_cursor IS NOT excluded.next_cursor
+                        OR gallery_pages.asset_ids IS NOT excluded.asset_ids",
+                    params![query_key,cursor.unwrap_or_default(),next_cursor,serde_json::to_string(&ids)?],
+                )?;
                 Value::Null
             }
             GalleryCommand::ReadPage { query_key, cursor } => {

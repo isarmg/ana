@@ -46,7 +46,8 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     onConfigFailure: (String) -> Unit, onDownload: (List<RemoteAsset>) -> Int) {
     val scope = rememberCoroutineScope()
     val api = source.api
-    var assets by remember(profile) { mutableStateOf<List<RemoteAsset>>(emptyList()) }
+    val assets = remember(profile) { mutableStateListOf<RemoteAsset>() }
+    val assetIds = remember(profile) { HashSet<String>() }
     var cursor by remember(profile) { mutableStateOf<String?>(null) }
     var started by remember(profile) { mutableStateOf(false) }
     var loading by remember(profile) { mutableStateOf(false) }
@@ -102,7 +103,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     suspend fun loadPage(reset: Boolean) {
         if (!reset && (loading || (started && cursor == null))) return
         if (reset) {
-            seen.clear(); generation++; assets = emptyList(); cursor = null; started = false; loadError = null
+            generation++; seen.clear(); assetIds.clear(); assets.clear(); cursor = null; started = false; loadError = null
             today = LocalDate.now(ZoneOffset.UTC)
         }
         val requestGeneration = generation
@@ -115,7 +116,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
             if (requestGeneration != generation) return
             check(page.nextCursor == null || (page.nextCursor != requestCursor && page.nextCursor !in seen)) { "分页游标重复，请重试" }
             page.nextCursor?.let { seen.add(it) }
-            assets = (assets + page.items).distinctBy { it.id }
+            assets.addAll(page.items.filter { assetIds.add(it.id) })
             cursor = page.nextCursor; started = true; loadError = null
             notice = if (page.cached) "正在显示离线缓存" else ""
             if (reset) scope.launch {
@@ -154,7 +155,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
             try {
                 while (loading) delay(100)
                 if (stamp != selectionGeneration) return@launch
-                if (!started) { seen.clear(); loadPage(true) }
+                if (!started) loadPage(true)
                 check(loadError == null) { loadError.orEmpty() }
                 while (cursor != null) {
                     if (stamp != selectionGeneration) return@launch
@@ -181,7 +182,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
         downloadConfirmation = values
     }
     LaunchedEffect(source, profile) {
-        seen.clear(); loadPage(true)
+        loadPage(true)
     }
     var foreground by remember { mutableStateOf(true) }
     var refreshPending by remember(profile) { mutableStateOf(false) }
@@ -416,7 +417,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     }
     selected?.let { index ->
         api?.let { connection ->
-            PhotoViewerScreen(context, connection, profile, assets, index, onClose = { selected = null; previewError = null },
+            PhotoViewerScreen(context, connection, profile, assets.toList(), index, onClose = { selected = null; previewError = null },
                 errorMessage = previewError, onErrorDismiss = { previewError = null },
                 onSave = { asset -> download(listOf(asset)) },
                 onFavorite = { asset -> scope.launch {

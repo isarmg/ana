@@ -278,46 +278,6 @@ final class LocalGalleryTests: XCTestCase {
         }
     }
 
-    // These run the production coordinator's record/consume boundary. SwiftUI supplies
-    // readiness; these are not PhotoKit, HTTP or gesture-level UI tests.
-    @MainActor
-    func testCommittedCloudChangeWaitsForPaginationAndRefreshesOnce() async {
-        let coordinator = BackupCoordinator()
-        let asset = cloudAsset()
-        coordinator.remoteAssets = [asset]
-        coordinator.libraryLoading = true
-        coordinator.recordGalleryChanges(true, for: coordinator.gallerySyncIdentity)
-        coordinator.recordGalleryChanges(false, for: coordinator.gallerySyncIdentity)
-        var refreshes = 0
-        await coordinator.refreshSynchronizedGallery(when: true) { refreshes += 1 }
-        XCTAssertEqual(refreshes, 0)
-        XCTAssertTrue(coordinator.galleryRefreshPending)
-        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [asset.id])
-        coordinator.libraryLoading = false
-        await coordinator.refreshSynchronizedGallery(when: true) { refreshes += 1 }
-        await coordinator.refreshSynchronizedGallery(when: true) { refreshes += 1 }
-        XCTAssertEqual(refreshes, 1)
-        XCTAssertFalse(coordinator.galleryRefreshPending)
-    }
-
-    @MainActor
-    func testCommittedCloudChangeWaitsForPreviewOrInactiveViewToBecomeReady() async {
-        let coordinator = BackupCoordinator()
-        let asset = cloudAsset()
-        coordinator.remoteAssets = [asset]
-        let identity = coordinator.gallerySyncIdentity
-        var refreshes = 0
-        // The screen reports false while previewing, selecting, backgrounded or off-tab.
-        coordinator.recordGalleryChanges(true, for: identity)
-        await coordinator.refreshSynchronizedGallery(when: false) { refreshes += 1 }
-        XCTAssertTrue(coordinator.galleryRefreshPending)
-        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [asset.id])
-        XCTAssertEqual(refreshes, 0)
-        // Closing the preview or returning to the active tab consumes the retained signal.
-        await coordinator.refreshSynchronizedGallery(when: true) { refreshes += 1 }
-        XCTAssertEqual(refreshes, 1)
-    }
-
     @MainActor
     func testCloudChangesRefreshCurrentAlbumWithoutReinstatingPreviousQuery() async {
         let coordinator = BackupCoordinator()
@@ -404,44 +364,11 @@ final class LocalGalleryTests: XCTestCase {
         XCTAssertEqual(refreshes, 1)
     }
 
-    @MainActor
-    func testDeferredRefreshFailureIsVisibleAndExplicitRetryIsNotSuppressed() async throws {
-        let device = AccountDevice(server: "https://fixture.invalid/invalid-root", username: "fixture", accountId: UUID(), deviceId: UUID())
-        var state = AccountState()
-        state.signIn(AccountSession(device: device, bearerToken: "fixture-token"))
-        let coordinator = BackupCoordinator(accounts: state)
-        let profile = coordinator.profile
-        let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-            appropriateFor: nil, create: true)
-        defer { try? FileManager.default.removeItem(at: support.appendingPathComponent(profile)) }
-        coordinator.remoteAssets = [cloudAsset()]
-        coordinator.recordGalleryChanges(true, for: coordinator.gallerySyncIdentity)
-        await coordinator.refreshSynchronizedGallery(when: true) { await coordinator.refreshLibrary() }
-        let error = try XCTUnwrap(coordinator.libraryError)
-        XCTAssertFalse(error.isEmpty)
-        XCTAssertEqual(coordinator.status, error)
-        XCTAssertTrue(coordinator.remoteAssets.isEmpty)
-        XCTAssertFalse(coordinator.libraryLoading)
-        XCTAssertFalse(coordinator.galleryRefreshPending)
-        var repeated = 0
-        await coordinator.refreshSynchronizedGallery(when: true) { repeated += 1 }
-        XCTAssertEqual(repeated, 0, "Do not automatically retry a displayed error in a hot loop")
-        coordinator.libraryError = "old error sentinel"
-        await coordinator.refreshLibrary()
-        XCTAssertEqual(coordinator.libraryError, error, "Explicit retry executes even without a pending sync signal")
-    }
-
     private enum CloudSyncFixtureFailure: Error { case unexpectedRequest(String) }
 
     private static func syncEvent(_ sequence: Int64, _ id: String) -> [String: Any] {
         ["sequence": sequence, "entity_kind": "asset", "entity_id": id,
             "operation": "upsert", "changed_at_ms": sequence]
-    }
-
-    private func cloudAsset() -> RemoteAsset {
-        RemoteAsset(assetId: UUID(), sourceAssetId: "gallery-refresh-fixture", mediaKind: "photo",
-            sourceCreatedAtMs: 1000, favorite: false, archived: false, trashedAtMs: nil,
-            tagNames: [], resources: [])
     }
 
     private static func id(_ index: Int) -> String { String(format: "media-%06d", index) }
