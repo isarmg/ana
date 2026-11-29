@@ -101,7 +101,7 @@ final class LocalGalleryTests: XCTestCase {
             }
             XCTAssertEqual(pages, 2)
             XCTAssertEqual(directory.entries.map(\.id), expected)
-            XCTAssertEqual(directory.sections.flatMap(\.entries).map(\.id), expected)
+            XCTAssertEqual(directory.sections.flatMap { directory.entries(in: $0) }.map(\.id), expected)
             XCTAssertEqual(directory.positions[Self.id(0)], count - 1)
             let detailIDs = [Self.id(count - 1), Self.id(15_999), Self.id(0)]
             let rows = try LocalCatalog.items(store: store, ids: detailIDs + ["missing"])
@@ -112,6 +112,24 @@ final class LocalGalleryTests: XCTestCase {
             XCTAssertEqual(videos.entries.map(\.id), (0..<count).reversed().filter { $0.isMultiple(of: 6) }.map(Self.id))
             XCTAssertTrue(videos.entries.allSatisfy { $0.kind == "video" })
         }
+    }
+
+    func testDirectorySectionsGroupSeparatedUTCDaysAndPreserveAbsolutePositions() throws {
+        let input: [(String, Int64)] = [
+            ("epoch", 0), ("before", -1), ("next-z", 86_400_000),
+            ("same-day", 86_399_999), ("next-a", 86_400_000),
+        ]
+        let entries = try input.map { id, created in
+            try XCTUnwrap(LocalGalleryEntry(["source_id": id, "created_ms": created], calendar: UTCDate.calendar))
+        }
+        let directory = LocalGalleryDirectory(entries: entries)
+
+        XCTAssertEqual(directory.sections.map { UTCDate.dayLabel($0.id) }, ["1970-01-02 UTC", "1970-01-01 UTC", "1969-12-31 UTC"])
+        XCTAssertEqual(directory.sections.map { directory.entries(in: $0).map(\.id) },
+            [["next-z", "next-a"], ["epoch", "same-day"], ["before"]])
+        XCTAssertEqual(directory.entries.map(\.id), input.map { $0.0 })
+        XCTAssertEqual(directory.positions, ["epoch": 0, "before": 1, "next-z": 2, "same-day": 3, "next-a": 4])
+        XCTAssertTrue(LocalGalleryDirectory().sections.isEmpty)
     }
 
     func testAlbumMembershipCanOverlapAndChangesWithoutRewritingTheCatalog() throws {

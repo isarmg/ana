@@ -21,18 +21,23 @@ struct LocalGalleryEntry: Identifiable {
 }
 struct LocalGallerySection: Identifiable {
     let id: Date
-    let entries: [LocalGalleryEntry]
+    fileprivate let offsets: [Int]
 }
 struct LocalGalleryDirectory {
-    var entries: [LocalGalleryEntry] = []
-    var sections: [LocalGallerySection] = []
-    var positions: [String: Int] = [:]
-    init() {}
-    init(entries: [LocalGalleryEntry]) {
+    let entries: [LocalGalleryEntry]
+    let sections: [LocalGallerySection]
+    let positions: [String: Int]
+
+    init(entries: [LocalGalleryEntry] = []) {
         self.entries = entries
-        let grouped = Dictionary(grouping: entries, by: \.day)
-        sections = grouped.keys.sorted(by: >).map { LocalGallerySection(id: $0, entries: grouped[$0]!) }
+        let grouped = Dictionary(grouping: entries.indices) { entries[$0].day }
+        sections = grouped.keys.sorted(by: >).map { LocalGallerySection(id: $0, offsets: grouped[$0]!) }
         positions = Dictionary(uniqueKeysWithValues: entries.enumerated().lazy.map { ($0.element.id, $0.offset) })
+    }
+
+    func entries(in section: LocalGallerySection) -> some RandomAccessCollection<LocalGalleryEntry> {
+        let source = entries
+        return section.offsets.lazy.map { source[$0] }
     }
 }
 
@@ -51,7 +56,7 @@ final class LocalGalleryDetails: ObservableObject {
 
     func reset(directory: LocalGalleryDirectory, store: TransferStore) {
         active = true; revision += 1; task?.cancel(); rows = [:]; order = []
-        visible.formIntersection(directory.positions.keys)
+        visible = visible.filter { directory.positions[$0] != nil }
         schedule(directory: directory, store: store)
     }
     func show(_ id: String, directory: LocalGalleryDirectory, store: TransferStore, pixels: CGFloat) {

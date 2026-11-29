@@ -44,6 +44,8 @@ struct LocalGalleryScreen: View {
     private var hasFilters: Bool { album != nil || kind != nil || unbacked }
     private var needsLogin: Bool { !coordinator.isLoggedIn }
     var body: some View {
+        // Match each rendered section's offsets to the same backing snapshot.
+        let directory = self.directory
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -76,8 +78,9 @@ struct LocalGalleryScreen: View {
                     alignment: .leading, spacing: 3) {
                     ForEach(directory.sections) { section in
                         let day = section.id
+                        let entries = directory.entries(in: section)
                         Section {
-                            ForEach(section.entries) { entry in localTile(entry).id(entry.id) }
+                            ForEach(entries) { entry in localTile(entry).id(entry.id) }
                         } header: {
                             HStack {
                                 Text(UTCDate.dayLabel(day)).font(.subheadline.bold())
@@ -85,7 +88,7 @@ struct LocalGalleryScreen: View {
                                     .accessibilityIdentifier("gallery.date.\(Int(day.timeIntervalSince1970))")
                                 Spacer()
                                 if selection.active {
-                                    let allSelected = section.entries.allSatisfy { selection.values[$0.id] != nil }
+                                    let allSelected = entries.allSatisfy { selection.values[$0.id] != nil }
                                     Button(allSelected ? "取消全选" : "全选") {
                                         Task { await selectScope(day: day, deselect: allSelected) }
                                     }.disabled(busy)
@@ -446,7 +449,13 @@ struct LocalGalleryScreen: View {
         let generation = selection.generation
         let identity = coordinator.profile
         let query = LocalGalleryQuery(profile: identity, album: album, kind: kind, unbacked: unbacked)
-        let ids = day == nil ? directory.entries.map(\.id) : directory.sections.first { $0.id == day }?.entries.map(\.id) ?? []
+        let directory = self.directory
+        let ids: [String]
+        if let day {
+            ids = directory.sections.first { $0.id == day }.map { directory.entries(in: $0).map(\.id) } ?? []
+        } else {
+            ids = directory.entries.map(\.id)
+        }
         if deselect { for id in ids { selection.values.removeValue(forKey: id) }; return }
         busy = true
         let load = loadGeneration
