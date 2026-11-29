@@ -132,8 +132,9 @@ final class TransferStore: @unchecked Sendable {
                 count >= 0, complete >= 0, complete <= count else {
                 throw ClientFailure.message("本地传输批次结构无效")
             }
+            let batchItems = try (cancelled ? [] : items(id))
             return TransferBatch(id: id, count: count, complete: complete,
-                cancelled: cancelled, items: try items(id))
+                cancelled: cancelled, items: batchItems)
         }
     }
     func setItem(batch: String, item: String, state: String, error: String? = nil) throws {

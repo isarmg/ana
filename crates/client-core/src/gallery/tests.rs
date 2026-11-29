@@ -18,7 +18,14 @@ fn open(path: &Path) -> Client {
     .unwrap()
 }
 fn call(client: &Client, command: Value) -> Result<Value, ClientError> {
-    let request=serde_json::from_value(json!({"product":MOBILE_PRODUCT,"application_version":MOBILE_APPLICATION_VERSION,"revision":MOBILE_REVISION,"state_epoch":MOBILE_STATE_EPOCH,"command":{"op":"gallery","command":command}})).unwrap();
+    transfer(client, json!({"op":"gallery","command":command}))
+}
+fn transfer(client: &Client, command: Value) -> Result<Value, ClientError> {
+    let request = serde_json::from_value(json!({
+        "product": MOBILE_PRODUCT, "application_version": MOBILE_APPLICATION_VERSION,
+        "revision": MOBILE_REVISION, "state_epoch": MOBILE_STATE_EPOCH, "command": command,
+    }))
+    .unwrap();
     client.transfer(request)
 }
 fn asset(id: Uuid, favorite: bool) -> Value {
@@ -30,6 +37,54 @@ fn event(sequence: i64, id: Uuid) -> Value {
 fn sync_page(start: i64, end: i64, events: Vec<Value>, assets: Value) -> Value {
     json!({"op":"apply_sync_page","expected_sequence":start,
         "page":{"next_sequence":end,"has_more":false,"events":events,"assets":assets}})
+}
+
+#[test]
+fn identical_resource_declarations_keep_transfer_revision() {
+    let root = tempfile::tempdir().unwrap();
+    let client = open(&root.path().join("client.sqlite"));
+    let other_profile = open(&root.path().join("other.sqlite"));
+    let snapshot = |client: &Client, known_revision: Option<&str>| {
+        transfer(
+            client,
+            json!({"op":"presentation_snapshot_if_changed","known_revision":known_revision}),
+        )
+        .unwrap()
+    };
+    let declare = |originals| {
+        call(&client, json!({"op":"declare_resources","source_id":"local","modified_ms":1,"originals":originals})).unwrap();
+    };
+    let stored_originals = || {
+        client.lock_connection().unwrap().query_row(
+            "SELECT originals FROM source_resource_sets WHERE source_id='local' AND modified_ms=1",
+            params![],
+            |row| row.get::<_, u32>(0),
+        ).unwrap()
+    };
+    let origin = snapshot(&client, None);
+    let other = snapshot(&other_profile, None);
+
+    declare(1);
+    let inserted = snapshot(&client, origin["revision"].as_str());
+    assert_ne!(inserted["revision"], origin["revision"]);
+    assert!(inserted["snapshot"].is_object());
+    assert_eq!(stored_originals(), 1);
+
+    declare(1);
+    assert_eq!(
+        snapshot(&client, inserted["revision"].as_str()),
+        json!({"revision":inserted["revision"]})
+    );
+
+    declare(2);
+    let updated = snapshot(&client, inserted["revision"].as_str());
+    assert_ne!(updated["revision"], inserted["revision"]);
+    assert!(updated["snapshot"].is_object());
+    assert_eq!(stored_originals(), 2);
+    assert_eq!(
+        snapshot(&other_profile, other["revision"].as_str()),
+        json!({"revision":other["revision"]})
+    );
 }
 
 #[test]

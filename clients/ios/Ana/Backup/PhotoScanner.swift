@@ -39,23 +39,29 @@ struct PhotoScanner {
 
     func scan(store: TransferStore, selectedAlbumIds: Set<String>, includePhotos: Bool, includeVideos: Bool,
         drain: () async throws -> Void) async throws -> PhotoScanResult {
-        let available = albums()
-        let selected = selectedAlbumIds
+        guard !selectedAlbumIds.isEmpty else { return PhotoScanResult(queued: 0, albums: [:]) }
+        let collections = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: Array(selectedAlbumIds), options: nil)
         var assetsById: [String: PHAsset] = [:]
         var membership: [String: (name: String, assetIds: Set<String>)] = [:]
-        for album in available where selected.contains(album.id) {
-            let collections = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [album.id], options: nil)
-            guard let collection = collections.firstObject else { continue }
+        for collectionIndex in 0..<collections.count {
+            try Task.checkCancellation()
+            let collection = collections.object(at: collectionIndex)
+            let isUserLibrary = collection.assetCollectionType == .smartAlbum &&
+                collection.assetCollectionSubtype == .smartAlbumUserLibrary
+            guard collection.assetCollectionType == .album || isUserLibrary else { continue }
             let assets = PHAsset.fetchAssets(in: collection, options: nil)
             var ids = Set<String>()
-            assets.enumerateObjects { asset, _, _ in
-                if asset.mediaType != .image && asset.mediaType != .video { return }
+            for assetIndex in 0..<assets.count {
+                try Task.checkCancellation()
+                let asset = assets.object(at: assetIndex)
+                guard asset.mediaType == .image || asset.mediaType == .video else { continue }
                 ids.insert(asset.localIdentifier)
-                if asset.mediaType == .image && !includePhotos { return }
-                if asset.mediaType == .video && !includeVideos { return }
+                if asset.mediaType == .image && !includePhotos { continue }
+                if asset.mediaType == .video && !includeVideos { continue }
                 assetsById[asset.localIdentifier] = asset
             }
-            membership[album.id] = (album.name, ids)
+            let fallbackName = isUserLibrary ? "所有照片" : "未命名相册"
+            membership[collection.localIdentifier] = (collection.localizedTitle ?? fallbackName, ids)
         }
         let ordered = assetsById.values.sorted {
             ($0.creationDate ?? .distantPast) < ($1.creationDate ?? .distantPast)

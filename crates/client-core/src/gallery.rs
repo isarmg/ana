@@ -255,7 +255,13 @@ impl Client {
         let value=match command {
             GalleryCommand::DeclareResources {source_id,modified_ms,originals}=>{
                 if originals==0{return Err(ClientError::InvalidContract("empty resource set".into()));}
-                tx.execute("INSERT INTO source_resource_sets(source_id,modified_ms,originals) VALUES (?1,?2,?3) ON CONFLICT(source_id,modified_ms) DO UPDATE SET originals=excluded.originals",params![source_id,modified_ms,originals])?;Value::Null
+                tx.execute(
+                    "INSERT INTO source_resource_sets(source_id,modified_ms,originals) VALUES (?1,?2,?3)
+                     ON CONFLICT(source_id,modified_ms) DO UPDATE SET originals=excluded.originals
+                     WHERE source_resource_sets.originals<>excluded.originals",
+                    params![source_id,modified_ms,originals],
+                )?;
+                Value::Null
             }
             GalleryCommand::BeginCatalog {}=>{
                 // A prior scan may have stopped between pages. Keep its previously
