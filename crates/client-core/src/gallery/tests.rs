@@ -329,8 +329,14 @@ fn no_events_preserves_cached_pages_and_catalog_never_assumes_a_backup() {
     call(&c, json!({"op":"begin_catalog"})).unwrap();
     call(&c,json!({"op":"catalog","items":[{"source_id":"local","name":"photo","media_kind":"photo","album_id":"album","created_ms":2,"modified_ms":1,"size":8,"descriptor":"{}"}]})).unwrap();
     call(&c, json!({"op":"finish_catalog"})).unwrap();
-    let page=call(&c,json!({"op":"local_page","album":"album","media_kind":"photo","unbacked":true,"offset":0,"limit":100})).unwrap();
-    assert_eq!(page[0]["backup_state"], "unknown");
+    let unbacked = directory(&c, Some("album"), Some("photo"), true);
+    assert_eq!(unbacked[0]["source_id"], "local");
+    let details = call(
+        &c,
+        json!({"op":"local_items","source_ids":[unbacked[0]["source_id"]]}),
+    )
+    .unwrap();
+    assert_eq!(details[0]["backup_state"], "unknown");
     call(
         &c,
         json!({"op":"exclude","source_id":"local","excluded":true}),
@@ -341,9 +347,15 @@ fn no_events_preserves_cached_pages_and_catalog_never_assumes_a_backup() {
         true
     );
     call(&c, json!({"op":"begin_catalog"})).unwrap();
-    assert_eq!(call(&c,json!({"op":"local_page","album":null,"media_kind":null,"unbacked":false,"offset":0,"limit":100})).unwrap().as_array().unwrap().len(),1);
+    assert_eq!(
+        directory(&c, None, None, false).as_array().unwrap().len(),
+        1
+    );
     call(&c, json!({"op":"finish_catalog"})).unwrap();
-    assert!(call(&c,json!({"op":"local_page","album":null,"media_kind":null,"unbacked":false,"offset":0,"limit":100})).unwrap().as_array().unwrap().is_empty());
+    assert!(directory(&c, None, None, false)
+        .as_array()
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -352,9 +364,7 @@ fn interrupted_catalog_scan_keeps_previous_page_until_finish() {
     let path = root.path().join("client.sqlite");
     let old = json!({"source_id":"old","name":"old","media_kind":"photo","album_id":"a","created_ms":1,"modified_ms":1,"size":8,"descriptor":"{}"});
     let new = json!({"source_id":"new","name":"new","media_kind":"photo","album_id":"a","created_ms":2,"modified_ms":2,"size":9,"descriptor":"{}"});
-    let page = |client: &Client| {
-        call(client,json!({"op":"local_page","album":null,"media_kind":null,"unbacked":false,"offset":0,"limit":100})).unwrap()
-    };
+    let page = |client: &Client| directory(client, None, None, false);
     let c = open(&path);
     call(&c, json!({"op":"begin_catalog"})).unwrap();
     call(&c, json!({"op":"catalog","items":[old]})).unwrap();
@@ -381,10 +391,25 @@ fn local_asset(index: usize) -> Value {
         "album_id":if index.is_multiple_of(2) { "a" } else { "b" },
         "created_ms":index as i64,"modified_ms":index as i64,"size":8,"descriptor":"{}"})
 }
+fn ordered_index(c: &Client, mut filters: Value) -> Result<Value, ClientError> {
+    filters["op"] = json!("local_index_page");
+    let mut page = call(c, filters)?;
+    assert!(
+        page.get("next").is_none(),
+        "this fixture should fit on one page"
+    );
+    let mut rows = page["rows"].take();
+    // Stable sorting keeps the source-ID order SQLite supplied for timestamp ties.
+    rows.as_array_mut()
+        .unwrap()
+        .sort_by_key(|row| std::cmp::Reverse(row["created_ms"].as_i64().unwrap()));
+    Ok(rows)
+}
+
 fn directory(c: &Client, album: Option<&str>, kind: Option<&str>, unbacked: bool) -> Value {
-    call(
+    ordered_index(
         c,
-        json!({"op":"local_index","album":album,"media_kind":kind,"unbacked":unbacked}),
+        json!({"album":album,"media_kind":kind,"unbacked":unbacked}),
     )
     .unwrap()
 }
@@ -430,10 +455,9 @@ fn selected_sources_keep_gallery_filters_and_index_order() {
         "media-000030",
     ];
     let selected = |unbacked| {
-        call(
+        ordered_index(
             &c,
-            json!({"op":"local_index","album":"a","media_kind":"video",
-        "unbacked":unbacked,"source_ids":ids}),
+            json!({"album":"a","media_kind":"video","unbacked":unbacked,"source_ids":ids}),
         )
         .unwrap()
     };
@@ -446,22 +470,21 @@ fn selected_sources_keep_gallery_filters_and_index_order() {
     assert_eq!(matching[2]["source_id"], "media-000006");
     assert_eq!(selected(true), json!([matching[0], matching[2]]));
     assert_eq!(
-        call(
+        ordered_index(
             &c,
-            json!({"op":"local_index","album":"a","media_kind":"video",
-        "unbacked":false,"source_ids":null})
+            json!({"album":"a","media_kind":"video","unbacked":false,"source_ids":null}),
         )
         .unwrap(),
         all
     );
 
-    let query = format!("EXPLAIN QUERY PLAN {}", LOCAL_QUERIES.index_by_source);
+    let query = format!("EXPLAIN QUERY PLAN {}", LOCAL_QUERIES.index_paging.selected);
     let mut connection = c.lock_connection().unwrap();
     let mut statement = connection
         .prepare(sqlx::AssertSqlSafe(query.as_str()))
         .unwrap();
     let plan = statement
-        .query_map(params!["a", "video", true, "[]"], |row| {
+        .query_map(params!["a", "video", true, "[]", 17], |row| {
             row.get::<_, String>(3)
         })
         .unwrap()
@@ -486,12 +509,7 @@ fn source_selection_is_optional_empty_and_bounded_by_count_and_bytes() {
         json!({"op":"patch_catalog","items":[photo],"removed_source_ids":[]}),
     )
     .unwrap();
-    let selected = |ids: Value| {
-        call(
-            &c,
-            json!({"op":"local_index","unbacked":false,"source_ids":ids}),
-        )
-    };
+    let selected = |ids: Value| ordered_index(&c, json!({"unbacked":false,"source_ids":ids}));
     let old = directory(&c, None, None, false);
     assert_eq!(old.as_array().unwrap().len(), 1);
     assert_eq!(selected(json!([])).unwrap(), json!([]));
@@ -666,7 +684,7 @@ fn identical_visible_patches_keep_revision_but_changes_are_visible_on_both_handl
 }
 
 #[test]
-fn local_gallery_pages_filter_before_paging_and_keep_equal_date_ties_stable() {
+fn directory_filters_and_keeps_equal_date_ties_stable() {
     let root = tempfile::tempdir().unwrap();
     let c = open(&root.path().join("client.sqlite"));
     call(&c, json!({"op":"begin_catalog"})).unwrap();
@@ -675,8 +693,7 @@ fn local_gallery_pages_filter_before_paging_and_keep_equal_date_ties_stable() {
             .rev()
             .map(|index| {
                 let mut row = local_asset(index);
-                // Large same-time groups cross page boundaries. IDs break ties,
-                // independent of scanner insertion order on either platform.
+                // Equal timestamps use source IDs to break ties, regardless of scan order.
                 row["created_ms"] = json!((index / 400) as i64 * 86_400_000);
                 row
             })
@@ -701,38 +718,23 @@ fn local_gallery_pages_filter_before_paging_and_keep_equal_date_ties_stable() {
                     .iter()
                     .map(|index| json!(format!("media-{index:06}")))
                     .collect();
+                let ids: Vec<_> = full
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["source_id"].clone())
+                    .collect();
                 assert_eq!(
-                    full.as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|row| row["source_id"].clone())
-                        .collect::<Vec<_>>(),
-                    expected
-                );
-                let mut paged = Vec::new();
-                loop {
-                    let response = call(
-                        &c,
-                        json!({"op":"local_page", "album":album,
-                        "media_kind":kind, "unbacked":unbacked,
-                        "offset":paged.len(), "limit":151}),
-                    )
-                    .unwrap();
-                    let rows = response.as_array().unwrap();
-                    paged.extend(rows.iter().take(150).map(|row| row["source_id"].clone()));
-                    if rows.len() <= 150 {
-                        break;
-                    }
-                    assert!(paged.len() < expected.len());
-                }
-                assert_eq!(
-                    paged, expected,
+                    ids, expected,
                     "album={album:?}, kind={kind:?}, unbacked={unbacked}"
                 );
-                let mut ids: Vec<_> = paged.iter().map(|id| id.as_str().unwrap()).collect();
-                ids.sort_unstable();
-                ids.dedup();
-                assert_eq!(ids.len(), paged.len());
+                assert_eq!(
+                    ids.iter()
+                        .map(|id| id.as_str().unwrap())
+                        .collect::<BTreeSet<_>>()
+                        .len(),
+                    ids.len()
+                );
             }
         }
     }

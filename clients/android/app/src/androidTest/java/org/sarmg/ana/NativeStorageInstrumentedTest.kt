@@ -43,45 +43,6 @@ class NativeStorageInstrumentedTest {
         MobileContractV1.putIdentity(JSONObject()).put("part_size", 16).toString(),
     )
 
-    @Test fun galleryPaginationPreservesRowsAcrossPageBoundariesAndRefresh() {
-        val handle = open(storage())
-        try {
-            for (total in listOf(149, 150, 151, 300, 301, 453)) {
-                catalog(handle, total)
-                val ids = mutableListOf<String>()
-                do {
-                    val page = LocalCatalog.window(handle, null, null, false, offset = ids.size)
-                    ids += page.rows.map { it.getString("source_id") }
-                    if (!page.hasMore) break
-                    assertEquals(150, page.rows.size)
-                    assertTrue(ids.size < total)
-                } while (true)
-                val expected = (0 until total).reversed().map { "media-$it" }
-                assertEquals(expected, ids)
-                assertEquals(total, ids.toSet().size)
-                val refreshed = LocalCatalog.window(handle, null, null, false, count = total)
-                assertEquals(expected, refreshed.rows.map { it.getString("source_id") })
-                assertFalse(refreshed.hasMore)
-            }
-        } finally { NativeBridgeV1.close(handle) }
-    }
-
-    @Test fun galleryPaginationFiltersAlbumsAndVideosBeforeOffset() {
-        val handle = open(storage())
-        try {
-            catalog(handle, 1003)
-            val ids = mutableListOf<String>()
-            do {
-                val page = LocalCatalog.window(handle, "a", "video", true, offset = ids.size)
-                assertTrue(page.rows.all { it.getString("media_kind") == "video" })
-                ids += page.rows.map { it.getString("source_id") }
-                if (!page.hasMore) break
-            } while (true)
-            assertEquals((0 until 1003).reversed().filter { it % 6 == 0 }.map { "media-$it" }, ids)
-            assertEquals(ids.size, ids.toSet().size)
-        } finally { NativeBridgeV1.close(handle) }
-    }
-
     @Test fun gallerySourceIdsCrossPageBoundariesAndKeepCommittedVisibility() {
         val handle = open(storage())
         fun item(source: String, kind: String) = JSONObject().put("source_id", source).put("name", "fixture")
@@ -114,21 +75,48 @@ class NativeStorageInstrumentedTest {
         } finally { NativeBridgeV1.close(handle) }
     }
 
-    @Test fun completeGalleryDirectoryAndVisibleDetailsHaveNo150ItemLimit() = runBlocking {
-        val handle = open(storage())
+    @Test fun galleryDirectoryCrossesNativePageBoundaryAndRefreshesFilteredDetails() = runBlocking {
+        val paths = storage()
+        val handle = open(paths)
         try {
-            catalog(handle, 10_003)
+            val total = 16_003
+            catalog(handle, total)
+            val expected = (0 until total).reversed().map { "media-$it" }
             val directory = checkNotNull(LocalCatalog.directory(handle, null, null, false))
-            assertEquals(10_003, directory.entries.size)
-            assertEquals("media-10002", directory.entries.first().id)
-            assertEquals("media-0", directory.entries.last().id)
-            assertEquals(10_002, directory.positions["media-0"])
+            assertEquals(expected, directory.entries.map { it.id })
+            assertEquals(total - 1, directory.positions["media-0"])
             assertEquals(directory.entries, directory.days.values.flatten())
-            val details = LocalCatalog.items(handle, listOf("media-10002", "media-150", "media-0", "missing"))
-            assertEquals(setOf("media-10002", "media-150", "media-0"), details.map { it.getString("source_id") }.toSet())
+            val visibleIds = listOf("media-16002", "media-16000", "media-0")
+            val details = LocalCatalog.items(handle, visibleIds + "missing")
+            assertEquals(visibleIds, details.map { it.getString("source_id") })
             assertTrue(details.all { it.getString("backup_state") == "unknown" })
+
+            val backed = "media-6"
+            val source = File(root, "gallery-fixture.mp4").apply { writeText("fixture"); Os.chmod(path, 0x180) }
+            TransferStore.command(handle, "bind", JSONObject().put("server", "https://backup.example.com")
+                .put("account_id", UUID.randomUUID().toString()).put("device_id", UUID.randomUUID().toString()))
+            TransferStore.gallery(handle, "declare_resources", JSONObject().put("source_id", backed)
+                .put("modified_ms", 6_000).put("originals", 1))
+            MediaScanner(context).enqueue(handle, backed, "original", "video", "primary", source, source.name,
+                "video/mp4", 6_000, 6_000, JSONObject(), false)
+            val job = MobileContractV1.requireEnvelope(NativeBridgeV1.next(handle, paths.staging.path)).getJSONObject("value")
+            val receipt = JSONObject(job.getJSONObject("request").toString())
+                .put("asset_id", UUID.randomUUID().toString()).put("resource_id", UUID.randomUUID().toString())
+            TransferStore.receipt(handle, job, receipt)
+            assertEquals("complete", LocalCatalog.items(handle, listOf(backed)).single().getString("backup_state"))
+
+            val expectedVideos = (0 until total).reversed().filter { it % 6 == 0 }.map { "media-$it" }
+            val allVideos = checkNotNull(LocalCatalog.directory(handle, "a", "video", false))
+            assertEquals(expectedVideos, allVideos.entries.map { it.id })
             val videos = checkNotNull(LocalCatalog.directory(handle, "a", "video", true))
-            assertEquals((0 until 10_003).reversed().filter { it % 6 == 0 }.map { "media-$it" }, videos.entries.map { it.id })
+            assertTrue(videos.entries.all { it.kind == "video" })
+            assertEquals(expectedVideos - backed, videos.entries.map { it.id })
+
+            TransferStore.gallery(handle, "patch_catalog", JSONObject().put("items", JSONArray())
+                .put("removed_source_ids", JSONArray().put("media-0")))
+            val refreshed = checkNotNull(LocalCatalog.directory(handle, null, null, false))
+            assertEquals(expected.dropLast(1), refreshed.entries.map { it.id })
+            assertTrue(LocalCatalog.items(handle, listOf("media-0")).isEmpty())
         } finally { NativeBridgeV1.close(handle) }
     }
 

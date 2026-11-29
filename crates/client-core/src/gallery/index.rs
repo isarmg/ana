@@ -8,8 +8,8 @@ use crate::{
 };
 use serde_json::{json, Map, Value};
 
-pub(super) const FIELDS: &str = "c.source_id,c.name,c.media_kind,c.created_ms,c.modified_ms";
-pub(super) const SELECTED: &str = "AND c.source_id IN (SELECT value FROM json_each(?4))";
+const FIELDS: &str = "c.source_id,c.name,c.media_kind,c.created_ms,c.modified_ms";
+const SELECTED: &str = "AND c.source_id IN (SELECT value FROM json_each(?4))";
 
 const MAX_PAGE_ROWS: usize = 16_000;
 // Allow space for the native envelope, first-page revision, and optional cursor.
@@ -19,7 +19,7 @@ const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024 - 256;
 const MAX_SINGLE_ROW_BYTES: usize = 16 * 1024 * 1024 - 192;
 const MAX_REVISION_BYTES: usize = 128;
 
-pub(super) fn row(row: &Row) -> Result<Value, sqlx::Error> {
+fn row(row: &Row) -> Result<Value, sqlx::Error> {
     Ok(json!({
         "source_id": row.get::<_, String>(0)?,
         "name": row.get::<_, String>(1)?,
@@ -32,7 +32,7 @@ pub(super) fn row(row: &Row) -> Result<Value, sqlx::Error> {
 pub(super) struct Queries {
     all: String,
     pub(super) all_after: String,
-    selected: String,
+    pub(super) selected: String,
     selected_after: String,
 }
 

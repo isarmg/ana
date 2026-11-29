@@ -28,19 +28,6 @@ pub enum GalleryCommand {
     Catalog {
         items: Vec<LocalAsset>,
     },
-    LocalPage {
-        album: Option<String>,
-        media_kind: Option<String>,
-        unbacked: bool,
-        offset: u32,
-        limit: u32,
-    },
-    LocalIndex {
-        album: Option<String>,
-        media_kind: Option<String>,
-        unbacked: bool,
-        source_ids: Option<Vec<String>>,
-    },
     LocalIndexPage {
         album: Option<String>,
         media_kind: Option<String>,
@@ -213,9 +200,6 @@ fn save_local_assets(
 // The lightweight directory and visible-item details share the same backup filter.
 // Keep correlated receipt checks out of an ordinary, unfiltered directory read.
 struct LocalQuery {
-    page: String,
-    index: String,
-    index_by_source: String,
     index_paging: index::Queries,
     items: String,
 }
@@ -240,16 +224,8 @@ impl LocalQuery {
             r#"c.available IN (1,3) AND (?1 IS NULL OR c.album_id=?1) AND (?2 IS NULL OR c.media_kind=?2)
                     AND (NOT ?3 OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0 AND bi.state='blocked') OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0 AND bi.state='pending') OR NOT EXISTS(SELECT 1 FROM source_resource_sets s WHERE s.source_id=c.source_id AND s.modified_ms=c.modified_ms AND s.originals=(SELECT COUNT(*) FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job} AND j.role!='thumbnail' AND j.state='complete') AND NOT EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state!='complete')) OR EXISTS(SELECT 1 FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job} AND EXISTS(SELECT 1 FROM gallery_state WHERE snapshot_complete=1) AND NOT EXISTS(SELECT 1 FROM gallery_assets g,json_each(g.summary,'$.resources') gr WHERE g.asset_id=r.asset_id AND json_extract(gr.value,'$.resource_id')=r.resource_id)))"#
         );
-        let index = format!(
-            "SELECT {} FROM local_catalog c WHERE {filter}",
-            index::FIELDS
-        );
         let order = "ORDER BY c.created_ms DESC,c.source_id";
         Self {
-            page: format!("{detail_select} WHERE {filter} {order} LIMIT ?4 OFFSET ?5"),
-            index: format!("{index} {order}"),
-            // A separate statement lets SQLite seek the source_id index for album members.
-            index_by_source: format!("{index} {} {order}", index::SELECTED),
             index_paging: index::Queries::new(&filter),
             items: format!("{detail_select} WHERE c.available IN (1,3) AND c.source_id IN (SELECT value FROM json_each(?1)) {order}"),
         }
@@ -369,43 +345,6 @@ impl Client {
         // These reads each get a consistent SQLite statement snapshot without
         // a separate transaction. Cached page reads use two statements below.
         let command = match command {
-            GalleryCommand::LocalPage {
-                album,
-                media_kind,
-                unbacked,
-                offset,
-                limit,
-            } => {
-                let mut q = connection.prepare(sqlx::AssertSqlSafe(LOCAL_QUERIES.page.as_str()))?;
-                let rows = q
-                    .query_map(
-                        params![album, media_kind, unbacked, limit.clamp(1, 1000), offset],
-                        local_row,
-                    )?
-                    .collect::<Result<Vec<_>, _>>()?;
-                return Ok(Value::Array(rows));
-            }
-            GalleryCommand::LocalIndex {
-                album,
-                media_kind,
-                unbacked,
-                source_ids,
-            } => {
-                let (sql, arguments) = if let Some(ids) = source_ids {
-                    validate_source_lookup(&ids)?;
-                    (
-                        &LOCAL_QUERIES.index_by_source,
-                        params![album, media_kind, unbacked, serde_json::to_string(&ids)?],
-                    )
-                } else {
-                    (&LOCAL_QUERIES.index, params![album, media_kind, unbacked])
-                };
-                let mut q = connection.prepare(sqlx::AssertSqlSafe(sql.as_str()))?;
-                let rows = q
-                    .query_map(arguments, index::row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                return Ok(Value::Array(rows));
-            }
             GalleryCommand::LocalIndexPage {
                 album,
                 media_kind,
@@ -472,9 +411,7 @@ impl Client {
         };
         let mut tx = connection.transaction()?;
         let value = match command {
-            GalleryCommand::LocalPage { .. }
-            | GalleryCommand::LocalIndex { .. }
-            | GalleryCommand::LocalIndexPage { .. }
+            GalleryCommand::LocalIndexPage { .. }
             | GalleryCommand::LocalItems { .. }
             | GalleryCommand::LocalAvailableIds { .. }
             | GalleryCommand::IsExcluded { .. }

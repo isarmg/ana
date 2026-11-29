@@ -72,6 +72,19 @@ int main(int argc, char **argv) {
     const char retired[] = "{\"product\":\"ana\",\"application_version\":\"1.0.0\",\"revision\":1,\"state_epoch\":\"ana-mobile-v1\",\"command\":{\"op\":\"alias\",\"alias\":\"removed\",\"source_id\":\"removed\"}}";
     assert(ana_transfer_v1(first, (const uint8_t *)retired, sizeof(retired)-1, &out) == XCSC_FFI_INVALID_ARGUMENT);
     release(&out);
+    const char *retired_gallery[] = {
+        "{\"op\":\"local_page\",\"unbacked\":false,\"offset\":0,\"limit\":150}",
+        "{\"op\":\"local_index\",\"unbacked\":false}",
+    };
+    for (size_t i = 0; i < sizeof(retired_gallery) / sizeof(retired_gallery[0]); i++) {
+        char payload[512];
+        int nr = snprintf(payload, sizeof(payload),
+            "{\"product\":\"ana\",\"application_version\":\"1.0.0\",\"revision\":1,\"state_epoch\":\"ana-mobile-v1\","
+            "\"command\":{\"op\":\"gallery\",\"command\":%s}}", retired_gallery[i]);
+        assert(nr > 0 && (size_t)nr < sizeof(payload));
+        assert(ana_transfer_v1(first, (const uint8_t *)payload, (size_t)nr, &out) == XCSC_FFI_INVALID_ARGUMENT);
+        release(&out);
+    }
     assert(ana_transfer_v1(first, NULL, 1, &out) == XCSC_FFI_INVALID_ARGUMENT);
     release(&out);
     const char bind[] = "{\"product\":\"ana\",\"application_version\":\"1.0.0\",\"revision\":1,\"state_epoch\":\"ana-mobile-v1\",\"command\":{\"op\":\"bind\",\"server\":\"https://backup.example.com\",\"account_id\":\"00000000-0000-4000-8000-000000000001\",\"device_id\":\"00000000-0000-4000-8000-000000000002\"}}";

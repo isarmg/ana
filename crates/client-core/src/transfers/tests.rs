@@ -826,31 +826,26 @@ fn resource_size_distinguishes_same_timestamp_replacements() {
         gallery(json!({"op":"finish_catalog"}));
     };
     gallery(json!({"op":"declare_resources","source_id":"asset","modified_ms":1,"originals":1}));
-    let page = |unbacked| {
-        let rows = gallery(json!({"op":"local_page","album":null,"media_kind":null,
-            "unbacked":unbacked,"offset":0,"limit":100}));
-        let index =
-            gallery(json!({"op":"local_index","album":null,"media_kind":null,"unbacked":unbacked}));
-        let ids = |value: &Value| {
-            value
-                .as_array()
+    let details = |unbacked| {
+        let index = gallery(json!({"op":"local_index_page","unbacked":unbacked}));
+        let ids = |rows: &Value| {
+            rows.as_array()
                 .unwrap()
                 .iter()
                 .map(|row| row["source_id"].clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(&index), ids(&rows));
-        assert_eq!(
-            gallery(json!({"op":"local_items","source_ids":ids(&index)})),
-            rows
-        );
+        let selected = ids(&index["rows"]);
+        let rows = gallery(json!({"op":"local_items","source_ids":selected}));
+        assert_eq!(ids(&rows), selected);
         rows
     };
     catalog(8);
-    assert_eq!(page(false)[0]["backup_state"], "complete");
+    assert_eq!(details(false)[0]["backup_state"], "complete");
+    assert_eq!(details(true), json!([]));
     catalog(9);
-    assert_eq!(page(false)[0]["backup_state"], "unknown");
-    assert_eq!(page(true).as_array().unwrap().len(), 1);
+    assert_eq!(details(false)[0]["backup_state"], "unknown");
+    assert_eq!(details(true)[0]["source_id"], "asset");
 
     let mut old_thumbnail = resource(&old_source, None);
     old_thumbnail.source_resource_id = "thumbnail".into();
@@ -860,7 +855,7 @@ fn resource_size_distinguishes_same_timestamp_replacements() {
     client
         .mark_failed(&old_thumbnail_id, "old thumbnail", false)
         .unwrap();
-    assert_eq!(page(false)[0]["backup_state"], "unknown");
+    assert_eq!(details(false)[0]["backup_state"], "unknown");
     let mut new_thumbnail = resource(&new_source, None);
     new_thumbnail.source_resource_id = "thumbnail".into();
     new_thumbnail.role = "thumbnail".into();
@@ -870,7 +865,7 @@ fn resource_size_distinguishes_same_timestamp_replacements() {
     client
         .mark_failed(&new_thumbnail_id, "current thumbnail", false)
         .unwrap();
-    assert_eq!(page(false)[0]["backup_state"], "failed");
+    assert_eq!(details(false)[0]["backup_state"], "failed");
 
     let selection = batch(&client);
     let link = |size| {
@@ -1446,26 +1441,15 @@ fn declared_multiresource_completeness_and_manual_override_are_precise() {
         .unwrap()
         .unwrap();
     client.transfer(request(json!({"op":"receipt","job_id":id,"asset_id":Uuid::new_v4(),"resource_id":Uuid::new_v4(),"content_blake3":job.request.content_blake3}))).unwrap();
-    let page = || {
-        let rows = gallery(
-            json!({"op":"local_page","album":null,"media_kind":null,"unbacked":false,"offset":0,"limit":100}),
-        );
-        assert_eq!(
-            gallery(json!({"op":"local_items","source_ids":["asset"]})),
-            rows
-        );
-        let filtered = gallery(
-            json!({"op":"local_page","album":null,"media_kind":null,"unbacked":true,"offset":0,"limit":100}),
-        );
-        let index =
-            gallery(json!({"op":"local_index","album":null,"media_kind":null,"unbacked":true}));
-        assert_eq!(
-            index.as_array().unwrap().len(),
-            filtered.as_array().unwrap().len()
-        );
-        rows
+    let details = || gallery(json!({"op":"local_items","source_ids":["asset"]}));
+    let unbacked = || gallery(json!({"op":"local_index_page","unbacked":true}))["rows"].take();
+    let assert_unbacked_asset = || {
+        let rows = unbacked();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["source_id"], "asset");
     };
-    assert_eq!(page()[0]["backup_state"], "queued");
+    assert_eq!(details()[0]["backup_state"], "queued");
+    assert_unbacked_asset();
     let mut motion = input;
     motion.source_resource_id = "motion".into();
     motion.role = "resource-9".into();
@@ -1473,7 +1457,8 @@ fn declared_multiresource_completeness_and_manual_override_are_precise() {
     client
         .mark_failed(&motion_id, "resource missing", false)
         .unwrap();
-    assert_eq!(page()[0]["backup_state"], "failed");
+    assert_eq!(details()[0]["backup_state"], "failed");
+    assert_unbacked_asset();
     client
         .transfer(request(json!({"op":"retry_batch","batch_id":b})))
         .unwrap();
@@ -1483,18 +1468,17 @@ fn declared_multiresource_completeness_and_manual_override_are_precise() {
         .unwrap();
     client.transfer(request(json!({"op":"receipt","job_id":motion_id,"asset_id":Uuid::new_v4(),"resource_id":Uuid::new_v4(),"content_blake3":motion.request.content_blake3}))).unwrap();
     client.transfer(request(json!({"op":"set_item","batch_id":b,"item_id":"selected","state":"queued","error":null}))).unwrap();
-    assert_eq!(page()[0]["backup_state"], "complete");
+    assert_eq!(details()[0]["backup_state"], "complete");
+    assert_eq!(unbacked(), json!([]));
     client.transfer(request(json!({"op":"set_item","batch_id":b,"item_id":"selected","state":"blocked","error":"thumbnail export failed"}))).unwrap();
-    assert_eq!(page()[0]["backup_state"], "original_complete");
+    assert_eq!(details()[0]["backup_state"], "original_complete");
+    assert_unbacked_asset();
     client.transfer(request(json!({"op":"set_item","batch_id":b,"item_id":"selected","state":"queued","error":null}))).unwrap();
 
     gallery(json!({"op":"begin_snapshot","sequence":0}));
     gallery(json!({"op":"snapshot_page","cursor":null,"items":[],"next_cursor":null}));
-    assert_eq!(page()[0]["backup_state"], "unknown");
-    let unknown = gallery(
-        json!({"op":"local_page","album":null,"media_kind":null,"unbacked":true,"offset":0,"limit":100}),
-    );
-    assert_eq!(unknown.as_array().unwrap().len(), 1);
+    assert_eq!(details()[0]["backup_state"], "unknown");
+    assert_unbacked_asset();
 }
 
 #[test]

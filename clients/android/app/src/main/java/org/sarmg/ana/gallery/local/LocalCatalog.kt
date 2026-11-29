@@ -11,7 +11,6 @@ import org.json.JSONObject
 import java.util.UUID
 
 internal object LocalCatalog {
-    const val PAGE_SIZE = 150
     private const val AVAILABLE_IDS_PAGE_SIZE = 1000
     private val collections = listOf(
         MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "photo",
@@ -20,7 +19,6 @@ internal object LocalCatalog {
     private val catalogColumns = arrayOf("_id", "_display_name", "_size", "date_modified", "date_added",
         "datetaken", "bucket_id", "bucket_display_name")
 
-    data class Page(val rows: List<JSONObject>, val hasMore: Boolean)
     fun hasAccess(context: Context): Boolean = MediaAccess.read(context).any
     fun hasFullAccess(context: Context): Boolean = MediaAccess.hasAccess(context, photos = true, videos = true, allowPartial = false)
     data class Scan(val albums: Map<String, String>, val sources: Set<String>, val changes: Set<String>? = null)
@@ -114,23 +112,6 @@ internal object LocalCatalog {
         }
     }
 
-    fun page(h: Long, album: String?, kind: String?, unbacked: Boolean, offset: Int = 0, limit: Int = PAGE_SIZE): List<JSONObject> {
-        val rows = TransferStore.gallery(h, "local_page", JSONObject().put("album", album ?: JSONObject.NULL).put("media_kind", kind ?: JSONObject.NULL)
-            .put("unbacked", unbacked).put("offset", offset).put("limit", limit)) as JSONArray
-        return (0 until rows.length()).map { rows.getJSONObject(it) }
-    }
-    fun window(h: Long, album: String?, kind: String?, unbacked: Boolean, offset: Int = 0, count: Int = PAGE_SIZE): Page {
-        require(offset >= 0 && count > 0)
-        val rows = mutableListOf<JSONObject>()
-        while (rows.size < count) {
-            val limit = minOf(PAGE_SIZE, count - rows.size)
-            // Look ahead without consuming the first row of the following page.
-            val fetched = page(h, album, kind, unbacked, offset + rows.size, limit + 1)
-            rows += fetched.take(limit)
-            if (fetched.size <= limit) return Page(rows, false)
-        }
-        return Page(rows, true)
-    }
     /** A retired database revision leaves the preceding directory intact. */
     suspend fun directory(h: Long, album: String?, kind: String?, unbacked: Boolean): LocalGalleryDirectory? {
         val operation = currentCoroutineContext()

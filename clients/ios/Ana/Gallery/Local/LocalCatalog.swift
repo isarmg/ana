@@ -40,16 +40,11 @@ struct LocalMedia: Identifiable {
         }
     }
 }
-struct LocalCatalogPage {
-    let rows: [LocalMedia]
-    let hasMore: Bool
-}
 
 enum LocalCatalog {
     enum IndexError: Error { case stale }
     private enum IndexContinuation { case pin, after(Int64), done }
 
-    static let pageSize = 150
     static func fetchOptions() -> PHFetchOptions {
         let options = PHFetchOptions()
         // iOS 27 fetches original names with the assets, without per-asset
@@ -241,29 +236,5 @@ enum LocalCatalog {
             }
             if !items.isEmpty { try store.gallery(["op": "patch_catalog", "items": items, "removed_source_ids": []]) }
         }
-    }
-    static func page(store: TransferStore, album: String?, kind: String?, unbacked: Bool, offset: Int,
-        limit: Int = pageSize) throws -> [LocalMedia] {
-        guard let raw = try store.gallery(["op": "local_page", "album": album as Any? ?? NSNull(),
-            "media_kind": kind as Any? ?? NSNull(), "unbacked": unbacked, "offset": offset, "limit": limit]) as? [[String: Any]] else {
-            throw CoordinatorFailure.message("本地图库分页数据无效，请重试")
-        }
-        return raw.compactMap(LocalMedia.init)
-    }
-
-    static func window(store: TransferStore, album: String?, kind: String?, unbacked: Bool,
-        offset: Int = 0, count: Int = pageSize) throws -> LocalCatalogPage {
-        var rows: [LocalMedia] = []
-        let capacity = max(1, count)
-        while rows.count < capacity {
-            try Task.checkCancellation()
-            let limit = min(pageSize, capacity - rows.count)
-            // One extra row determines whether another page actually exists.
-            let fetched = try page(store: store, album: album, kind: kind, unbacked: unbacked,
-                offset: offset + rows.count, limit: limit + 1)
-            rows.append(contentsOf: fetched.prefix(limit))
-            if fetched.count <= limit { return LocalCatalogPage(rows: rows, hasMore: false) }
-        }
-        return LocalCatalogPage(rows: rows, hasMore: true)
     }
 }

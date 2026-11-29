@@ -90,20 +90,27 @@ final class LocalGalleryTests: XCTestCase {
         }
     }
 
-    func testCompleteDirectoryAndVisibleDetailsHaveNo150ItemLimit() throws {
-        try withCatalog(count: 10_003) { store in
-            let directory = try LocalCatalog.index(store: store, kind: nil, unbacked: false)
-            XCTAssertEqual(directory.entries.count, 10_003)
-            XCTAssertEqual(directory.entries.first?.id, Self.id(10_002))
-            XCTAssertEqual(directory.entries.last?.id, Self.id(0))
-            XCTAssertEqual(directory.sections.flatMap(\.entries).map(\.id), directory.entries.map(\.id))
-            XCTAssertEqual(directory.positions[Self.id(0)], 10_002)
-            let rows = try LocalCatalog.items(store: store, ids: [Self.id(10_002), Self.id(150), Self.id(0), "missing"])
-            XCTAssertEqual(Set(rows.map(\.id)), Set([Self.id(10_002), Self.id(150), Self.id(0)]))
+    func testCompleteDirectoryAndVisibleDetailsAcrossNativePages() throws {
+        let count = 16_003
+        try withCatalog(count: count) { store in
+            let expected = (0..<count).reversed().map(Self.id)
+            var pages = 0
+            let directory = try LocalCatalog.index(store: store, kind: nil, unbacked: false) { store, command in
+                pages += 1
+                return try store.gallery(command)
+            }
+            XCTAssertEqual(pages, 2)
+            XCTAssertEqual(directory.entries.map(\.id), expected)
+            XCTAssertEqual(directory.sections.flatMap(\.entries).map(\.id), expected)
+            XCTAssertEqual(directory.positions[Self.id(0)], count - 1)
+            let detailIDs = [Self.id(count - 1), Self.id(15_999), Self.id(0)]
+            let rows = try LocalCatalog.items(store: store, ids: detailIDs + ["missing"])
+            XCTAssertEqual(Set(rows.map(\.id)), Set(detailIDs))
             XCTAssertTrue(rows.allSatisfy { $0.state == "unknown" })
-            let members = (0..<10_003).filter { $0.isMultiple(of: 2) }.map(Self.id)
+            let members = (0..<count).filter { $0.isMultiple(of: 2) }.map(Self.id)
             let videos = try LocalCatalog.index(store: store, kind: "video", unbacked: true, memberIDs: members)
-            XCTAssertEqual(videos.entries.map(\.id), (0..<10_003).reversed().filter { $0.isMultiple(of: 6) }.map(Self.id))
+            XCTAssertEqual(videos.entries.map(\.id), (0..<count).reversed().filter { $0.isMultiple(of: 6) }.map(Self.id))
+            XCTAssertTrue(videos.entries.allSatisfy { $0.kind == "video" })
         }
     }
 
@@ -125,8 +132,10 @@ final class LocalGalleryTests: XCTestCase {
             XCTAssertEqual(updated.entries.map(\.id), [1_500, 1_002, 3].map(Self.id))
             XCTAssertTrue(try LocalCatalog.index(store: store, kind: nil, unbacked: false, memberIDs: []).entries.isEmpty)
             // The legacy persisted Android-style album association is never rewritten by iOS filtering.
-            let stored = try LocalCatalog.page(store: store, album: "b", kind: "video", unbacked: false, offset: 0, limit: 2)
-            XCTAssertEqual(stored.map(\.id), [2_007, 2_001].map(Self.id))
+            let storedIDs = [2_007, 2_001].map(Self.id)
+            let stored = try XCTUnwrap(store.gallery(["op": "local_items", "source_ids": storedIDs]) as? [[String: Any]])
+            XCTAssertEqual(stored.compactMap { $0["source_id"] as? String }, storedIDs)
+            XCTAssertEqual(stored.compactMap { $0["album_id"] as? String }, ["b", "b"])
         }
     }
 
@@ -224,57 +233,6 @@ final class LocalGalleryTests: XCTestCase {
             XCTAssertEqual(try LocalCatalog.availableIDs(store: store, ids: requested), [retained])
             try store.gallery(["op": "finish_catalog"])
             XCTAssertEqual(try LocalCatalog.availableIDs(store: store, ids: requested), [retained, staged])
-        }
-    }
-
-    func testPageBoundariesDoNotLoseOrRepeatPhotosAndVideos() throws {
-        for total in [149, 150, 151, 300, 301, 453] {
-            try withCatalog(count: total) { store in
-                var ids: [String] = []
-                while true {
-                    let page = try LocalCatalog.window(store: store, album: nil, kind: nil,
-                        unbacked: false, offset: ids.count)
-                    ids += page.rows.map(\.id)
-                    if !page.hasMore { break }
-                    XCTAssertEqual(page.rows.count, 150)
-                    XCTAssertLessThan(ids.count, total)
-                }
-                XCTAssertEqual(ids, (0..<total).reversed().map(Self.id))
-                XCTAssertEqual(Set(ids).count, total)
-            }
-        }
-    }
-
-    func testRefreshRestoresTheLoadedWindowAndFindsTheRealEnd() throws {
-        try withCatalog(count: 453) { store in
-            let refreshed = try LocalCatalog.window(store: store, album: nil, kind: nil,
-                unbacked: false, count: 300)
-            XCTAssertEqual(refreshed.rows.count, 300)
-            XCTAssertTrue(refreshed.hasMore)
-            let remaining = try LocalCatalog.window(store: store, album: nil, kind: nil,
-                unbacked: false, offset: 300, count: 153)
-            XCTAssertEqual(remaining.rows.count, 153)
-            XCTAssertFalse(remaining.hasMore)
-            let all = try LocalCatalog.window(store: store, album: nil, kind: nil,
-                unbacked: false, count: 453)
-            XCTAssertEqual(all.rows.map(\.id), refreshed.rows.map(\.id) + remaining.rows.map(\.id))
-            XCTAssertFalse(all.hasMore)
-        }
-    }
-
-    func testPaginationAppliesAlbumAndVideoFiltersBeforeCountingPages() throws {
-        try withCatalog(count: 1003) { store in
-            var ids: [String] = []
-            while true {
-                let page = try LocalCatalog.window(store: store, album: "a", kind: "video",
-                    unbacked: true, offset: ids.count)
-                XCTAssertTrue(page.rows.allSatisfy { $0.kind == "video" })
-                ids += page.rows.map(\.id)
-                if !page.hasMore { break }
-            }
-            let expected = (0..<1003).reversed().filter { $0.isMultiple(of: 6) }.map(Self.id)
-            XCTAssertEqual(ids, expected)
-            XCTAssertEqual(Set(ids).count, expected.count)
         }
     }
 
