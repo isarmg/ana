@@ -130,6 +130,33 @@ final class LocalGalleryTests: XCTestCase {
         }
     }
 
+    func testAvailableIDsKeepOnlyVisibleCatalogRowsAcrossBatches() throws {
+        try withCatalog(count: 2_011) { store in
+            let removed = [Self.id(0), Self.id(1000), Self.id(2010)]
+            let excluded = Self.id(2)
+            let visible = Set((0..<2_011).map(Self.id)).subtracting(removed)
+            let selected = visible.union(removed).union(["missing"])
+            try store.gallery(["op": "patch_catalog", "items": [], "removed_source_ids": removed])
+            try store.gallery(["op": "exclude", "source_id": excluded, "excluded": true])
+
+            XCTAssertEqual(try LocalCatalog.availableIDs(store: store, ids: selected), visible)
+            XCTAssertTrue(try LocalCatalog.availableIDs(store: store, ids: []).isEmpty)
+
+            let retained = Self.id(1)
+            let staged = "staged"
+            let rows: [[String: Any]] = [retained, staged].map {
+                ["source_id": $0, "name": $0, "media_kind": "photo", "album_id": "a",
+                 "created_ms": 0, "modified_ms": 0, "size": 0, "descriptor": "{}"]
+            }
+            let requested: Set<String> = [retained, staged, removed[0]]
+            try store.gallery(["op": "begin_catalog"])
+            try store.gallery(["op": "catalog", "items": rows])
+            XCTAssertEqual(try LocalCatalog.availableIDs(store: store, ids: requested), [retained])
+            try store.gallery(["op": "finish_catalog"])
+            XCTAssertEqual(try LocalCatalog.availableIDs(store: store, ids: requested), [retained, staged])
+        }
+    }
+
     func testPageBoundariesDoNotLoseOrRepeatPhotosAndVideos() throws {
         for total in [149, 150, 151, 300, 301, 453] {
             try withCatalog(count: total) { store in

@@ -158,6 +158,20 @@ enum LocalCatalog {
         }
         return LocalGalleryDirectory(entries: selected)
     }
+    static func availableIDs(store: TransferStore, ids: Set<String>) throws -> Set<String> {
+        let requested = Array(ids)
+        let batchSize = 1000
+        var available = Set<String>()
+        for start in stride(from: 0, to: requested.count, by: batchSize) {
+            try Task.checkCancellation()
+            let batch = Array(requested[start..<min(start + batchSize, requested.count)])
+            guard let found = try store.gallery(["op": "local_available_ids", "source_ids": batch]) as? [String] else {
+                throw CoordinatorFailure.message("本地图库可用项目无效，请重试")
+            }
+            available.formUnion(found)
+        }
+        return available
+    }
     static func items(store: TransferStore, ids: [String]) throws -> [LocalMedia] {
         guard !ids.isEmpty else { return [] }
         guard ids.count <= 1000, let rows = try store.gallery(["op": "local_items", "source_ids": ids]) as? [[String: Any]] else {

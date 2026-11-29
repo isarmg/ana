@@ -1,5 +1,5 @@
 use crate::{
-    database::connection::{params, OptionalExtension, Row, Transaction},
+    database::connection::{params, Connection, OptionalExtension, Row, Transaction},
     Client, ClientError,
 };
 use ana_protocol::{AssetSummary, SyncPage};
@@ -9,6 +9,9 @@ use std::{collections::BTreeSet, sync::LazyLock};
 
 const MAX_LOOKUP_IDS: usize = 1000;
 const MAX_SOURCE_ID_BYTES: usize = 4096;
+const SOURCE_IDS_PAGE_BYTES: usize = 8 * 1024 * 1024;
+// Reserve room for the array and the native JSON envelope.
+const MAX_SINGLE_SOURCE_ID_BYTES: usize = 16 * 1024 * 1024 - 192;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -38,6 +41,10 @@ pub enum GalleryCommand {
     },
     LocalItems {
         source_ids: Vec<String>,
+    },
+    LocalAvailableIds {
+        source_ids: Option<Vec<String>>,
+        after: Option<String>,
     },
     PatchCatalog {
         items: Vec<LocalAsset>,
@@ -255,6 +262,86 @@ fn local_row(r: &Row) -> Result<Value, sqlx::Error> {
     )
 }
 
+fn validate_source_lookup(ids: &[String]) -> Result<(), ClientError> {
+    if ids.len() > MAX_LOOKUP_IDS {
+        return Err(ClientError::InvalidContract(
+            "local source batch exceeds 1000".into(),
+        ));
+    }
+    if ids.iter().any(|id| {
+        id.is_empty() || id.len() > MAX_SOURCE_ID_BYTES || id.chars().any(char::is_control)
+    }) {
+        return Err(ClientError::InvalidContract(
+            "local source ID is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+const AVAILABLE_ID_MEMBERSHIP: &str = "SELECT source_id FROM local_catalog
+    WHERE available IN (1,3) AND source_id IN (SELECT value FROM json_each(?1))";
+const AVAILABLE_ID_START: &str = "SELECT source_id FROM local_catalog
+    WHERE available IN (1,3) ORDER BY source_id LIMIT ?1";
+const AVAILABLE_ID_AFTER: &str = "SELECT source_id FROM local_catalog
+    WHERE available IN (1,3) AND source_id>?1 ORDER BY source_id LIMIT ?2";
+
+fn local_available_ids(
+    connection: &mut Connection,
+    source_ids: Option<Vec<String>>,
+    after: Option<String>,
+) -> Result<Value, ClientError> {
+    if let Some(source_ids) = source_ids {
+        if after.is_some() {
+            return Err(ClientError::InvalidContract(
+                "local source IDs and page cursor are mutually exclusive".into(),
+            ));
+        }
+        validate_source_lookup(&source_ids)?;
+        let mut query = connection.prepare(AVAILABLE_ID_MEMBERSHIP)?;
+        let ids = query
+            .query_map(params![serde_json::to_string(&source_ids)?], |row| {
+                Ok(Value::String(row.get(0)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Value::Array(ids));
+    }
+
+    let (sql, params) = match after {
+        Some(after) => (AVAILABLE_ID_AFTER, params![after, MAX_LOOKUP_IDS]),
+        None => (AVAILABLE_ID_START, params![MAX_LOOKUP_IDS]),
+    };
+    let mut query = connection.prepare(sql)?;
+    let mut ids = Vec::new();
+    let mut remaining = SOURCE_IDS_PAGE_BYTES;
+    for result in query.query_map(params, |row| row.get::<_, String>(0))? {
+        let id = result?;
+        // Count the quotes and separator without allocating a second copy of
+        // each ordinary MediaStore ID. Older catalogs may have other strings.
+        let bytes = if id.bytes().all(|b| b >= b' ' && b != b'"' && b != b'\\') {
+            id.len() + 3
+        } else {
+            serde_json::to_string(&id)?.len() + 1
+        };
+        if let Some(left) = remaining.checked_sub(bytes) {
+            remaining = left;
+            ids.push(Value::String(id));
+        } else {
+            // Return a short page before an exceptionally long ID. When it
+            // starts the next page, a single ID can use the larger ABI budget.
+            if ids.is_empty() {
+                if bytes > MAX_SINGLE_SOURCE_ID_BYTES {
+                    return Err(ClientError::InvalidContract(
+                        "local source ID exceeds the native response budget".into(),
+                    ));
+                }
+                ids.push(Value::String(id));
+            }
+            break;
+        }
+    }
+    Ok(Value::Array(ids))
+}
+
 impl Client {
     pub(super) fn gallery(&self, command: GalleryCommand) -> Result<Value, ClientError> {
         let mut connection = self.lock_connection()?;
@@ -284,20 +371,7 @@ impl Client {
                 source_ids,
             } => {
                 let (sql, arguments) = if let Some(ids) = source_ids {
-                    if ids.len() > MAX_LOOKUP_IDS {
-                        return Err(ClientError::InvalidContract(
-                            "local index source batch exceeds 1000".into(),
-                        ));
-                    }
-                    if ids.iter().any(|id| {
-                        id.is_empty()
-                            || id.len() > MAX_SOURCE_ID_BYTES
-                            || id.chars().any(char::is_control)
-                    }) {
-                        return Err(ClientError::InvalidContract(
-                            "local index source ID is invalid".into(),
-                        ));
-                    }
+                    validate_source_lookup(&ids)?;
                     (
                         &LOCAL_QUERIES.index_by_source,
                         params![album, media_kind, unbacked, serde_json::to_string(&ids)?],
@@ -318,6 +392,9 @@ impl Client {
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
                 return Ok(Value::Array(rows));
+            }
+            GalleryCommand::LocalAvailableIds { source_ids, after } => {
+                return local_available_ids(&mut connection, source_ids, after);
             }
             GalleryCommand::LocalItems { source_ids } => {
                 if source_ids.len() > MAX_LOOKUP_IDS {
@@ -363,6 +440,7 @@ impl Client {
             GalleryCommand::LocalPage { .. }
             | GalleryCommand::LocalIndex { .. }
             | GalleryCommand::LocalItems { .. }
+            | GalleryCommand::LocalAvailableIds { .. }
             | GalleryCommand::IsExcluded { .. }
             | GalleryCommand::State {} => {
                 unreachable!("single-statement gallery reads return above")

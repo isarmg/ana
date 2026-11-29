@@ -641,3 +641,150 @@ fn local_gallery_pages_filter_before_paging_and_keep_equal_date_ties_stable() {
         }
     }
 }
+
+#[test]
+fn available_ids_pages_seek_binary_keys_and_only_return_visible_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let client = open(&root.path().join("client.sqlite"));
+    client
+        .lock_connection()
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE sequence(i) AS
+            (VALUES(0) UNION ALL SELECT i+1 FROM sequence WHERE i<2020)
+        INSERT INTO local_catalog
+            (source_id,name,media_kind,album_id,created_ms,modified_ms,size,descriptor,available)
+        SELECT CASE WHEN i=0 THEN '' ELSE printf('media-%06d',i) END,
+            'name','photo','album',-i,0,1,'{}',i%4
+        FROM sequence;
+        UPDATE local_catalog SET available=1 WHERE source_id='';",
+        )
+        .unwrap();
+    let first = call(&client, json!({"op":"local_available_ids"})).unwrap();
+    let first = first.as_array().unwrap();
+    assert_eq!(first.len(), 1000);
+    assert_eq!(first[0], "");
+    let after_empty = call(&client, json!({"op":"local_available_ids","after":""})).unwrap();
+    assert_eq!(after_empty[0], first[1]);
+
+    let last = call(
+        &client,
+        json!({"op":"local_available_ids","after":first.last()}),
+    )
+    .unwrap();
+    let last = last.as_array().unwrap();
+    let expected: Vec<_> = std::iter::once(json!(""))
+        .chain(
+            (1..=2020)
+                .filter(|i| i % 2 == 1)
+                .map(|i| json!(format!("media-{i:06}"))),
+        )
+        .collect();
+    assert_eq!(
+        first.iter().chain(last).cloned().collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        call(
+            &client,
+            json!({"op":"local_available_ids","after":last.last()})
+        )
+        .unwrap(),
+        json!([])
+    );
+
+    let query = format!("EXPLAIN QUERY PLAN {AVAILABLE_ID_AFTER}");
+    let mut connection = client.lock_connection().unwrap();
+    let plan = connection
+        .prepare(sqlx::AssertSqlSafe(query.as_str()))
+        .unwrap()
+        .query_map(params!["media-001000", 1000], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("SEARCH local_catalog USING INDEX")
+                && step.contains("(source_id>?)")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn available_ids_membership_is_bounded_and_uses_catalog_visibility() {
+    let root = tempfile::tempdir().unwrap();
+    let client = open(&root.path().join("client.sqlite"));
+    call(&client, json!({"op":"patch_catalog","items":[local_asset(1),local_asset(2)],"removed_source_ids":[]})).unwrap();
+    call(&client, json!({"op":"begin_catalog"})).unwrap();
+    call(
+        &client,
+        json!({"op":"catalog","items":[local_asset(2),local_asset(3)]}),
+    )
+    .unwrap();
+    // asset 1 is still committed, 2 is staged but retained, 3 is a staged addition.
+    let ids = [
+        "media-000001",
+        "media-000002",
+        "media-000003",
+        "missing",
+        "media-000002",
+    ];
+    let membership = || {
+        call(
+            &client,
+            json!({"op":"local_available_ids","source_ids":ids}),
+        )
+        .unwrap()
+    };
+    let sorted = |value: Value| {
+        let mut ids = value.as_array().unwrap().clone();
+        ids.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        ids
+    };
+    assert_eq!(
+        sorted(membership()),
+        vec![json!("media-000001"), json!("media-000002")]
+    );
+    call(&client, json!({"op":"finish_catalog"})).unwrap();
+    assert_eq!(
+        sorted(membership()),
+        vec![json!("media-000002"), json!("media-000003")]
+    );
+    assert_eq!(
+        call(&client, json!({"op":"local_available_ids","source_ids":[]})).unwrap(),
+        json!([])
+    );
+
+    for malformed in [
+        json!({"source_ids":[], "after":""}),
+        json!({"source_ids":[""]}),
+        json!({"source_ids":["bad\nkey"]}),
+        json!({"source_ids":["x".repeat(MAX_SOURCE_ID_BYTES+1)]}),
+        json!({"source_ids":vec!["duplicate";MAX_LOOKUP_IDS+1]}),
+    ] {
+        let mut command = malformed;
+        command["op"] = json!("local_available_ids");
+        assert!(call(&client, command).is_err());
+    }
+}
+
+#[test]
+fn available_ids_can_continue_after_a_short_page_before_an_exceptional_key() {
+    let root = tempfile::tempdir().unwrap();
+    let client = open(&root.path().join("client.sqlite"));
+    let large = "b".repeat(SOURCE_IDS_PAGE_BYTES + 1);
+    let mut items = [local_asset(1), local_asset(2), local_asset(3)];
+    for (item, id) in items.iter_mut().zip(["a", large.as_str(), "c"]) {
+        item["source_id"] = json!(id);
+    }
+    call(
+        &client,
+        json!({"op":"patch_catalog","items":items,"removed_source_ids":[]}),
+    )
+    .unwrap();
+    let page = |after| call(&client, json!({"op":"local_available_ids","after":after})).unwrap();
+    assert_eq!(page(None), json!(["a"]));
+    assert_eq!(page(Some("a")), json!([large]));
+    assert_eq!(page(Some(large.as_str())), json!(["c"]));
+    assert_eq!(page(Some("c")), json!([]));
+}

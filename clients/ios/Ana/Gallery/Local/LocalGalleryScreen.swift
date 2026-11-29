@@ -397,11 +397,12 @@ struct LocalGalleryScreen: View {
                 catalogTask = nil
                 if !selection.values.isEmpty {
                     let selected = Set(selection.values.keys)
-                    let available = try await Task.detached {
-                        try LocalCatalog.index(store: store, kind: nil, unbacked: false, memberIDs: Array(selected)).positions
-                    }.value
+                    let reader = Task.detached { try LocalCatalog.availableIDs(store: store, ids: selected) }
+                    let available = try await withTaskCancellationHandler {
+                        try await reader.value
+                    } onCancel: { reader.cancel() }
                     guard alive() else { return }
-                    selection.values = selection.values.filter { !selected.contains($0.key) || available[$0.key] != nil }
+                    selection.values = selection.values.filter { !selected.contains($0.key) || available.contains($0.key) }
                 }
             }
             guard alive() else { return }

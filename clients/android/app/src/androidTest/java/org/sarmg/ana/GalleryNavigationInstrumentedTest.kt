@@ -306,6 +306,9 @@ class GalleryNavigationInstrumentedTest {
         compose.waitUntil(30_000) { compose.onAllNodesWithText("共 40 项").fetchSemanticsNodes().isNotEmpty() }
         val uri = insertPhoto(50); photos += uri
         compose.waitUntil(30_000) { compose.onAllNodesWithText("共 41 项").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals(1, context.contentResolver.delete(uri, null, null))
+        photos.remove(uri)
+        compose.waitUntil(30_000) { compose.onAllNodesWithText("共 40 项").fetchSemanticsNodes().isNotEmpty() }
     }
 
     @Test fun completeDirectoryScrollsPastPageBoundariesAndKeepsPositionAcrossRefresh() {

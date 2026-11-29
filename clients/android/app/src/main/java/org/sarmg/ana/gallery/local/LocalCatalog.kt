@@ -10,6 +10,7 @@ import java.util.UUID
 
 internal object LocalCatalog {
     const val PAGE_SIZE = 150
+    private const val AVAILABLE_IDS_PAGE_SIZE = 1000
     private val collections = listOf(
         MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "photo",
         MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "video",
@@ -54,7 +55,7 @@ internal object LocalCatalog {
             .put("created_ms", created).put("modified_ms", modified).put("size", c.getLong(2).coerceAtLeast(0)).put("descriptor", descriptor.toString())
     }
     private fun incremental(context: Context, h: Long, since: Long): Scan {
-        val previous = index(h, null, null, false).map { it.getString("source_id") }.toSet()
+        val removed = availableIds(h)
         val sources = mutableSetOf<String>()
         val albums = mutableMapOf<String, String>()
         val changes = mutableSetOf<String>()
@@ -63,7 +64,9 @@ internal object LocalCatalog {
             val cursor = context.contentResolver.query(collection, arrayOf("_id", "bucket_id", "bucket_display_name"), null, null, null)
                 ?: error("无法读取系统媒体库，请稍后重试")
             cursor.use { c -> while (c.moveToNext()) {
-                sources += ContentUris.withAppendedId(collection, c.getLong(0)).toString()
+                val source = ContentUris.withAppendedId(collection, c.getLong(0)).toString()
+                sources += source
+                removed.remove(source)
                 albums[c.getString(1) ?: ""] = c.getString(2) ?: "其他相册"
             } }
         }
@@ -85,12 +88,30 @@ internal object LocalCatalog {
                 if (items.length() > 0) TransferStore.gallery(h, "patch_catalog", JSONObject().put("items", items).put("removed_source_ids", JSONArray()))
             }
         }
-        val removed = previous - sources
         removed.chunked(200).forEach { ids ->
             TransferStore.gallery(h, "patch_catalog", JSONObject().put("items", JSONArray()).put("removed_source_ids", JSONArray(ids)))
         }
-        return Scan(albums, sources, changes + removed)
+        changes += removed
+        return Scan(albums, sources, changes)
     }
+
+    // The refresh lock covers all pages, before the MediaStore walk starts.
+    fun availableIds(h: Long): MutableSet<String> {
+        val ids = HashSet<String>()
+        var after: String? = null
+        while (true) {
+            val fields = JSONObject().apply { after?.let { put("after", it) } }
+            val rows = TransferStore.gallery(h, "local_available_ids", fields) as JSONArray
+            check(rows.length() <= AVAILABLE_IDS_PAGE_SIZE) { "本地图库来源列表超出分页大小" }
+            for (index in 0 until rows.length()) {
+                val id = rows.get(index) as String
+                check(ids.add(id)) { "本地图库来源列表包含重复项" }
+            }
+            if (rows.length() == 0) return ids
+            after = rows.getString(rows.length() - 1)
+        }
+    }
+
     fun page(h: Long, album: String?, kind: String?, unbacked: Boolean, offset: Int = 0, limit: Int = PAGE_SIZE): List<JSONObject> {
         val rows = TransferStore.gallery(h, "local_page", JSONObject().put("album", album ?: JSONObject.NULL).put("media_kind", kind ?: JSONObject.NULL)
             .put("unbacked", unbacked).put("offset", offset).put("limit", limit)) as JSONArray

@@ -82,6 +82,38 @@ class NativeStorageInstrumentedTest {
         } finally { NativeBridgeV1.close(handle) }
     }
 
+    @Test fun gallerySourceIdsCrossPageBoundariesAndKeepCommittedVisibility() {
+        val handle = open(storage())
+        fun item(source: String, kind: String) = JSONObject().put("source_id", source).put("name", "fixture")
+            .put("media_kind", kind).put("album_id", "fixture").put("created_ms", 1).put("modified_ms", 1)
+            .put("size", 1).put("descriptor", "{}")
+        try {
+            val photos = (0 until 1000).map { "content://media/external/images/media/$it" }
+            val video = "content://media/external/video/media/1"
+            val retained = photos.first()
+            val removed = photos.last()
+            val newVideo = "content://media/external/video/media/2"
+            for (page in photos.chunked(200)) {
+                TransferStore.gallery(handle, "patch_catalog", JSONObject().put("items", JSONArray(page.map { item(it, "photo") }))
+                    .put("removed_source_ids", JSONArray()))
+            }
+            assertEquals(photos.toSet(), LocalCatalog.availableIds(handle))
+            TransferStore.gallery(handle, "patch_catalog", JSONObject().put("items", JSONArray().put(item(video, "video")))
+                .put("removed_source_ids", JSONArray()))
+            TransferStore.gallery(handle, "exclude", JSONObject().put("source_id", removed).put("excluded", true))
+            val committed = (photos + video).toSet()
+            assertEquals(committed, LocalCatalog.availableIds(handle))
+
+            TransferStore.gallery(handle, "begin_catalog")
+            TransferStore.gallery(handle, "catalog", JSONObject().put("items", JSONArray()
+                .put(item(retained, "photo")).put(item(newVideo, "video"))))
+            assertEquals(committed, LocalCatalog.availableIds(handle))
+            TransferStore.gallery(handle, "finish_catalog")
+            assertEquals(setOf(retained, newVideo), LocalCatalog.availableIds(handle))
+            assertEquals(true, TransferStore.gallery(handle, "is_excluded", JSONObject().put("source_id", removed)))
+        } finally { NativeBridgeV1.close(handle) }
+    }
+
     @Test fun completeGalleryDirectoryAndVisibleDetailsHaveNo150ItemLimit() {
         val handle = open(storage())
         try {
