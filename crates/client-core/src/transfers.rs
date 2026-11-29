@@ -13,6 +13,10 @@ use uuid::Uuid;
 const PROFILE_BINDING_QUERY: &str =
     "SELECT server,account_id,device_id FROM profile_binding WHERE singleton=1";
 
+const BATCH_ACTIVE: &str = "SELECT EXISTS(SELECT 1 FROM backup_batches b
+    WHERE b.id=?1 AND b.cancelled=0
+      AND EXISTS(SELECT 1 FROM backup_batch_items i WHERE i.batch_id=b.id))";
+
 const BATCH_SUMMARIES: &str = "SELECT b.id, b.created_at_ms, b.cancelled,
     (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id),
     (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id AND i.state='queued'
@@ -226,9 +230,11 @@ pub enum TransferCommand {
     Items {
         batch_id: String,
     },
+    BatchActive {
+        batch_id: String,
+    },
     Batches {},
     AutomaticUploads {},
-    PresentationSnapshot {},
     PresentationSnapshotIfChanged {
         known_revision: Option<String>,
     },
@@ -394,6 +400,10 @@ impl Client {
                 let selection = serde_json::to_string(&[batch_id])?;
                 read_rows(&mut tx, BATCH_ITEMS, params![selection, -1], batch_item, None)?
             }
+            TransferCommand::BatchActive { batch_id } => {
+                let active = tx.query_row(BATCH_ACTIVE, params![batch_id], |row| row.get::<_, bool>(0))?;
+                Value::Bool(active)
+            }
             TransferCommand::NextPendingItem {} => {
                 tx.query_row("SELECT i.batch_id,i.id,i.source FROM backup_batch_items i
                     JOIN backup_batches b ON b.id=i.batch_id WHERE b.cancelled=0 AND i.state='pending'
@@ -406,9 +416,6 @@ impl Client {
             }
             TransferCommand::AutomaticUploads {} => {
                 read_rows(&mut tx, AUTOMATIC_UPLOADS, params![-1], automatic_upload, None)?
-            }
-            TransferCommand::PresentationSnapshot {} => {
-                presentation_snapshot(&mut tx, SnapshotBudget::new())?
             }
             TransferCommand::SetItem {
                 batch_id,

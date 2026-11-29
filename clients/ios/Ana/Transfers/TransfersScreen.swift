@@ -49,14 +49,12 @@ struct TransfersScreen: View {
                 .contextMenu {
                   Text(photo.status)
                   if let batch = photo.batchID {
-                    if !photo.isCompleted {
-                      let count = coordinator.batches.first(where: { $0.id == batch })?.count ?? 0
-                      Button("重试整个批次（\(count)项）", systemImage: "arrow.clockwise") {
-                        batchAction = TransferBatchAction(id: batch, count: count, retry: true)
-                      }
-                      Button("取消整个批次（\(count)项）", systemImage: "xmark", role: .destructive) {
-                        batchAction = TransferBatchAction(id: batch, count: count, retry: false)
-                      }
+                    let count = coordinator.batches.first(where: { $0.id == batch })?.count ?? 0
+                    Button("重试整个批次（\(count)项）", systemImage: "arrow.clockwise") {
+                      batchAction = TransferBatchAction(id: batch, count: count, retry: true)
+                    }
+                    Button("取消整个批次（\(count)项）", systemImage: "xmark", role: .destructive) {
+                      batchAction = TransferBatchAction(id: batch, count: count, retry: false)
                     }
                   }
                 }
@@ -108,12 +106,9 @@ struct TransfersScreen: View {
       .onChange(of: isPinching) { _, active in if !active { pinchStartColumns = nil } }
     }
     .task {
-      guard !Task.isCancelled else { return }
-      coordinator.refreshTransfers()
       while !Task.isCancelled {
+        coordinator.refreshTransfers()
         do { try await Task.sleep(for: .seconds(2)) } catch { break }
-        guard !Task.isCancelled else { break }
-        coordinator.refreshTransfers(ifChanged: true)
       }
     }
     .sheet(isPresented: $cancelledBatchesVisible, onDismiss: {
@@ -171,7 +166,7 @@ struct TransfersScreen: View {
 
   private func capsule(_ title: String, progress: Double, rate: TransferRate, expanded: Binding<Bool>) -> some View {
     let id = "transfers.\(title == "上传" ? "upload" : "download")"
-    return TimelineView(.periodic(from: .now, by: 1)) { _ in
+    return TimelineView(.animation(minimumInterval: 1, paused: !rate.hasRecordedBytes)) { _ in
       let speed = TransferRate.formatted(rate.bytesPerSecond())
       Button {
         withAnimation(.easeInOut(duration: 0.2)) { expanded.wrappedValue.toggle() }

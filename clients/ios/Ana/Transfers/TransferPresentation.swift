@@ -16,16 +16,9 @@ enum TransferPhotoSource {
   case remote(RemoteAsset)
   case unavailable
 
-  init(descriptor: String?) {
-    guard let descriptor,
-      let value = try? JSONSerialization.jsonObject(with: Data(descriptor.utf8)) as? [String: Any]
-    else {
-      self = .unavailable
-      return
-    }
-    if value["kind"] as? String == "photokit", let id = value["id"] as? String {
+  fileprivate init(descriptor: [String: Any]?) {
+    if let descriptor, descriptor["kind"] as? String == "photokit", let id = descriptor["id"] as? String {
       self = .photoKit(id)
-
     } else {
       self = .unavailable
     }
@@ -82,7 +75,7 @@ struct UploadPhoto: Identifiable {
         return UploadPhoto(
           id: "\(batch.id).\(itemID)", batchID: batch.id,
           name: value?["name"] as? String ?? "媒体",
-          source: TransferPhotoSource(descriptor: descriptor), item: item)
+          source: TransferPhotoSource(descriptor: value), item: item)
       }
     }
   }
@@ -99,14 +92,15 @@ enum TransferProgress {
   }
   static func download(_ transfers: [DownloadTransfer]) -> Double {
     // Weight known transfers by bytes, and retain a unit for unknown sizes.
-    let total = transfers.reduce(0.0) { $0 + Double(max(1, $1.total)) }
-    guard total > 0 else { return 0 }
-    let done = transfers.reduce(0.0) { value, transfer in
+    var total = 0.0
+    var done = 0.0
+    for transfer in transfers {
       let weight = Double(max(1, transfer.total))
       let progress = transfer.isCompleted ? 1 : min(0.99, max(0, Double(transfer.bytes) / weight))
-      return value + progress * weight
+      total += weight
+      done += progress * weight
     }
-    return done / total
+    return total > 0 ? done / total : 0
   }
 }
 
@@ -116,6 +110,7 @@ struct TransferRate {
     var bytes: Double
   }
   private var samples: [Sample] = []
+  var hasRecordedBytes: Bool { samples.count > 1 }
 
   mutating func start(at time: TimeInterval = ProcessInfo.processInfo.systemUptime) {
     guard time.isFinite else { reset(); return }

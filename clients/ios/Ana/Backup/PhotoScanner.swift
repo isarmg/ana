@@ -94,7 +94,7 @@ struct PhotoScanner {
         try store.gallery(["op": "declare_resources", "source_id": asset.localIdentifier, "modified_ms": modifiedMs, "originals": resources.count])
         var resourceOccurrences: [String: Int] = [:]
         for resource in resources {
-            if let batch, (try store.client.transfer(["op": "items", "batch_id": batch]) as? [[String: Any]])?.isEmpty == true { throw CancellationError() }
+            if let batch, try !store.batchActive(batch) { throw CancellationError() }
             let baseResourceId = "\(resource.type.rawValue):\(resource.originalFilename)"
             let occurrence = (resourceOccurrences[baseResourceId] ?? 0) + 1
             resourceOccurrences[baseResourceId] = occurrence

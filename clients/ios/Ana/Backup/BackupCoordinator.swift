@@ -181,9 +181,9 @@ final class BackupCoordinator: ObservableObject {
         if enabled { updated.selectedAlbumIds.insert(id) } else { updated.selectedAlbumIds.remove(id) }
         updateBackupPreferences(updated)
     }
-    func refreshTransfers(ifChanged: Bool = false) {
+    func refreshTransfers() {
         do {
-            let update = try store().presentationUpdate(knownRevision: ifChanged ? transferPresentationRevision : nil)
+            let update = try store().presentationUpdate(knownRevision: transferPresentationRevision)
             guard let snapshot = update.snapshot else { return }
             batches = snapshot.batches
             uploadPhotos = snapshot.photos
@@ -200,7 +200,7 @@ final class BackupCoordinator: ObservableObject {
                 do { try cache.clearCompletedBatch(batch.id) }
                 catch { status = error.localizedDescription }
             }
-            refreshTransfers(ifChanged: true)
+            refreshTransfers()
         } catch { status = error.localizedDescription }
     }
     func clearCompletedDownloads() {
@@ -514,7 +514,7 @@ final class BackupCoordinator: ObservableObject {
         let identity = credentialIdentity
         defer {
             if identity == credentialIdentity {
-                activeUploadJobID = nil; uploadProgress = [:]; uploadRate.reset(); refreshTransfers(ifChanged: true)
+                activeUploadJobID = nil; uploadProgress = [:]; uploadRate.reset(); refreshTransfers()
             }
         }
         do {

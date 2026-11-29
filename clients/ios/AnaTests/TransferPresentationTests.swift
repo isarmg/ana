@@ -22,15 +22,19 @@ final class TransferPresentationTests: XCTestCase {
 
   func testRateUsesRecentBytesAndDecaysWhenTransferStalls() {
     var rate = TransferRate()
+    XCTAssertFalse(rate.hasRecordedBytes)
     XCTAssertEqual(rate.bytesPerSecond(at: 100), 0)
     rate.start(at: 100)
+    XCTAssertFalse(rate.hasRecordedBytes)
     rate.record(bytes: 1_000, at: 100.5)
     rate.record(bytes: 1_000, at: 101)
+    XCTAssertTrue(rate.hasRecordedBytes)
     XCTAssertEqual(rate.bytesPerSecond(at: 101), 2_000, accuracy: 0.001)
     XCTAssertEqual(rate.bytesPerSecond(at: 102.5), 500, accuracy: 0.001)
     XCTAssertEqual(rate.bytesPerSecond(at: 103), 0)
     rate.reset()
     rate.record(bytes: 10_000, at: 104)
+    XCTAssertFalse(rate.hasRecordedBytes)
     XCTAssertEqual(rate.bytesPerSecond(at: 105), 0)
   }
   func testRateKeepsARecentWindowAcrossPartsAndIgnoresInvalidSamples() {
@@ -62,6 +66,8 @@ final class TransferPresentationTests: XCTestCase {
     XCTAssertGreaterThan(coordinator.uploadRate.bytesPerSecond(at: 101), 0)
     XCTAssertGreaterThan(coordinator.downloadRate.bytesPerSecond(at: 101), 0)
     coordinator.applyAccountState(AccountState())
+    XCTAssertFalse(coordinator.uploadRate.hasRecordedBytes)
+    XCTAssertFalse(coordinator.downloadRate.hasRecordedBytes)
     XCTAssertEqual(coordinator.uploadRate.bytesPerSecond(at: 101), 0)
     XCTAssertEqual(coordinator.downloadRate.bytesPerSecond(at: 101), 0)
   }
@@ -309,27 +315,27 @@ final class TransferPresentationTests: XCTestCase {
     var publications: [[String]] = []
     let observation = coordinator.$uploadPhotos.dropFirst().sink { publications.append($0.map(\.name)) }
     defer { observation.cancel() }
-    coordinator.refreshTransfers(ifChanged: true)
+    coordinator.refreshTransfers()
     XCTAssertTrue(publications.isEmpty)
 
     let store = try coordinator.store()
     try addBatch("same-client", store: store)
-    coordinator.refreshTransfers(ifChanged: true)
+    coordinator.refreshTransfers()
     XCTAssertEqual(publications, [["same-client"]])
 
     let external = try TransferStore(profile: profile)
     try addBatch("other-client", store: external)
-    coordinator.refreshTransfers(ifChanged: true)
+    coordinator.refreshTransfers()
     XCTAssertEqual(publications, [["same-client"], ["same-client", "other-client"]])
 
     coordinator.refreshTransfers()
-    XCTAssertEqual(publications.count, 3, "Explicit refresh still publishes a full snapshot")
+    XCTAssertEqual(publications.count, 2, "An explicit check also skips unchanged snapshots")
 
     accounts.signIn(AccountSession(device: device, bearerToken: "replacement"))
     coordinator.applyAccountState(accounts)
     XCTAssertTrue(coordinator.uploadPhotos.isEmpty)
     XCTAssertTrue(try coordinator.store() === store)
-    coordinator.refreshTransfers(ifChanged: true)
+    coordinator.refreshTransfers()
     XCTAssertEqual(coordinator.uploadPhotos.map(\.name), ["same-client", "other-client"])
   }
 

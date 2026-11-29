@@ -25,6 +25,12 @@ fn batch(client: &Client) -> String {
     client.transfer(request(json!({"op":"create_batch","id":id,"items":[{"id":"selected","source":"content://picked/1"}]}))).unwrap();
     id
 }
+fn current_presentation(client: &Client) -> Value {
+    client
+        .transfer(request(json!({"op":"presentation_snapshot_if_changed"})))
+        .unwrap()["snapshot"]
+        .take()
+}
 fn resource(path: &Path, batch: Option<&str>) -> EnqueueResource {
     EnqueueResource {
         product: MOBILE_PRODUCT.into(),
@@ -183,6 +189,72 @@ fn pending_items_keep_fifo_order_when_another_batch_is_added_mid_transfer() {
 }
 
 #[test]
+fn batch_activity_requires_a_noncancelled_batch_with_items() {
+    let root = tempfile::tempdir().unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let batch_id = batch(&client);
+    let check = |id: &str, expected| {
+        let active = client
+            .transfer(request(json!({"op":"batch_active","batch_id":id})))
+            .unwrap();
+        let items = client
+            .transfer(request(json!({"op":"items","batch_id":id})))
+            .unwrap();
+        assert_eq!(active, Value::Bool(expected));
+        assert_eq!(active, Value::Bool(!items.as_array().unwrap().is_empty()));
+    };
+    check(&Uuid::new_v4().to_string(), false);
+    check(&batch_id, true);
+    client
+        .transfer(request(
+            json!({"op":"set_item","batch_id":batch_id,"item_id":"selected","state":"blocked"}),
+        ))
+        .unwrap();
+    check(&batch_id, true);
+    client
+        .transfer(request(json!({"op":"cancel_batch","batch_id":batch_id})))
+        .unwrap();
+    check(&batch_id, false);
+    client
+        .transfer(request(json!({"op":"retry_batch","batch_id":batch_id})))
+        .unwrap();
+    check(&batch_id, true);
+
+    let empty = Uuid::new_v4().to_string();
+    client
+        .lock_connection()
+        .unwrap()
+        .execute(
+            "INSERT INTO backup_batches(id,created_at_ms) VALUES (?1,0)",
+            params![empty],
+        )
+        .unwrap();
+    check(&empty, false);
+
+    let query = format!("EXPLAIN QUERY PLAN {BATCH_ACTIVE}");
+    let mut connection = client.lock_connection().unwrap();
+    let mut statement = connection
+        .prepare(sqlx::AssertSqlSafe(query.as_str()))
+        .unwrap();
+    let plan = statement
+        .query_map(params![batch_id], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("SEARCH b USING INDEX") && step.contains("(id=?)")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter().any(|step| step.starts_with("SEARCH i ")
+            && step.contains("USING COVERING INDEX")
+            && step.contains("(batch_id=?)")),
+        "{plan:?}"
+    );
+}
+
+#[test]
 fn automatic_uploads_group_resources_keep_completed_photos_and_exclude_manual_duplicates() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("photo.jpg");
@@ -234,9 +306,7 @@ fn automatic_uploads_group_resources_keep_completed_photos_and_exclude_manual_du
     assert_eq!(completed.as_array().unwrap().len(), 1);
     assert_eq!(completed[0]["asset"], "asset");
     assert_eq!(completed[0]["complete"], 2);
-    let snapshot = client
-        .transfer(request(json!({"op":"presentation_snapshot"})))
-        .unwrap();
+    let snapshot = current_presentation(&client);
     assert_eq!(snapshot["automatic_uploads"], completed);
     assert_eq!(snapshot["items"][0]["batch_id"], selected);
 }
@@ -278,9 +348,7 @@ fn presentation_snapshot_keeps_fifo_and_honors_cancelled_batches() {
         .unwrap()
         .execute("UPDATE backup_batches SET created_at_ms=1", params![])
         .unwrap();
-    let snapshot = client
-        .transfer(request(json!({"op":"presentation_snapshot"})))
-        .unwrap();
+    let snapshot = current_presentation(&client);
     let mut legacy = client.transfer(request(json!({"op":"batches"}))).unwrap();
     legacy.as_array_mut().unwrap().reverse();
     assert_eq!(snapshot["batches"], legacy);
@@ -317,11 +385,6 @@ fn presentation_limits_use_a_null_fallback_without_truncating_items() {
     let root = tempfile::tempdir().unwrap();
     let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
     let first = batch(&client);
-    let app_request = || {
-        client
-            .transfer(request(json!({"op":"presentation_snapshot"})))
-            .unwrap()
-    };
     let bounded = |budget| {
         let mut connection = client.lock_connection().unwrap();
         let mut tx = connection.transaction().unwrap();
@@ -340,7 +403,7 @@ fn presentation_limits_use_a_null_fallback_without_truncating_items() {
             rows: 2,
             bytes: 4096
         }),
-        app_request()
+        current_presentation(&client)
     );
     let items = client
         .transfer(request(json!({"op":"items","batch_id":first})))

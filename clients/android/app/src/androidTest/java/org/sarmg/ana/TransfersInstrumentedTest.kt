@@ -95,8 +95,10 @@ class TransfersInstrumentedTest {
         TransferTelemetry.uploads.resource(profile, lease, uri.toString())
         TransferTelemetry.uploads.report(profile, lease, uri.toString(), 1000, 0.5)
         compose.waitUntil(5000) { compose.onNodeWithTag("transfers.upload").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].contains("57%") }
-        compose.waitUntil(5000) { !compose.onNodeWithTag("transfers.upload").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].endsWith("0 KB/s") }
+        compose.waitUntil(5000) { !compose.onNodeWithTag("transfers.upload").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].endsWith("，0 KB/s") }
         screenshot("transfers-live-progress")
+        compose.waitUntil(5000) { compose.onNodeWithTag("transfers.upload").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].endsWith("，0 KB/s") }
+        assertEquals(lease, TransferTelemetry.uploads.states.value[profile]?.session)
         TransferTelemetry.uploads.end(profile, lease)
         compose.waitUntil(5000) { compose.onNodeWithTag("transfers.upload").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].contains("14%") }
         compose.onNodeWithTag("transfers.upload").performTouchInput { longClick() }

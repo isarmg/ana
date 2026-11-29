@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import CryptoKit
 
@@ -151,6 +152,14 @@ final class TransferStore: @unchecked Sendable {
                 name: row["name"] as? String ?? "媒体", source: .photoKit(asset), item: row)
         }
     }
+    func batchActive(_ id: String) throws -> Bool {
+        let value = try client.transfer(["op": "batch_active", "batch_id": id])
+        guard let active = value as? NSNumber, CFGetTypeID(active) == CFBooleanGetTypeID() else {
+            throw ClientFailure.message("本地传输批次状态无效")
+        }
+        return active.boolValue
+    }
+
     func nextPendingUpload() throws -> (batch: String, item: String, source: String)? {
         let value = try client.transfer(["op": "next_pending_item"])
         if value is NSNull { return nil }

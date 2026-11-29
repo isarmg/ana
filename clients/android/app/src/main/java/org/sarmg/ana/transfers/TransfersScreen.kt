@@ -35,7 +35,7 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, connection:
     val loggedIn = connection.token.isNotBlank()
     val scope = rememberCoroutineScope()
     val downloads by DownloadTransfers.rows.collectAsState()
-    val currentDownloads = downloads.filter { it.profile == profile }
+    val currentDownloads = remember(downloads, profile) { downloads.filter { it.profile == profile } }
     var snapshot by remember(context, connection) { mutableStateOf<TransferStore.VersionedPresentation?>(null) }
     val refreshLock = remember(context, connection) { Mutex() }
     val batches = snapshot?.presentation?.batches.orEmpty()
@@ -48,7 +48,8 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, connection:
     val uploads by TransferTelemetry.uploads.states.collectAsState()
     val downloadStates by TransferTelemetry.downloads.states.collectAsState()
     val uploadState = uploads[profile]; val downloadState = downloadStates[profile]
-    val now by produceState(TransferRate.now()) { while (true) { delay(1000); value = TransferRate.now() } }
+    val hasActiveTelemetry = uploadState != null || downloadState != null
+    val speedClock = remember(connection) { mutableDoubleStateOf(TransferRate.now()) }
     var uploadMenu by remember { mutableStateOf(false) }
     var downloadMenu by remember { mutableStateOf(false) }
     var batchAction by remember(profile) { mutableStateOf<BatchAction?>(null) }
@@ -80,6 +81,14 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, connection:
         batchAction = BatchAction(id, batch.count, retry)
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(connection, lifecycle, hasActiveTelemetry) {
+        if (hasActiveTelemetry) lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                speedClock.doubleValue = TransferRate.now()
+                delay(1000)
+            }
+        }
+    }
     LaunchedEffect(context, connection, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
@@ -91,16 +100,20 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, connection:
         }
     }
     val photos = snapshot?.presentation?.photos.orEmpty()
-    val pendingUploads = photos.filterNot { it.isCompleted }
-    val pendingDownloads = currentDownloads.filterNot { it.isCompleted }
-    val active = uploadState?.asset?.let { mapOf(it to uploadState.progress) } ?: emptyMap()
+    val pendingUploads = remember(photos) { photos.filterNot { it.isCompleted } }
+    val pendingDownloads = remember(currentDownloads) { currentDownloads.filterNot { it.isCompleted } }
+    val uploadFraction = remember(photos, uploadState?.asset, uploadState?.progress) {
+        val active = uploadState?.asset?.let { mapOf(it to uploadState.progress) }.orEmpty()
+        uploadProgress(photos, active)
+    }
+    val downloadFraction = remember(currentDownloads) { downloadProgress(currentDownloads) }
     LazyVerticalGrid(GridCells.Fixed(columns), Modifier.fillMaxSize().testTag("transfers.grid")
         .galleryGridPinch(columns) { if (uploadsExpanded || downloadsExpanded) {
             columns = it; preferences.edit().putInt("columns", it).apply()
         } }, contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(3.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         item(key = "upload-header", span = { GridItemSpan(maxLineSpan) }) {
             Box {
-                TransferHeader("上传", uploadProgress(photos, active), TransferRate.formatted(uploadState?.rate?.bytesPerSecond(now) ?: 0.0),
+                TransferHeader("上传", uploadFraction, uploadState?.rate, speedClock,
                     uploadsExpanded, "transfers.upload", onLongClick = { uploadMenu = true }) { uploadsExpanded = !uploadsExpanded }
                 DropdownMenu(uploadMenu, { uploadMenu = false }, shape = AppShapes.group) {
                     DropdownMenuItem(text = { Text("继续上传") }, enabled = loggedIn && uploadState == null, onClick = {
@@ -138,7 +151,7 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, connection:
         }
         item(key = "download-header", span = { GridItemSpan(maxLineSpan) }) {
             Box {
-                TransferHeader("下载", downloadProgress(currentDownloads), TransferRate.formatted(downloadState?.rate?.bytesPerSecond(now) ?: 0.0),
+                TransferHeader("下载", downloadFraction, downloadState?.rate, speedClock,
                     downloadsExpanded, "transfers.download", onLongClick = { downloadMenu = true }) { downloadsExpanded = !downloadsExpanded }
                 DropdownMenu(downloadMenu, { downloadMenu = false }, shape = AppShapes.group) {
                     DropdownMenuItem(text = { Text("清除已完成下载记录") }, onClick = {
@@ -213,8 +226,13 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, connection:
 }
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TransferHeader(title: String, progress: Float, speed: String, expanded: Boolean, tag: String,
+private fun TransferHeader(title: String, progress: Float, rate: TransferRate?, speedClock: DoubleState, expanded: Boolean, tag: String,
     onLongClick: (() -> Unit)? = null, onClick: () -> Unit) {
+    val speed = if (rate == null) TransferRate.formatted(0.0) else {
+        // New byte samples can arrive between ticks. Measure from at least the time we received the sample.
+        val observedAt = remember(rate) { TransferRate.now() }
+        TransferRate.formatted(rate.bytesPerSecond(maxOf(observedAt, speedClock.doubleValue)))
+    }
     Surface(Modifier.fillMaxWidth().padding(vertical = 10.dp).height(56.dp).testTag(tag).clip(AppShapes.control)
         .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick)
         .semantics { stateDescription = "${if (expanded) "已展开" else "已收起"}，${(progress * 100).toInt()}%，$speed" },
