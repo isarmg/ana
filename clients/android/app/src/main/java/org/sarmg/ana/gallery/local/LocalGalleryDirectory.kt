@@ -14,7 +14,15 @@ import java.time.format.DateTimeFormatter
 /** Only small directory records stay resident; bitmap and receipt caches are bounded. */
 internal data class LocalGalleryEntry(
     val id: String, val name: String, val kind: String, val created: Long, val modified: Long, val day: String,
-)
+) {
+    companion object {
+        fun from(row: JSONObject): LocalGalleryEntry {
+            val created = row.getLong("created_ms")
+            return LocalGalleryEntry(row.getString("source_id"), row.getString("name"), row.getString("media_kind"),
+                created, row.getLong("modified_ms"), Instant.ofEpochMilli(created).atZone(ZoneOffset.UTC).toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE))
+        }
+    }
+}
 internal sealed interface LocalGalleryGridItem {
     val key: String
     data class Day(val day: String) : LocalGalleryGridItem {
@@ -31,12 +39,9 @@ internal data class LocalGalleryDirectory(
     val days: Map<String, List<LocalGalleryEntry>> = emptyMap(),
 ) {
     companion object {
-        fun from(rows: List<JSONObject>): LocalGalleryDirectory {
-            val entries = rows.map { row ->
-                val created = row.getLong("created_ms")
-                LocalGalleryEntry(row.getString("source_id"), row.getString("name"), row.getString("media_kind"),
-                    created, row.getLong("modified_ms"), Instant.ofEpochMilli(created).atZone(ZoneOffset.UTC).toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE))
-            }
+        fun from(rows: List<JSONObject>): LocalGalleryDirectory = fromOrderedEntries(rows.map(LocalGalleryEntry::from))
+
+        fun fromOrderedEntries(entries: List<LocalGalleryEntry>): LocalGalleryDirectory {
             val grid = buildList {
                 var previous: String? = null
                 entries.forEach { entry ->

@@ -46,6 +46,9 @@ struct LocalCatalogPage {
 }
 
 enum LocalCatalog {
+    enum IndexError: Error { case stale }
+    private enum IndexContinuation { case pin, after(Int64), done }
+
     static let pageSize = 150
     static func fetchOptions() -> PHFetchOptions {
         let options = PHFetchOptions()
@@ -131,32 +134,70 @@ enum LocalCatalog {
         }
     }
     static func index(store: TransferStore, kind: String?, unbacked: Bool,
-        memberIDs: [String]? = nil) throws -> LocalGalleryDirectory {
+        memberIDs: [String]? = nil,
+        read: (TransferStore, [String: Any]) throws -> Any = { try $0.gallery($1) }) throws -> LocalGalleryDirectory {
+        try Task.checkCancellation()
         let calendar = UTCDate.calendar
-        func entries(_ ids: ArraySlice<String>? = nil) throws -> [LocalGalleryEntry] {
-            try Task.checkCancellation()
-            var query: [String: Any] = ["op": "local_index", "album": NSNull(),
+        let invalid = CoordinatorFailure.message("本地图库目录无效，请重试")
+        var revision: String?
+        var entries: [LocalGalleryEntry] = []
+        func appendPages(_ ids: ArraySlice<String>? = nil) throws {
+            var query: [String: Any] = ["op": "local_index_page",
                 "media_kind": kind as Any? ?? NSNull(), "unbacked": unbacked]
             if let ids { query["source_ids"] = Array(ids) }
-            guard let rows = try store.gallery(query) as? [[String: Any]] else {
-                throw CoordinatorFailure.message("本地图库目录无效，请重试")
+            var cursors = Set<Int64>()
+            while true {
+                try Task.checkCancellation()
+                query["revision"] = revision
+                // Release bridged JSON objects at each page boundary, including for very large libraries.
+                let next: IndexContinuation = try autoreleasepool {
+                    guard let response = try read(store, query) as? [String: Any] else { throw invalid }
+                    if let stale = response["stale"] {
+                        guard stale as? Bool == true, response.count == 1 else { throw invalid }
+                        throw IndexError.stale
+                    }
+                    if revision == nil {
+                        guard let pin = response["revision"] as? String, !pin.isEmpty else { throw invalid }
+                        revision = pin
+                        // A singleton near the ABI limit uses a separate first response for the pin.
+                        if response.count == 1 { return .pin }
+                    } else if response["revision"] != nil { throw invalid }
+                    guard let rows = response["rows"] as? [[String: Any]] else { throw invalid }
+                    for raw in rows {
+                        guard let entry = LocalGalleryEntry(raw, calendar: calendar) else { throw invalid }
+                        entries.append(entry)
+                    }
+                    guard let rawNext = response["next"] else { return .done }
+                    guard let locator = rawNext as? Int64, cursors.insert(locator).inserted else { throw invalid }
+                    return .after(locator)
+                }
+                try Task.checkCancellation()
+                switch next {
+                case .pin: continue
+                case .after(let locator): query["after"] = locator
+                case .done: return
+                }
             }
-            return rows.compactMap { LocalGalleryEntry($0, calendar: calendar) }
         }
-        guard let memberIDs else { return LocalGalleryDirectory(entries: try entries()) }
-        var seen = Set<String>()
-        let uniqueIDs = memberIDs.filter { seen.insert($0).inserted }
-        let batchSize = 1000
-        var selected: [LocalGalleryEntry] = []
-        for start in stride(from: 0, to: uniqueIDs.count, by: batchSize) {
-            selected += try entries(uniqueIDs[start..<min(start + batchSize, uniqueIDs.count)])
+        if let memberIDs {
+            var seen = Set<String>()
+            let uniqueIDs = memberIDs.filter { seen.insert($0).inserted }
+            let batchSize = 1000
+            for start in stride(from: 0, to: uniqueIDs.count, by: batchSize) {
+                try appendPages(uniqueIDs[start..<min(start + batchSize, uniqueIDs.count)])
+            }
+            // Restore the date and binary ID order across independently ordered membership chunks.
+            entries.sort { first, second in
+                if first.created != second.created { return first.created > second.created }
+                return first.id.utf8.lexicographicallyPrecedes(second.id.utf8)
+            }
+        } else {
+            try appendPages()
+            // Swift's stable sort preserves SQLite's binary ID order on date ties.
+            entries.sort { $0.created > $1.created }
         }
-        // Merge the batches using the catalog's date order and SQLite's binary ID tie break.
-        selected.sort { first, second in
-            if first.created != second.created { return first.created > second.created }
-            return first.id.utf8.lexicographicallyPrecedes(second.id.utf8)
-        }
-        return LocalGalleryDirectory(entries: selected)
+        try Task.checkCancellation()
+        return LocalGalleryDirectory(entries: entries)
     }
     static func availableIDs(store: TransferStore, ids: Set<String>) throws -> Set<String> {
         let requested = Array(ids)

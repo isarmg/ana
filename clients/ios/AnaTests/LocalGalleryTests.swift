@@ -130,6 +130,76 @@ final class LocalGalleryTests: XCTestCase {
         }
     }
 
+    func testDirectoryPaginatesBeyondTheNativeLimitAndKeepsDateAndBinaryIDOrder() throws {
+        try withCatalog(count: 0) { store in
+            let name = String(repeating: "x", count: 6 * 1024 * 1024)
+            for (id, created) in [("a", 1000), ("A", 1000), ("é", 2000)] {
+                let row: [String: Any] = ["source_id": id, "name": name, "media_kind": "photo", "album_id": "",
+                    "created_ms": created, "modified_ms": created + 1, "size": 0, "descriptor": "{}"]
+                try store.gallery(["op": "patch_catalog", "items": [row], "removed_source_ids": []])
+            }
+            var pages = 0
+            let directory = try LocalCatalog.index(store: store, kind: nil, unbacked: false) { store, command in
+                pages += 1
+                return try store.gallery(command)
+            }
+            XCTAssertGreaterThan(pages, 1)
+            XCTAssertEqual(directory.entries.map(\.id), ["é", "A", "a"])
+            XCTAssertEqual(directory.entries.map(\.modified), [2001, 1001, 1001])
+            XCTAssertTrue(directory.entries.allSatisfy { $0.name == name })
+        }
+    }
+
+    func testDirectoryDiscardsPagesWhenTheRevisionChangesBetweenMembershipChunks() throws {
+        try withCatalog(count: 1_001) { store in
+            let members = (0...1_000).map(Self.id)
+            var revision: String?
+            var wrote = false
+            XCTAssertThrowsError(try LocalCatalog.index(store: store, kind: nil, unbacked: false, memberIDs: members) { store, command in
+                if let revision {
+                    XCTAssertEqual(command["revision"] as? String, revision)
+                    if command["source_ids"] as? [String] == [members[1_000]] {
+                        XCTAssertNil(command["after"])
+                        wrote = true
+                        try store.gallery(["op": "patch_catalog", "items": [], "removed_source_ids": [members[0]]])
+                    }
+                }
+                let response = try store.gallery(command)
+                if revision == nil { revision = (response as? [String: Any])?["revision"] as? String }
+                return response
+            }) { error in
+                guard let indexError = error as? LocalCatalog.IndexError, case .stale = indexError else {
+                    return XCTFail("Unexpected error: \(error)")
+                }
+            }
+            XCTAssertTrue(wrote)
+            let current = try LocalCatalog.index(store: store, kind: nil, unbacked: false, memberIDs: members)
+            XCTAssertEqual(current.entries.map(\.id), Array(members.dropFirst().reversed()))
+        }
+    }
+
+    func testDirectoryRepeatsItsFiltersAfterAPinOnlyResponse() throws {
+        try withCatalog(count: 0) { store in
+            var calls = 0
+            let result = try LocalCatalog.index(store: store, kind: "video", unbacked: true, memberIDs: ["one"]) { _, command in
+                calls += 1
+                XCTAssertEqual(command["op"] as? String, "local_index_page")
+                XCTAssertEqual(command["media_kind"] as? String, "video")
+                XCTAssertEqual(command["unbacked"] as? Bool, true)
+                XCTAssertEqual(command["source_ids"] as? [String], ["one"])
+                XCTAssertNil(command["after"])
+                if calls == 1 {
+                    XCTAssertNil(command["revision"])
+                    return ["revision": "pin"]
+                }
+                XCTAssertEqual(command["revision"] as? String, "pin")
+                return ["rows": [[String: Any]]()]
+            }
+            XCTAssertEqual(calls, 2)
+            XCTAssertTrue(result.entries.isEmpty)
+        }
+    }
+
     func testAvailableIDsKeepOnlyVisibleCatalogRowsAcrossBatches() throws {
         try withCatalog(count: 2_011) { store in
             let removed = [Self.id(0), Self.id(1000), Self.id(2010)]

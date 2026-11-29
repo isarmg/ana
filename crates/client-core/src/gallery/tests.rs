@@ -788,3 +788,182 @@ fn available_ids_can_continue_after_a_short_page_before_an_exceptional_key() {
     assert_eq!(page(Some(large.as_str())), json!(["c"]));
     assert_eq!(page(Some("c")), json!([]));
 }
+
+#[test]
+fn index_pages_use_binary_primary_key_order_and_the_existing_catalog_filters() {
+    let root = tempfile::tempdir().unwrap();
+    let client = open(&root.path().join("client.sqlite"));
+    client
+        .lock_connection()
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE sequence(i) AS (
+             VALUES(0) UNION ALL SELECT i+1 FROM sequence WHERE i<16000
+         )
+         INSERT INTO local_catalog
+             (source_id,name,media_kind,album_id,created_ms,modified_ms,size,descriptor,available)
+         SELECT printf('media-%06d',i),'name','photo','album',i,-i,8,'{}',1 FROM sequence;
+         INSERT INTO local_catalog VALUES ('é','utf8','photo','album',1,-1,8,'{}',3),
+             ('😀','emoji','photo','album',1,-1,8,'{}',1),
+             ('video','video','video','album',1,-1,8,'{}',1),
+             ('staged','staged','photo','album',1,-1,8,'{}',2),
+             ('elsewhere','other album','photo','other',1,-1,8,'{}',1);",
+        )
+        .unwrap();
+    let request = |revision: Option<&Value>, after: Option<&Value>| {
+        call(
+            &client,
+            json!({"op":"local_index_page","album":"album","media_kind":"photo",
+            "unbacked":true,"revision":revision,"after":after}),
+        )
+        .unwrap()
+    };
+    let first = request(None, None);
+    let first_rows = first["rows"].as_array().unwrap();
+    assert_eq!(first_rows.len(), 16_000);
+    assert_eq!(first_rows[0]["source_id"], "media-000000");
+    assert_eq!(first_rows[15_999]["source_id"], "media-015999");
+    let last = request(first.get("revision"), first.get("next"));
+    assert!(last.get("revision").is_none());
+    assert!(last.get("next").is_none());
+    assert_eq!(
+        last["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["source_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["media-016000", "é", "😀"]
+    );
+
+    let query = format!(
+        "EXPLAIN QUERY PLAN {}",
+        LOCAL_QUERIES.index_paging.all_after
+    );
+    let mut connection = client.lock_connection().unwrap();
+    let plan = connection
+        .prepare(sqlx::AssertSqlSafe(query.as_str()))
+        .unwrap()
+        .query_map(params!["album", "photo", true, 1, 17], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("SEARCH c USING INDEX") && step.contains("(source_id>?)")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.contains("TEMP B-TREE FOR ORDER BY")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn index_continuation_is_fenced_by_the_revision_and_keeps_selected_chunk_filters() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("client.sqlite");
+    let client = open(&db);
+    let other = open(&db);
+    let mut first = local_asset(6);
+    let mut second = local_asset(12);
+    let name = "x".repeat(5 * 1024 * 1024);
+    first["name"] = json!(name);
+    second["name"] = json!(name);
+    call(&client, json!({"op":"patch_catalog","items":[first,second,local_asset(18)],"removed_source_ids":[]})).unwrap();
+    let page = |client: &Client, revision: &Value, after: &Value, ids: &[&str]| {
+        call(
+            client,
+            json!({"op":"local_index_page","unbacked":false,
+            "album":"a","media_kind":"video","source_ids":ids,"revision":revision,"after":after}),
+        )
+    };
+    let selected = [
+        "media-000012",
+        "media-000018",
+        "media-000006",
+        "media-000012",
+        "missing",
+    ];
+    let initial = page(&client, &Value::Null, &Value::Null, &selected).unwrap();
+    let pin = &initial["revision"];
+    let cursor = &initial["next"];
+    assert_eq!(initial["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(initial["rows"][0]["source_id"], "media-000006");
+    assert_eq!(initial["rows"][0]["name"], name);
+    let last = page(&client, pin, cursor, &selected).unwrap();
+    assert_eq!(last["rows"][0]["source_id"], "media-000012");
+    assert_eq!(last["rows"][0]["name"], name);
+    assert_eq!(last["rows"][1]["source_id"], "media-000018");
+    assert!(last.get("next").is_none());
+    let chunk = page(&client, pin, &Value::Null, &["media-000018"]).unwrap();
+    assert_eq!(chunk, json!({"rows":[last["rows"][1]]}));
+    assert_eq!(
+        page(&client, pin, &Value::Null, &[]).unwrap(),
+        json!({"rows":[]})
+    );
+    assert!(page(&client, &Value::Null, cursor, &selected).is_err());
+    assert!(page(&client, pin, &json!(i64::MAX), &selected).is_err());
+    assert!(page(&client, pin, &Value::Null, &[""; 1001]).is_err());
+    assert_eq!(
+        page(&other, pin, cursor, &selected).unwrap(),
+        json!({"stale":true})
+    );
+
+    call(
+        &other,
+        json!({"op":"patch_catalog","items":[],"removed_source_ids":["media-000012"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        page(&client, pin, cursor, &selected).unwrap(),
+        json!({"stale":true})
+    );
+    let updated = page(&client, &Value::Null, &Value::Null, &selected).unwrap();
+    assert_eq!(updated["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(updated["rows"][1]["source_id"], "media-000018");
+    call(
+        &client,
+        json!({"op":"patch_catalog","items":[],"removed_source_ids":["media-000006"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        page(&client, &updated["revision"], &Value::Null, &selected).unwrap(),
+        json!({"stale":true})
+    );
+}
+
+#[test]
+fn index_singleton_handshake_preserves_a_large_utf8_row_and_can_continue() {
+    let root = tempfile::tempdir().unwrap();
+    let client = open(&root.path().join("client.sqlite"));
+    let large = "媒".repeat(3 * 1024 * 1024);
+    let mut first = local_asset(1);
+    first["name"] = json!(large);
+    call(
+        &client,
+        json!({"op":"patch_catalog","items":[first,local_asset(2)],"removed_source_ids":[]}),
+    )
+    .unwrap();
+    let initial = call(&client, json!({"op":"local_index_page","unbacked":false})).unwrap();
+    assert_eq!(initial.as_object().unwrap().len(), 1);
+    let page = |after: &Value| {
+        call(
+            &client,
+            json!({"op":"local_index_page","unbacked":false,
+            "revision":initial["revision"],"after":after}),
+        )
+        .unwrap()
+    };
+    let first = page(&Value::Null);
+    assert!(first.get("revision").is_none());
+    assert_eq!(first["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(first["rows"][0]["name"], large);
+    let last = page(&first["next"]);
+    assert_eq!(last["rows"][0]["source_id"], "media-000002");
+    assert!(last.get("next").is_none());
+}

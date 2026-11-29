@@ -350,9 +350,17 @@ struct LocalGalleryScreen: View {
             func readDirectory() async throws {
                 let membership = photoChanges.membership(for: query.album)
                 let revision = photoChanges.revision
-                let reader = Task.detached {
-                    try LocalCatalog.index(store: store, kind: query.kind, unbacked: query.unbacked,
-                        memberIDs: membership.sourceIDs())
+                let reader = Task.detached { () throws -> LocalGalleryDirectory? in
+                    let memberIDs = try membership.sourceIDs()
+                    for attempt in 0..<2 {
+                        do {
+                            return try LocalCatalog.index(store: store, kind: query.kind, unbacked: query.unbacked,
+                                memberIDs: memberIDs)
+                        } catch LocalCatalog.IndexError.stale {
+                            if attempt == 0 { try await Task.sleep(for: .milliseconds(100)) }
+                        }
+                    }
+                    return nil
                 }
                 let next = try await withTaskCancellationHandler {
                     try await reader.value
@@ -365,7 +373,14 @@ struct LocalGalleryScreen: View {
                     queuedRefresh = true; queuedScan = true
                     return
                 }
-                guard query.album == nil || revision == photoChanges.revision else { queuedRefresh = true; return }
+                guard (query.album == nil && status == .authorized) || revision == photoChanges.revision else {
+                    queuedRefresh = true; return
+                }
+                guard let next else {
+                    if loadedQuery != query { directory = LocalGalleryDirectory(); details.stop(); loadedQuery = nil }
+                    message = "本地图库正在更新，请稍后重试"
+                    return
+                }
                 directory = next
                 if loadedQuery != query { scrollAnchor = next.entries.first?.id }
                 loadedQuery = query

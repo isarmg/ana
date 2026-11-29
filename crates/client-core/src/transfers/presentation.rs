@@ -1,13 +1,14 @@
 //! Revision-fenced, bounded reads for the mobile transfer list.
 
 use crate::{
-    database::connection::{params, Connection, Parameters, Row, Transaction},
+    contract::JsonRowBudget,
+    database::connection::{params, Parameters, Row, Transaction},
     Client, ClientError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::io::{self, Write as _};
+use std::io;
 
 macro_rules! recent_batch_order {
     () => {
@@ -174,34 +175,7 @@ const MAX_CURSOR_BYTES: usize = 256;
 
 struct PageBudget {
     rows: usize,
-    bytes: usize,
-}
-
-impl PageBudget {
-    fn take_bytes(&mut self, row: &Value) -> bool {
-        let mut remaining = RemainingBytes(self.bytes);
-        if serde_json::to_writer(&mut remaining, row).is_err() || remaining.write_all(b",").is_err()
-        {
-            return false;
-        }
-        self.bytes = remaining.0;
-        true
-    }
-}
-
-struct RemainingBytes(usize);
-impl io::Write for RemainingBytes {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(bytes.len())
-            .ok_or(io::ErrorKind::WriteZero)?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    bytes: JsonRowBudget,
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
@@ -361,7 +335,7 @@ impl Page {
         let mut statement = tx.prepare(query)?;
         for result in statement.query_map(params![position.after, limit], decode)? {
             let (rowid, row) = result?;
-            if position.fragment_offset.is_some() || budget.rows == 0 || !budget.take_bytes(&row) {
+            if position.fragment_offset.is_some() || budget.rows == 0 || !budget.bytes.take(&row) {
                 // Finish any normal rows before sending a fragment for the next one.
                 if self.items.is_empty() && self.automatic_uploads.is_empty() {
                     let (piece, next) = fragment(&row, rowid, position)?;
@@ -393,7 +367,7 @@ impl Page {
             page.batches = read_rows(tx, BATCH_SUMMARIES, params![], batch_summary)?;
             page.batches.reverse();
             for summary in &page.batches {
-                if !budget.take_bytes(summary) {
+                if !budget.bytes.take(summary) {
                     return Err(ClientError::InvalidContract(
                         "presentation batch summaries exceed budget".into(),
                     ));
@@ -455,7 +429,7 @@ impl Client {
         }
         let cursor = cursor.map(Cursor::parse).transpose()?;
         let mut connection = self.lock_connection()?;
-        let revision = self.presentation_revision(&mut connection)?;
+        let revision = self.read_revision(&mut connection)?;
         if cursor
             .as_ref()
             .is_some_and(|cursor| cursor.revision != revision)
@@ -472,30 +446,18 @@ impl Client {
             cursor.map(|cursor| cursor.position),
             PageBudget {
                 rows: MAX_PAGE_ROWS,
-                bytes: MAX_PAGE_BYTES,
+                bytes: JsonRowBudget::new(MAX_PAGE_BYTES),
             },
         )?;
         tx.commit()?;
 
         // A commit on another connection can land between the first probe
         // and the SQL snapshot. Do not stitch that page onto the old revision.
-        let current = self.presentation_revision(&mut connection)?;
+        let current = self.read_revision(&mut connection)?;
         if revision != current {
             return Ok(json!({ "revision": current, "stale": true }));
         }
         page.response(revision, next)
-    }
-
-    fn presentation_revision(&self, connection: &mut Connection) -> Result<String, ClientError> {
-        let (changes, data_version): (i64, i64) = connection.query_row(
-            "SELECT total_changes(), data_version FROM pragma_data_version",
-            params![],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        Ok(format!(
-            "{}:{changes}:{data_version}",
-            self.presentation_epoch
-        ))
     }
 }
 

@@ -60,7 +60,7 @@ class GalleryNavigationInstrumentedTest {
                 val target = context
                 val profile = SecureConfig(target).profile
                 val handle = TransferStore.open(target, profile).handle
-                val nativeCount = LocalCatalog.index(handle, null, null, false).size
+                val nativeCount = LocalCatalog.availableIds(handle).size
                 val mediaCounts = listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
                     .map { collection ->
                         target.contentResolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), null, null, null)

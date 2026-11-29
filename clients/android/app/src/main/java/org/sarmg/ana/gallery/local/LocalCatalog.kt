@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.ContentUris
 import android.provider.MediaStore
 import android.database.Cursor
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -129,11 +131,46 @@ internal object LocalCatalog {
         }
         return Page(rows, true)
     }
-    fun index(h: Long, album: String?, kind: String?, unbacked: Boolean): List<JSONObject> {
-        val rows = TransferStore.gallery(h, "local_index", JSONObject().put("album", album ?: JSONObject.NULL)
-            .put("media_kind", kind ?: JSONObject.NULL).put("unbacked", unbacked)) as JSONArray
-        return (0 until rows.length()).map(rows::getJSONObject)
+    /** A retired database revision leaves the preceding directory intact. */
+    suspend fun directory(h: Long, album: String?, kind: String?, unbacked: Boolean): LocalGalleryDirectory? {
+        val operation = currentCoroutineContext()
+        val entries = mutableListOf<LocalGalleryEntry>()
+        val cursors = mutableSetOf<Long>()
+        var revision: String? = null
+        var after: Long? = null
+        while (true) {
+            operation.ensureActive()
+            val fields = JSONObject().put("album", album ?: JSONObject.NULL).put("media_kind", kind ?: JSONObject.NULL)
+                .put("unbacked", unbacked).put("revision", revision).put("after", after)
+            val page = TransferStore.gallery(h, "local_index_page", fields) as JSONObject
+            operation.ensureActive()
+            if (page.opt("stale") == true) return null
+            val initial = revision == null
+            if (initial) {
+                revision = page.get("revision") as String
+                check(revision.isNotBlank()) { "本地图库版本无效" }
+            }
+            if (!page.has("rows")) {
+                check(initial && !page.has("next")) { "本地图库分页结果缺少项目" }
+                continue
+            }
+            val rows = page.getJSONArray("rows")
+            for (index in 0 until rows.length()) entries += LocalGalleryEntry.from(rows.getJSONObject(index))
+            if (!page.has("next")) break
+            val next = when (val cursor = page.get("next")) {
+                is Int -> cursor.toLong()
+                is Long -> cursor
+                else -> error("本地图库分页游标无效")
+            }
+            check(rows.length() > 0 && cursors.add(next)) { "本地图库分页游标未前进" }
+            after = next
+        }
+        // Kotlin's stable sort keeps the native BINARY source order within each timestamp.
+        entries.sortByDescending(LocalGalleryEntry::created)
+        operation.ensureActive()
+        return LocalGalleryDirectory.fromOrderedEntries(entries)
     }
+
     fun items(h: Long, ids: List<String>): List<JSONObject> {
         if (ids.isEmpty()) return emptyList()
         require(ids.size <= 1000)

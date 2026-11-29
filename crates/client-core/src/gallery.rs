@@ -7,6 +7,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::LazyLock};
 
+mod index;
+
 const MAX_LOOKUP_IDS: usize = 1000;
 const MAX_SOURCE_ID_BYTES: usize = 4096;
 const SOURCE_IDS_PAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -38,6 +40,14 @@ pub enum GalleryCommand {
         media_kind: Option<String>,
         unbacked: bool,
         source_ids: Option<Vec<String>>,
+    },
+    LocalIndexPage {
+        album: Option<String>,
+        media_kind: Option<String>,
+        unbacked: bool,
+        source_ids: Option<Vec<String>>,
+        revision: Option<String>,
+        after: Option<i64>,
     },
     LocalItems {
         source_ids: Vec<String>,
@@ -200,6 +210,7 @@ struct LocalQuery {
     page: String,
     index: String,
     index_by_source: String,
+    index_paging: index::Queries,
     items: String,
 }
 static LOCAL_QUERIES: LazyLock<LocalQuery> = LazyLock::new(LocalQuery::new);
@@ -223,13 +234,17 @@ impl LocalQuery {
             r#"c.available IN (1,3) AND (?1 IS NULL OR c.album_id=?1) AND (?2 IS NULL OR c.media_kind=?2)
                     AND (NOT ?3 OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0 AND bi.state='blocked') OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0 AND bi.state='pending') OR NOT EXISTS(SELECT 1 FROM source_resource_sets s WHERE s.source_id=c.source_id AND s.modified_ms=c.modified_ms AND s.originals=(SELECT COUNT(*) FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job} AND j.role!='thumbnail' AND j.state='complete') AND NOT EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state!='complete')) OR EXISTS(SELECT 1 FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job} AND EXISTS(SELECT 1 FROM gallery_state WHERE snapshot_complete=1) AND NOT EXISTS(SELECT 1 FROM gallery_assets g,json_each(g.summary,'$.resources') gr WHERE g.asset_id=r.asset_id AND json_extract(gr.value,'$.resource_id')=r.resource_id)))"#
         );
-        let index = format!("SELECT c.source_id,c.name,c.media_kind,c.created_ms,c.modified_ms FROM local_catalog c WHERE {filter}");
+        let index = format!(
+            "SELECT {} FROM local_catalog c WHERE {filter}",
+            index::FIELDS
+        );
         let order = "ORDER BY c.created_ms DESC,c.source_id";
         Self {
             page: format!("{detail_select} WHERE {filter} {order} LIMIT ?4 OFFSET ?5"),
             index: format!("{index} {order}"),
             // A separate statement lets SQLite seek the source_id index for album members.
-            index_by_source: format!("{index} AND c.source_id IN (SELECT value FROM json_each(?4)) {order}"),
+            index_by_source: format!("{index} {} {order}", index::SELECTED),
+            index_paging: index::Queries::new(&filter),
             items: format!("{detail_select} WHERE c.available IN (1,3) AND c.source_id IN (SELECT value FROM json_each(?1)) {order}"),
         }
     }
@@ -381,17 +396,31 @@ impl Client {
                 };
                 let mut q = connection.prepare(sqlx::AssertSqlSafe(sql.as_str()))?;
                 let rows = q
-                    .query_map(arguments, |row| {
-                        Ok(json!({
-                            "source_id": row.get::<_, String>(0)?,
-                            "name": row.get::<_, String>(1)?,
-                            "media_kind": row.get::<_, String>(2)?,
-                            "created_ms": row.get::<_, i64>(3)?,
-                            "modified_ms": row.get::<_, i64>(4)?,
-                        }))
-                    })?
+                    .query_map(arguments, index::row)?
                     .collect::<Result<Vec<_>, _>>()?;
                 return Ok(Value::Array(rows));
+            }
+            GalleryCommand::LocalIndexPage {
+                album,
+                media_kind,
+                unbacked,
+                source_ids,
+                revision,
+                after,
+            } => {
+                return index::page(
+                    self,
+                    &mut connection,
+                    &LOCAL_QUERIES.index_paging,
+                    index::Request {
+                        album: album.as_deref(),
+                        media_kind: media_kind.as_deref(),
+                        unbacked,
+                        source_ids: source_ids.as_deref(),
+                        revision: revision.as_deref(),
+                        after,
+                    },
+                );
             }
             GalleryCommand::LocalAvailableIds { source_ids, after } => {
                 return local_available_ids(&mut connection, source_ids, after);
@@ -439,6 +468,7 @@ impl Client {
         let value = match command {
             GalleryCommand::LocalPage { .. }
             | GalleryCommand::LocalIndex { .. }
+            | GalleryCommand::LocalIndexPage { .. }
             | GalleryCommand::LocalItems { .. }
             | GalleryCommand::LocalAvailableIds { .. }
             | GalleryCommand::IsExcluded { .. }

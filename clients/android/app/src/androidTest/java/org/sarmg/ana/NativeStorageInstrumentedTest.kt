@@ -114,11 +114,11 @@ class NativeStorageInstrumentedTest {
         } finally { NativeBridgeV1.close(handle) }
     }
 
-    @Test fun completeGalleryDirectoryAndVisibleDetailsHaveNo150ItemLimit() {
+    @Test fun completeGalleryDirectoryAndVisibleDetailsHaveNo150ItemLimit() = runBlocking {
         val handle = open(storage())
         try {
             catalog(handle, 10_003)
-            val directory = LocalGalleryDirectory.from(LocalCatalog.index(handle, null, null, false))
+            val directory = checkNotNull(LocalCatalog.directory(handle, null, null, false))
             assertEquals(10_003, directory.entries.size)
             assertEquals("media-10002", directory.entries.first().id)
             assertEquals("media-0", directory.entries.last().id)
@@ -127,8 +127,37 @@ class NativeStorageInstrumentedTest {
             val details = LocalCatalog.items(handle, listOf("media-10002", "media-150", "media-0", "missing"))
             assertEquals(setOf("media-10002", "media-150", "media-0"), details.map { it.getString("source_id") }.toSet())
             assertTrue(details.all { it.getString("backup_state") == "unknown" })
-            val videos = LocalCatalog.index(handle, "a", "video", true)
-            assertEquals((0 until 10_003).reversed().filter { it % 6 == 0 }.map { "media-$it" }, videos.map { it.getString("source_id") })
+            val videos = checkNotNull(LocalCatalog.directory(handle, "a", "video", true))
+            assertEquals((0 until 10_003).reversed().filter { it % 6 == 0 }.map { "media-$it" }, videos.entries.map { it.id })
+        } finally { NativeBridgeV1.close(handle) }
+    }
+
+    @Test fun galleryDirectoryPreservesOversizedRowsAndNativeTieOrder() = runBlocking {
+        val handle = open(storage())
+        fun item(id: String, name: String, time: Long) = JSONObject().put("source_id", id).put("name", name)
+            .put("media_kind", "photo").put("album_id", "a").put("created_ms", time).put("modified_ms", 1)
+            .put("size", 1).put("descriptor", "{}")
+        fun patch(vararg items: JSONObject) {
+            TransferStore.gallery(handle, "patch_catalog", JSONObject().put("items", JSONArray(items.toList()))
+                .put("removed_source_ids", JSONArray()))
+        }
+        try {
+            val name = "开头" + "x".repeat(8 * 1024 * 1024) + "结尾📸"
+            val bmp = "\uE000"
+            val supplementary = "\uD800\uDC00"
+            patch(item(supplementary, "historical", 1), item(bmp, "historical", 1), item("a", name, 1))
+
+            val page = TransferStore.gallery(handle, "local_index_page", JSONObject().put("unbacked", false)) as JSONObject
+            val next = JSONObject().put("unbacked", false).put("revision", page.getString("revision"))
+            if (page.has("next")) next.put("after", page.getLong("next"))
+            patch(item("new", "newest", 2))
+            val stale = TransferStore.gallery(handle, "local_index_page", next) as JSONObject
+            assertTrue(stale.getBoolean("stale"))
+            assertFalse(stale.has("rows"))
+
+            val updated = checkNotNull(LocalCatalog.directory(handle, null, null, false))
+            assertEquals(listOf("new", "a", bmp, supplementary), updated.entries.map { it.id })
+            assertTrue("The oversized row name must remain exact", name == updated.entries[1].name)
         } finally { NativeBridgeV1.close(handle) }
     }
 

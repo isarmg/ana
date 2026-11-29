@@ -3,9 +3,45 @@
 use crate::{database::OpenStage, StagingError};
 use ana_protocol::{parse_upload_operation, CreateUploadRequest};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{
+    io::{self, Write},
+    path::Path,
+};
 use thiserror::Error;
 use uuid::Uuid;
+
+/// Accounts for a serialized JSON row and its array separator without copying the row.
+pub(crate) struct JsonRowBudget(usize);
+
+impl JsonRowBudget {
+    pub(crate) const fn new(bytes: usize) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn take(&mut self, row: &serde_json::Value) -> bool {
+        let mut remaining = Self(self.0);
+        if serde_json::to_writer(&mut remaining, row).is_err() || remaining.write_all(b",").is_err()
+        {
+            return false;
+        }
+        self.0 = remaining.0;
+        true
+    }
+}
+
+impl Write for JsonRowBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(io::ErrorKind::WriteZero)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ClientError {

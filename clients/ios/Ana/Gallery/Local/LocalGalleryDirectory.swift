@@ -32,7 +32,7 @@ struct LocalGalleryDirectory {
         self.entries = entries
         let grouped = Dictionary(grouping: entries, by: \.day)
         sections = grouped.keys.sorted(by: >).map { LocalGallerySection(id: $0, entries: grouped[$0]!) }
-        positions = Dictionary(uniqueKeysWithValues: entries.enumerated().map { ($0.element.id, $0.offset) })
+        positions = Dictionary(uniqueKeysWithValues: entries.enumerated().lazy.map { ($0.element.id, $0.offset) })
     }
 }
 

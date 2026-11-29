@@ -76,6 +76,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
     var preview by remember { mutableStateOf<JSONObject?>(null) }
     var menu by remember { mutableStateOf(false) }
     var loadedQuery by remember(profile) { mutableStateOf<LocalGalleryQuery?>(null) }
+    var displayedAccess by remember(profile) { mutableStateOf<MediaAccess?>(null) }
     var queuedRefresh by remember { mutableStateOf(false) }
     var queuedScan by remember { mutableStateOf(false) }
     val hasFilters = album != null || kind != null || unbacked
@@ -92,6 +93,19 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
     fun toggle(row: JSONObject) {
         selectionState.toggle(row)
     }
+    fun clearDisplayedDirectory() {
+        directory = LocalGalleryDirectory()
+        details.clear()
+        loadedQuery = null
+        displayedAccess = null
+    }
+    fun clearAuthorizedMedia() {
+        clearDisplayedDirectory()
+        LocalThumbnailCache.invalidate()
+        albums = emptyMap()
+        resetSelection()
+        setPreview(null)
+    }
     fun finishOperation(active: Boolean, refresh: (Boolean) -> Unit) {
         busy = false
         if (active && queuedRefresh) {
@@ -102,46 +116,76 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
         }
     }
     fun load(scan: Boolean = false) {
-        if (busy) { queuedRefresh = true; queuedScan = queuedScan || scan; return }
         val query = LocalGalleryQuery(profile, album, kind, unbacked)
         val changingFilter = query != loadedQuery
+        if (changingFilter && loadedQuery != null) {
+            clearDisplayedDirectory()
+            setPreview(null)
+        }
+        if (busy) {
+            if (scan) displayedAccess?.let { displayed ->
+                // A partial selection may change before its permission flags do.
+                val current = MediaAccess.read(context)
+                if (current != displayed || !current.photos || !current.videos) clearAuthorizedMedia()
+            }
+            queuedRefresh = true; queuedScan = queuedScan || scan
+            return
+        }
         if (changingFilter) entryGeneration++
         busy = true
         scope.launch {
             try {
-                if (!LocalCatalog.hasAccess(context)) {
-                    directory = LocalGalleryDirectory()
-                    details.clear()
-                    LocalThumbnailCache.invalidate()
-                    albums = emptyMap()
-                    resetSelection()
+                val access = MediaAccess.read(context)
+                if (!access.any) {
+                    clearAuthorizedMedia()
                     notice = ""
-                    setPreview(null)
-                    loadedQuery = null
                     return@launch
                 }
+                val fullAccess = access.photos && access.videos
+                fun stillAuthorized(): Boolean {
+                    if (MediaAccess.read(context) == access && (fullAccess || !queuedScan)) return true
+                    clearAuthorizedMedia()
+                    queuedRefresh = true
+                    queuedScan = true
+                    return false
+                }
                 val h = withContext(Dispatchers.IO) { TransferStore.open(context, profile).handle }
-                suspend fun readDirectory() {
-                    val next = withContext(Dispatchers.IO) { LocalGalleryDirectory.from(LocalCatalog.index(h, query.album, query.kind, query.unbacked)) }
-                    if (query != LocalGalleryQuery(profile, album, kind, unbacked)) { queuedRefresh = true; return }
-                    directory = next; details.clear(); loadedQuery = query; notice = ""
+                suspend fun readDirectory(authorizedSources: Set<String>? = null): Boolean {
+                    repeat(2) { attempt ->
+                        val next = withContext(Dispatchers.IO) { LocalCatalog.directory(h, query.album, query.kind, query.unbacked) }
+                        if (!stillAuthorized()) return false
+                        if (query != LocalGalleryQuery(profile, album, kind, unbacked)) { queuedRefresh = true; return false }
+                        if (next != null) {
+                            if (authorizedSources != null && next.entries.any { it.id !in authorizedSources }) {
+                                notice = "图库访问范围已改变，请重新进入图库"
+                                return false
+                            }
+                            directory = next; details.clear(); loadedQuery = query; displayedAccess = access; notice = ""
+                            return true
+                        }
+                        if (attempt == 0) delay(150)
+                    }
+                    notice = "图库正在更新，请稍后刷新"
+                    return true
                 }
                 // Render the committed directory while the system catalog is being reconciled.
-                val fullAccess = LocalCatalog.hasFullAccess(context)
-                if (fullAccess) readDirectory() else {
+                if (fullAccess) {
+                    if (!readDirectory()) return@launch
+                } else {
                     directory = LocalGalleryDirectory(); details.clear(); LocalThumbnailCache.invalidate()
                     entryGeneration++
                 }
                 if (changingFilter) gridState.requestScrollToItem(0)
                 if (scan || !fullAccess) {
                     val catalog = withContext(Dispatchers.IO) { LocalCatalog.refresh(context, h, profile) }
+                    if (!stillAuthorized()) return@launch
                     if (catalog != null) {
                         albums = catalog.albums
                         selectionState.values = selectionState.values.filterKeys { it in catalog.sources }
                         val previewId = preview?.getString("source_id")
                         if (previewId != null && previewId !in catalog.sources) setPreview(null)
                         LocalThumbnailCache.invalidate(catalog.changes)
-                        readDirectory()
+                        readDirectory(if (fullAccess) null else catalog.sources)
                     }
                 }
             } catch (e: CancellationException) { throw e
@@ -151,10 +195,10 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
         }
     }
     fun selectScope(day: String? = null) {
-        if (!selectionState.active || busy || !LocalCatalog.hasAccess(context)) return
+        val query = LocalGalleryQuery(profile, album, kind, unbacked)
+        if (!selectionState.active || busy || loadedQuery != query || !LocalCatalog.hasAccess(context)) return
         busy = true
         val generation = selectionState.generation
-        val query = LocalGalleryQuery(profile, album, kind, unbacked)
         val entries = if (day == null) directory.entries else directory.days[day].orEmpty()
         scope.launch {
             try {
@@ -176,6 +220,8 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
         }
     }
     fun openEntry(entry: LocalGalleryEntry, select: Boolean = selectionState.active) {
+        val query = LocalGalleryQuery(profile, album, kind, unbacked)
+        if (loadedQuery != query) return
         // Preview taps supersede one another; independent selection taps do not.
         if (!select) previewGeneration++
         // A selection intent owns the UI even while its details are still loading.
@@ -185,7 +231,6 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
         }
         val previewRequest = previewGeneration
         val generation = entryGeneration
-        val query = LocalGalleryQuery(profile, album, kind, unbacked)
         scope.launch {
             try {
                 val row = details.resolve(context, profile, entry)

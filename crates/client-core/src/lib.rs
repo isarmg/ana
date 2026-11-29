@@ -20,7 +20,7 @@ pub use gallery::GalleryCommand;
 pub use platform::fs_safety::Error as StagingError;
 pub use transfers::{TransferCommand, TransferRequest};
 
-use database::connection::Connection;
+use database::connection::{params, Connection};
 use std::{
     path::Path,
     sync::{Mutex, MutexGuard},
@@ -38,6 +38,18 @@ impl Client {
         self.connection
             .lock()
             .map_err(|_| ClientError::StateLockPoisoned)
+    }
+
+    fn read_revision(&self, connection: &mut Connection) -> Result<String, ClientError> {
+        let (changes, data_version): (i64, i64) = connection.query_row(
+            "SELECT total_changes(), data_version FROM pragma_data_version",
+            params![],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(format!(
+            "{}:{changes}:{data_version}",
+            self.presentation_epoch
+        ))
     }
 
     pub fn open(path: impl AsRef<Path>, config: ClientConfig) -> Result<Self, ClientError> {
