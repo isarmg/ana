@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Inventory the actual resolved Android release runtime graph and upstream licenses."""
 import argparse
+from email.utils import parsedate_to_datetime
 import hashlib
 import io
 import json
@@ -20,6 +21,8 @@ MAX_DOCUMENT=2*1024*1024
 MAX_COMPONENTS=2048
 MAX_PARENT_DEPTH=16
 MAX_GRAPH_BYTES=512*1024*1024
+MAX_FETCH_ATTEMPTS=3
+MAX_RETRY_AFTER=30
 MEDIA3_FONT_ARTIFACT='media3-ui-1.9.2.aar'
 MEDIA3_FONT_ENTRY='res/font/roboto_medium_numbers.ttf'
 MEDIA3_FONT_SHA256='acbf6c59d8c5765ffa9af2a839249e2800e0b107aad4045cf5c070765fa29322'
@@ -50,12 +53,39 @@ class PublicRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(request,fp,code,message,headers,newurl)
 
 
+def retry_delay(value, fallback):
+    if value is None:
+        return fallback
+    value = value.strip()
+    if re.fullmatch(r'[0-9]+', value):
+        digits = value.lstrip('0')
+        if len(digits) > len(str(MAX_RETRY_AFTER)):
+            return MAX_RETRY_AFTER
+        return min(int(digits or '0'), MAX_RETRY_AFTER)
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return min(max(date.timestamp() - time.time(), 0), MAX_RETRY_AFTER)
+    except (ValueError, OverflowError):
+        pass
+    return fallback
+
+
 def fetch(url,maximum):
+    url=https(url)
     opener=urllib.request.build_opener(PublicRedirect())
-    with opener.open(https(url),timeout=30) as response:
-        value=response.read(maximum+1)
-    if len(value)>maximum:raise ValueError('runtime upstream material exceeds its bound')
-    return value
+    for attempt in range(MAX_FETCH_ATTEMPTS):
+        try:
+            with opener.open(url,timeout=30) as response:
+                value=response.read(maximum+1)
+            if len(value)>maximum:raise ValueError('runtime upstream material exceeds its bound')
+            return value
+        except urllib.error.HTTPError as error:
+            if error.code!=429 or attempt+1==MAX_FETCH_ATTEMPTS:
+                raise
+            retry_after=error.headers.get('Retry-After') if error.headers is not None else None
+            error.close()
+            time.sleep(retry_delay(retry_after, 2**(attempt+1)))
 
 
 def fields(value,required):

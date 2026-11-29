@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise real Gradle metadata aliases and the pinned Maven byte validator."""
+from email.utils import formatdate
 import hashlib
 import io
 import json
@@ -10,7 +11,7 @@ import tempfile
 import unittest
 import urllib.error
 import zipfile
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import importlib.util
 
@@ -108,6 +109,49 @@ class AndroidRuntimeExportTests(unittest.TestCase):
         value = self.sources[url]
         self.assertLessEqual(len(value), maximum)
         return value
+
+    def test_fetch_retries_rate_limits_using_both_retry_after_formats(self):
+        url = self.repository + 'component.aar'
+        now = 1_700_000_000
+        limited = [urllib.error.HTTPError(url, 429, 'rate limited', {'Retry-After': value}, io.BytesIO())
+                   for value in ('3', formatdate(now + 5, usegmt=True))]
+        with patch.object(self.producer.urllib.request, 'build_opener') as opener, \
+             patch.object(self.producer.time, 'time', return_value=now), \
+             patch.object(self.producer.time, 'sleep') as sleep:
+            open_url = opener.return_value.open
+            open_url.side_effect = [*limited, io.BytesIO(b'upstream')]
+            self.assertEqual(self.producer.fetch(url, 8), b'upstream')
+        self.assertIsInstance(opener.call_args.args[0], self.producer.PublicRedirect)
+        self.assertEqual(open_url.call_args_list, [call(url, timeout=30)] * 3)
+        self.assertEqual(sleep.call_args_list, [call(3), call(5)])
+        self.assertTrue(all(error.fp.closed for error in limited))
+
+    def test_fetch_caps_wait_and_propagates_persistent_rate_limit(self):
+        url = self.repository + 'component.aar'
+        limited = [urllib.error.HTTPError(url, 429, 'rate limited', {'Retry-After': value}, None)
+                   for value in ('9999999999999999999999', 'invalid', '60')]
+        with patch.object(self.producer.urllib.request, 'build_opener') as opener, \
+             patch.object(self.producer.time, 'sleep') as sleep:
+            open_url = opener.return_value.open
+            open_url.side_effect = limited
+            with self.assertRaises(urllib.error.HTTPError) as failed:
+                self.producer.fetch(url, 8)
+        self.assertIs(failed.exception, limited[-1])
+        self.assertEqual(open_url.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(30), call(4)])
+
+    def test_fetch_propagates_other_http_errors_without_retry(self):
+        url = self.repository + 'component.aar'
+        for code in (404, 503):
+            with self.subTest(code=code), patch.object(self.producer.urllib.request, 'build_opener') as opener, \
+                 patch.object(self.producer.time, 'sleep') as sleep:
+                error = urllib.error.HTTPError(url, code, 'upstream unavailable', None, None)
+                opener.return_value.open.side_effect = error
+                with self.assertRaises(urllib.error.HTTPError) as failed:
+                    self.producer.fetch(url, 8)
+                self.assertIs(failed.exception, error)
+                opener.return_value.open.assert_called_once_with(url, timeout=30)
+                sleep.assert_not_called()
 
     def test_real_metadata_aliases_and_classifier_bind_exact_published_bytes(self):
         self.assertEqual(self.export["configuration"], "releaseRuntimeClasspath")
