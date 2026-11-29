@@ -52,12 +52,6 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
         val session = TransferStore.open(applicationContext, profile)
         val handle = session.handle
         val staging = session.paths.staging
-        var snapshot = BackupSnapshot(
-            state = "running",
-            message = "正在准备备份",
-            lastRunAt = System.currentTimeMillis(),
-            lastSuccessAt = config.snapshot().lastSuccessAt,
-        )
         val telemetrySession = TransferTelemetry.uploads.begin(profile)
         try {
             val api = BackupApi(credentials.server, credentials.token)
@@ -77,13 +71,12 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                     MobileContractV1.requireIdentity(job)
                     try {
                         val filename = job.getJSONObject("request").getString("filename")
-                        snapshot = snapshot.copy(message = "正在上传：$filename", currentItem = filename)
-                        publish(config, credentials, snapshot, "上传资源", 0, 0)
-                        val uploaded = uploadJob(api, handle, job, profile, telemetrySession, ::checkCurrent)
-                        snapshot = snapshot.copy(uploadedBytes = snapshot.uploadedBytes + uploaded)
+                        checkCurrent()
+                        showForeground("正在上传：$filename")
+                        uploadJob(api, handle, job, profile, telemetrySession, ::checkCurrent)
                         resourceCount++
                     } catch (error: ConfigStorageException) {
-                        // The job can already be active before the first progress snapshot is written.
+                        // Keep an active job retryable if credentials become unavailable mid-upload.
                         try {
                             TransferStore.command(handle, "fail_upload", JSONObject().put("job_id", job.getString("job_id"))
                                 .put("error", "本地配置不可用，原任务可在配置恢复后继续").put("retryable", true)
@@ -102,8 +95,8 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 if (resourceCount >= MAX_UPLOAD_ITEMS) return Result.retry()
                 val batchId = item.getString("batch_id")
                 // A failure in foreground scheduling must leave the selection pending.
-                snapshot = snapshot.copy(message = "正在准备所选原始文件", currentItem = "")
-                publish(config, credentials, snapshot, "准备", 0, 0)
+                checkCurrent()
+                showForeground("正在准备所选原始文件")
                 try {
                     SelectedMedia.prepare(applicationContext, handle, staging, batchId, item, ::checkCurrent)
                 } catch (error: CancellationException) { throw error }
@@ -116,12 +109,8 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
             }
             var automaticMore = false
             if (automatic) {
-                if (!preferences.camera && preferences.albums.isEmpty()) {
-                    config.saveSnapshot(snapshot.copy(state = "waiting", message = "请在设置中选择自动备份相册"), credentials)
-                    return Result.success()
-                }
-                if (!hasMediaAccess(preferences)) {
-                    config.saveSnapshot(snapshot.copy(state = "waiting", message = "自动扫描需要重新授权访问"), credentials)
+                checkCurrent()
+                if ((!preferences.camera && preferences.albums.isEmpty()) || !hasMediaAccess(preferences)) {
                     return Result.success()
                 }
                 if (resourceCount >= MAX_UPLOAD_ITEMS) return Result.retry()
@@ -133,7 +122,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                         if (resourceCount >= MAX_UPLOAD_ITEMS) throw RunWindowComplete()
                     })
                 if (scan.error != null) {
-                    config.saveSnapshot(snapshot.copy(state = "waiting", message = scan.error), credentials)
+                    checkCurrent()
                     return Result.success()
                 }
                 val replaceMembers = !scan.limitReached && scan.libraryStable &&
@@ -147,9 +136,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
             if (!isCurrent()) return Result.failure()
             val stats = MobileContractV1.requireEnvelope(NativeBridgeV1.stats(handle)).getJSONObject("value")
             val waiting = automaticMore || stats.getLong("retry_wait") > 0 || stats.getLong("ready") > 0 || stats.getLong("discovered") > 0
-            config.saveSnapshot(snapshot.copy(state = if (waiting) "waiting" else "success",
-                message = if (waiting) "等待网络或系统重试；逐项结果见传输列表" else "本轮处理结束；逐项结果见传输列表",
-                currentItem = "", lastSuccessAt = if (waiting) snapshot.lastSuccessAt else System.currentTimeMillis()), credentials)
+            checkCurrent()
             return if (waiting) Result.retry() else Result.success()
         } catch (_: RunWindowComplete) {
             return Result.retry()
@@ -158,8 +145,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
         } catch (error: ConfigStorageException) {
             throw error
         } catch (error: Exception) {
-            if (isCurrent()) config.saveSnapshot(snapshot.copy(state = "waiting",
-                message = error.message ?: "等待网络或系统调度", currentItem = ""), credentials)
+            if (!isCurrent()) return Result.failure()
             return if (uploadFailurePolicy(error).retryable) Result.retry() else Result.failure()
         } finally { TransferTelemetry.uploads.end(profile, telemetrySession) }
     }
@@ -167,7 +153,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
     private class RunWindowComplete : Exception()
 
     private fun uploadJob(api: BackupApi, handle: Long, job: JSONObject, profile: String,
-        telemetrySession: String, checkCurrent: () -> Unit): Long {
+        telemetrySession: String, checkCurrent: () -> Unit) {
         val jobId = job.getString("job_id")
         val request = job.getJSONObject("request")
         val asset = request.getString("source_asset_id")
@@ -188,7 +174,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 val manifest = api.manifest(create.getString("resource_id"))
                 ensureActive()
                 TransferStore.receipt(handle, job, manifest)
-                return 0L
+                return
             }
             check(disposition == "upload") { "服务器返回无效的上传状态" }
             val uploadId = create.getString("upload_id")
@@ -205,7 +191,6 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
             var confirmedBytes = (0 until parts.length()).map(parts::getJSONObject)
                 .filter { it.getInt("index") !in missingIndices }.sumOf { it.getLong("size") }
             TransferTelemetry.uploads.report(profile, telemetrySession, asset, 0, confirmedBytes.toDouble() / total)
-            var uploadedBytes = 0L
             for (position in 0 until missing.length()) {
                 val index = missing.getInt(position)
                 val file = files[index] ?: error("缺少本地分块 $index")
@@ -221,7 +206,6 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 }
                 ensureActive()
                 confirmedBytes += file.length()
-                uploadedBytes += file.length()
             }
             ensureActive()
             val completed = api.complete(uploadId)
@@ -229,10 +213,8 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
             val manifest = api.manifest(completed.getString("resource_id"))
             ensureActive()
             TransferStore.receipt(handle, job, manifest, completed)
-            return uploadedBytes
         } catch (error: UploadSupersededException) {
             TransferStore.command(handle, "supersede", JSONObject().put("job_id", jobId))
-            return 0L
         } catch (error: ConfigStorageException) {
             // drain preserves the active job and doWork stops with an explicit configuration failure.
             throw error
@@ -243,29 +225,11 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 .put("retry_after_ms", policy.retryAfterMs ?: JSONObject.NULL))
             if (policy.retryable) throw error
             // Permanent refusal is visible per item; it must not block later work.
-            return 0L
         } finally { TransferTelemetry.uploads.resource(profile, telemetrySession, null) }
     }
 
-    private suspend fun publish(
-        config: SecureConfig,
-        credentials: SecureConfig.Connection,
-        snapshot: BackupSnapshot,
-        stage: String,
-        completed: Int,
-        total: Int,
-    ) {
-        config.saveSnapshot(snapshot, credentials)
-        setProgress(
-            workDataOf(
-                PROGRESS_STAGE to stage,
-                PROGRESS_MESSAGE to snapshot.message,
-                PROGRESS_COMPLETED to completed,
-                PROGRESS_TOTAL to total,
-                PROGRESS_ITEM to snapshot.currentItem,
-            ),
-        )
-        val foreground = createForegroundInfo(snapshot.message, completed, total)
+    private suspend fun showForeground(message: String) {
+        val foreground = createForegroundInfo(message)
         try {
             setForeground(foreground)
         } catch (error: CancellationException) {
@@ -279,7 +243,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
         return MediaAccess.hasAccess(applicationContext, preferences.photos, preferences.videos, allowPartial)
     }
 
-    private fun createForegroundInfo(message: String, completed: Int, total: Int): ForegroundInfo {
+    private fun createForegroundInfo(message: String): ForegroundInfo {
         val manager = applicationContext.getSystemService(NotificationManager::class.java)
         val appName = applicationContext.getString(R.string.app_name)
         manager.createNotificationChannel(NotificationChannel(CHANNEL_ID, "$appName 备份", NotificationManager.IMPORTANCE_LOW))
@@ -296,19 +260,12 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
             .setContentIntent(contentIntent)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
-            .setProgress(maxOf(total, 1), completed.coerceAtMost(maxOf(total, 1)), total <= 0)
+            .setProgress(1, 0, true)
             .build()
         return ForegroundInfo(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
     }
 
     companion object {
-        const val PROGRESS_STAGE = "stage"
-        const val PROGRESS_MESSAGE = "message"
-        const val PROGRESS_COMPLETED = "completed"
-        const val PROGRESS_TOTAL = "total"
-        const val PROGRESS_ITEM = "item"
-        const val OUTPUT_MESSAGE = "result_message"
-
         private const val CHANNEL_ID = MobileContractV1.NOTIFICATION_CHANNEL
         private const val NOTIFICATION_ID = 4102
         private const val MAX_SCAN_ITEMS = 40

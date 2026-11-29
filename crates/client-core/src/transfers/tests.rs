@@ -228,6 +228,11 @@ fn automatic_uploads_group_resources_keep_completed_photos_and_exclude_manual_du
     assert_eq!(completed.as_array().unwrap().len(), 1);
     assert_eq!(completed[0]["asset"], "asset");
     assert_eq!(completed[0]["complete"], 2);
+    let snapshot = client
+        .transfer(request(json!({"op":"presentation_snapshot"})))
+        .unwrap();
+    assert_eq!(snapshot["automatic_uploads"], completed);
+    assert_eq!(snapshot["items"][0]["batch_id"], selected);
 }
 
 #[test]
@@ -246,6 +251,95 @@ fn equal_timestamp_batches_have_a_stable_insertion_order() {
     assert_eq!(rows[0]["id"], third);
     assert_eq!(rows[1]["id"], second);
     assert_eq!(rows[2]["id"], first);
+}
+
+#[test]
+fn presentation_snapshot_keeps_fifo_and_honors_cancelled_batches() {
+    let root = tempfile::tempdir().unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let first = Uuid::new_v4().to_string();
+    client
+        .transfer(request(json!({"op":"create_batch","id":first,
+        "items":[{"id":"z","source":"first inserted"},{"id":"a","source":"second inserted"}]})))
+        .unwrap();
+    let cancelled = batch(&client);
+    let last = batch(&client);
+    client
+        .transfer(request(json!({"op":"cancel_batch","batch_id":cancelled})))
+        .unwrap();
+    client
+        .lock_connection()
+        .unwrap()
+        .execute("UPDATE backup_batches SET created_at_ms=1", params![])
+        .unwrap();
+    let snapshot = client
+        .transfer(request(json!({"op":"presentation_snapshot"})))
+        .unwrap();
+    let mut legacy = client.transfer(request(json!({"op":"batches"}))).unwrap();
+    legacy.as_array_mut().unwrap().reverse();
+    assert_eq!(snapshot["batches"], legacy);
+    assert_eq!(snapshot["batches"][1]["cancelled"], true);
+    let rows = snapshot["items"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["z", "a", "selected"]
+    );
+    assert_eq!(rows[2]["batch_id"], last);
+    for id in [first, cancelled, last] {
+        let items = rows
+            .iter()
+            .filter(|row| row["batch_id"] == id)
+            .map(|row| {
+                let mut item = row.as_object().unwrap().clone();
+                item.remove("batch_id");
+                Value::Object(item)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            client
+                .transfer(request(json!({"op":"items","batch_id":id})))
+                .unwrap(),
+            Value::Array(items)
+        );
+    }
+}
+
+#[test]
+fn presentation_limits_use_a_null_fallback_without_truncating_items() {
+    let root = tempfile::tempdir().unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let first = batch(&client);
+    let app_request = || {
+        client
+            .transfer(request(json!({"op":"presentation_snapshot"})))
+            .unwrap()
+    };
+    let bounded = |budget| {
+        let mut connection = client.lock_connection().unwrap();
+        let mut tx = connection.transaction().unwrap();
+        presentation_snapshot(&mut tx, budget).unwrap()
+    };
+    assert_eq!(
+        bounded(SnapshotBudget {
+            rows: 1,
+            bytes: 4096
+        }),
+        Value::Null
+    );
+    assert_eq!(bounded(SnapshotBudget { rows: 5, bytes: 10 }), Value::Null);
+    assert_eq!(
+        bounded(SnapshotBudget {
+            rows: 2,
+            bytes: 4096
+        }),
+        app_request()
+    );
+    let items = client
+        .transfer(request(json!({"op":"items","batch_id":first})))
+        .unwrap();
+    assert_eq!(items[0]["source"], "content://picked/1");
 }
 
 #[test]

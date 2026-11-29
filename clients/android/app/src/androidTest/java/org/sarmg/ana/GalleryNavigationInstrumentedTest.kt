@@ -77,11 +77,11 @@ class GalleryNavigationInstrumentedTest {
         compose.waitUntil(30_000) { compose.onNodeWithTag("gallery.filter").isEnabled() }
     }
 
-    private fun insertPhoto(index: Int): Uri {
+    private fun insertPhoto(index: Int, album: String = "AnaLayoutTest"): Uri {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "layout-test-$index-${UUID.randomUUID()}.png")
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/AnaLayoutTest")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/$album")
             put(MediaStore.Images.Media.DATE_TAKEN, if (index >= 1000) 1_800_000_000_000L else 1_750_000_000_000L + index * 86_400_000L)
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
@@ -259,6 +259,27 @@ class GalleryNavigationInstrumentedTest {
         compose.onNodeWithText("自动备份相册").performClick()
         compose.onNodeWithTag("settings.list").performScrollToNode(hasText("仅相机目录"))
         compose.onNodeWithText("仅相机目录").assertIsDisplayed()
+        val cameraOnly = SecureConfig(context).settingsSnapshot().preferences.camera
+        val cameraSwitch = compose.onNode(hasText("仅相机目录") and isToggleable())
+        if (cameraOnly) cameraSwitch.performClick()
+        try {
+            // Expanding starts the real MediaStore read without pressing refresh.
+            compose.waitUntil(10_000) {
+                compose.onAllNodesWithText("AnaLayoutTest", substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            val extraAlbum = "AnaSettingsTest-${UUID.randomUUID()}"
+            photos += insertPhoto(41, extraAlbum)
+            compose.onNodeWithTag("settings.list").performScrollToNode(hasText("选择可访问的相册"))
+            compose.onNodeWithText("选择可访问的相册").performClick()
+            compose.waitUntil(10_000) {
+                compose.onAllNodesWithText(extraAlbum, substring = true).fetchSemanticsNodes().isNotEmpty()
+            }
+        } finally {
+            if (cameraOnly) {
+                compose.onNodeWithTag("settings.list").performScrollToNode(hasText("仅相机目录"))
+                cameraSwitch.performClick()
+            }
+        }
         compose.onNodeWithTag("settings.list").performScrollToNode(hasText("自动备份相册"))
         compose.onNodeWithText("自动备份相册").performClick()
         compose.onNodeWithText("仅相机目录").assertDoesNotExist()

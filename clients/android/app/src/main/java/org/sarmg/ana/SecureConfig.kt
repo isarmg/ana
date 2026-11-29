@@ -5,18 +5,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
-data class BackupSnapshot(
-    val state: String = "idle",
-    val message: String = "尚未开始备份",
-    val lastRunAt: Long = 0L,
-    val lastSuccessAt: Long = 0L,
-    val discovered: Int = 0,
-    val completed: Int = 0,
-    val failed: Int = 0,
-    val uploadedBytes: Long = 0L,
-    val currentItem: String = "",
-)
-
 class SecureConfig internal constructor(context: Context, name: String) {
     constructor(context: Context) : this(context, MobileContractV1.PREFERENCES_FILE)
     private val store = try { androidConfigStore(context, name) }
@@ -76,6 +64,7 @@ class SecureConfig internal constructor(context: Context, name: String) {
         entry?.let { RememberedDevice(it.getString("server"), it.getString("account_id"), it.getString("device_id")) }
     }
 
+    // Carry retired status fields with their original profile when opening existing configuration.
     private val backupKeys = listOf("auto_backup", "wifi_only", "charging_only", "backup_medias", "backup_videos",
         "camera_only", "selected_album_ids", "backup_state",
         "backup_message", "last_run_at", "last_success_at", "last_discovered", "last_completed", "last_failed",
@@ -134,29 +123,6 @@ class SecureConfig internal constructor(context: Context, name: String) {
         val array = JSONArray()
         preferences.albums.sorted().forEach(array::put)
         it.set("selected_album_ids", array.toString())
-    }
-
-    fun snapshot(): BackupSnapshot = store.read {
-        BackupSnapshot(state = it.string("backup_state", "idle"),
-            message = it.string("backup_message", "尚未开始备份"), lastRunAt = it.long("last_run_at"),
-            lastSuccessAt = it.long("last_success_at"), discovered = it.int("last_discovered"),
-            completed = it.int("last_completed"), failed = it.int("last_failed"),
-            uploadedBytes = it.long("last_uploaded_bytes"), currentItem = it.string("current_item"))
-    }
-
-    fun saveSnapshot(snapshot: BackupSnapshot, expected: Connection? = null) = store.update {
-        if (expected != null && connection(it) != expected) {
-            throw kotlinx.coroutines.CancellationException("账户已退出或切换")
-        }
-        it.set("backup_state", snapshot.state)
-        it.set("backup_message", snapshot.message)
-        it.set("last_run_at", snapshot.lastRunAt)
-        it.set("last_success_at", snapshot.lastSuccessAt)
-        it.set("last_discovered", snapshot.discovered)
-        it.set("last_completed", snapshot.completed)
-        it.set("last_failed", snapshot.failed)
-        it.set("last_uploaded_bytes", snapshot.uploadedBytes)
-        it.set("current_item", snapshot.currentItem)
     }
 }
 

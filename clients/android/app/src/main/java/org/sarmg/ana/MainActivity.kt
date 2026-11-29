@@ -10,8 +10,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import android.content.Context
 import android.os.Bundle
 import androidx.activity.enableEdgeToEdge
@@ -177,11 +177,11 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
     }
     var preferences by remember(snapshot) { mutableStateOf(snapshot.preferences) }
     val scope = rememberCoroutineScope()
-    var albums by remember { mutableStateOf<List<DeviceAlbum>>(emptyList()) }
     var notice by remember { mutableStateOf("") }
     var albumsExpanded by remember { mutableStateOf(false) }
+    var albums by remember(albumsExpanded) { mutableStateOf<List<DeviceAlbum>>(emptyList()) }
+    var albumRefresh by remember { mutableIntStateOf(0) }
     var cacheLimit by remember { mutableIntStateOf(RemoteImageCache.limit(context)) }
-    fun loadAlbums() { scope.launch { albums = withContext(Dispatchers.IO) { if (LocalCatalog.hasAccess(context)) runCatching { DeviceAlbums.list(context) }.getOrDefault(emptyList()) else emptyList() } } }
     fun applyPreferences(updated: SecureConfig.BackupPreferences) {
         try {
             val constraintsChanged = updated.wifi != preferences.wifi || updated.charging != preferences.charging
@@ -200,10 +200,14 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
         }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle) {
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_RESUME) loadAlbums() }
-        lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
+    if (albumsExpanded) {
+        LaunchedEffect(lifecycle, albumRefresh) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                albums = withContext(Dispatchers.IO) {
+                    runCatching { DeviceAlbums.list(context) }.getOrDefault(emptyList())
+                }
+            }
+        }
     }
     LazyColumn(Modifier.fillMaxSize().background(settingsBackgroundColor()).testTag("settings.list"),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 16.dp),
@@ -255,7 +259,7 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
                 }
                 if (albumsExpanded) {
                     SettingsDivider()
-                    SettingsAction("选择可访问的相册") { loadAlbums() }; SettingsDivider()
+                    SettingsAction("选择可访问的相册") { albumRefresh++ }; SettingsDivider()
                     SettingToggle("仅相机目录", preferences.camera) { applyPreferences(preferences.copy(camera = it)) }
                     if (!preferences.camera) albums.forEach { album ->
                         SettingsDivider()

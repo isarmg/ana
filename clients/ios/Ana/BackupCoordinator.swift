@@ -51,6 +51,19 @@ enum BackupRun: Equatable {
     }
 }
 
+struct CloudGalleryQuery: Equatable {
+    let discovery: PhotoDiscovery
+    let filters: CloudFilters
+    let album: UUID?
+    let favorite: Bool
+    let trash: Bool
+}
+
+struct CloudGalleryPageScope: Equatable {
+    let generation: Int
+    let query: CloudGalleryQuery
+}
+
 @MainActor
 final class BackupCoordinator: ObservableObject {
     typealias BackupWork = @MainActor (BackupCoordinator, BackupRun) async throws -> Void
@@ -91,6 +104,8 @@ final class BackupCoordinator: ObservableObject {
     @Published var downloadRate = TransferRate()
     @Published private(set) var library: RemoteLibrary?
     private var libraryGeneration = 0
+    private var loadedLibraryScope: CloudGalleryPageScope?
+    private var libraryPageTask: Task<Bool, Never>?
     private var seenCursors = Set<String>()
     private var uploader: BackgroundUploader?
     private var downloadQueue: [(id: UUID, asset: RemoteAsset)] = []
@@ -106,8 +121,9 @@ final class BackupCoordinator: ObservableObject {
     private var credentialIdentity: (profile: String, generation: Int) { (profile, credentialGeneration) }
 
     init(accounts: AccountState = .load(), backupWork: BackupWork? = nil,
-        replaceBackgroundRequest: BackgroundRequest? = nil) {
+        replaceBackgroundRequest: BackgroundRequest? = nil, library: RemoteLibrary? = nil) {
         self.accounts = accounts
+        self.library = library
         self.backupPreferences = BackupPreferences.load(profile: accounts.profile)
         self.backupWork = backupWork ?? { coordinator, run in try await coordinator.executeBackup(run) }
         self.replaceBackgroundRequest = replaceBackgroundRequest ?? Self.replaceSystemBackgroundRequest
@@ -117,7 +133,7 @@ final class BackupCoordinator: ObservableObject {
         credentialGeneration += 1
         pendingForegroundRun = nil
         galleryRefreshPending = false
-        libraryGeneration += 1
+        invalidateLibraryPages()
         uploader?.cancel(); uploader = nil
         downloadTask?.cancel(); downloadTask = nil
         downloadQueue = []; downloadingAssetIds = []
@@ -216,11 +232,9 @@ final class BackupCoordinator: ObservableObject {
     }
     func refreshTransfers() {
         do {
-            let cache = try store()
-            let batches = try cache.batches()
-            let photos = try cache.automaticUploads() + UploadPhoto.photos(in: batches)
-            self.batches = batches
-            uploadPhotos = photos
+            let snapshot = try store().presentationSnapshot()
+            batches = snapshot.batches
+            uploadPhotos = snapshot.photos
         }
         catch { status = error.localizedDescription }
     }
@@ -245,48 +259,88 @@ final class BackupCoordinator: ObservableObject {
         } catch { status = error.localizedDescription }
     }
 
-    func refreshLibrary(trashed: Bool? = nil) async {
+    var cloudGalleryQuery: CloudGalleryQuery {
+        CloudGalleryQuery(discovery: showingTrash ? .timeline : galleryDiscovery, filters: cloudFilters,
+            album: selectedRemoteAlbum, favorite: favoritesOnly, trash: showingTrash)
+    }
+
+    var cloudGalleryPageScope: CloudGalleryPageScope {
+        CloudGalleryPageScope(generation: libraryGeneration, query: cloudGalleryQuery)
+    }
+
+    private func invalidateLibraryPages() {
         libraryGeneration += 1
+        loadedLibraryScope = nil
+        libraryPageTask?.cancel()
+        libraryPageTask = nil
+    }
+
+    func refreshLibrary() async {
+        guard !Task.isCancelled else { return }
+        invalidateLibraryPages()
         galleryRefreshPending = false
         let today = UTCDate.calendar.startOfDay(for: Date())
         if today != galleryToday { galleryToday = today }
-        if let trashed { showingTrash = trashed }
         remoteAssets = []; nextCursor = nil; seenCursors = []
         libraryError = nil
-        await loadLibraryPage(first: true)
+        let scope = cloudGalleryPageScope
+        loadedLibraryScope = scope
+        _ = await startLibraryPage(in: scope, cursor: nil).value
     }
-    func loadLibraryPage(first: Bool = false) async {
-        guard first || (!libraryLoading && nextCursor != nil) else { return }
-        let generation = libraryGeneration
-        let identity = profile
-        let cursor = first ? nil : nextCursor
-        let trash = showingTrash
-        let favorite = favoritesOnly
-        let album = selectedRemoteAlbum
-        let mode = trash ? PhotoDiscovery.timeline : galleryDiscovery
-        let filters = mode.filters(cloudFilters, today: galleryToday)
-        let cacheStore = try? store()
+
+    @discardableResult
+    func loadLibraryPage(in scope: CloudGalleryPageScope) async -> Bool {
+        guard !Task.isCancelled, scope == cloudGalleryPageScope, scope == loadedLibraryScope else { return false }
+        let task: Task<Bool, Never>
+        if let libraryPageTask { task = libraryPageTask }
+        else if let cursor = nextCursor { task = startLibraryPage(in: scope, cursor: cursor) }
+        else { return false }
+        let loaded = await task.value
+        return loaded && !Task.isCancelled && scope == cloudGalleryPageScope
+    }
+
+    private func startLibraryPage(in scope: CloudGalleryPageScope, cursor: String?) -> Task<Bool, Never> {
         libraryLoading = true
-        defer { if generation == libraryGeneration { libraryLoading = false } }
+        let task = Task { await fetchLibraryPage(in: scope, cursor: cursor) }
+        libraryPageTask = task
+        return task
+    }
+
+    private func fetchLibraryPage(in scope: CloudGalleryPageScope, cursor: String?) async -> Bool {
+        defer {
+            if scope.generation == libraryGeneration {
+                libraryPageTask = nil
+                libraryLoading = false
+            }
+        }
+        guard !Task.isCancelled, scope == cloudGalleryPageScope else { return false }
+        let query = scope.query
+        let filters = query.discovery.filters(query.filters, today: galleryToday)
+        let cacheStore = try? store()
         do {
             let connection = try remoteLibrary()
-            let page = try await connection.loadTimelinePage(cursor: cursor, trashed: trash, favorite: favorite, albumId: album, filters: filters, store: cacheStore)
-            guard identity == profile, generation == libraryGeneration else { return }
+            let page = try await connection.loadTimelinePage(cursor: cursor, trashed: query.trash,
+                favorite: query.favorite, albumId: query.album, filters: filters, store: cacheStore)
+            guard !Task.isCancelled, scope == cloudGalleryPageScope else { return false }
             if let next = page.nextCursor, !seenCursors.insert(next).inserted { throw RemoteLibraryError.invalidCursor }
             var ids = Set(remoteAssets.map(\.id))
             remoteAssets.append(contentsOf: page.items.filter { ids.insert($0.id).inserted })
             nextCursor = page.nextCursor; libraryError = nil
             status = "\(page.cached ? "离线缓存 · " : "")已加载 \(remoteAssets.count) 项云端媒体"
-            if first { Task {
+            if cursor == nil { Task {
                 let albums = try? await connection.albums()
                 let tags = try? await connection.tags()
-                guard identity == profile, generation == libraryGeneration else { return }
+                guard scope == cloudGalleryPageScope else { return }
                 if let albums { remoteAlbums = albums }
                 if let tags { remoteTags = tags }
             } }
-        } catch { if identity == profile && generation == libraryGeneration {
-            libraryError = error.localizedDescription; status = error.localizedDescription
-        } }
+            return true
+        } catch {
+            if !Task.isCancelled, scope == cloudGalleryPageScope {
+                libraryError = error.localizedDescription; status = error.localizedDescription
+            }
+            return false
+        }
     }
     var gallerySyncIdentity: (profile: String, generation: Int) { credentialIdentity }
     func recordGalleryChanges(_ changed: Bool, for identity: (profile: String, generation: Int)) {

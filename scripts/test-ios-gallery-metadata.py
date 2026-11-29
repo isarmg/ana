@@ -32,32 +32,48 @@ class Contract:
     def __init__(self):
         path = args.before_file or args.root / 'clients/ios/Ana/BackupCoordinator.swift'
         source = path.read_text()
-        body = block(source, 'func loadLibraryPage(first: Bool = false) async')
         assert '@MainActor\nfinal class BackupCoordinator' in source
-        assert 'guard first || (!libraryLoading && nextCursor != nil)' in body
-        assert 'defer { if generation == libraryGeneration { libraryLoading = false } }' in body
-        assert body.index('libraryLoading = true') < body.index('let page = try await')
+        if 'private func fetchLibraryPage(' in source:
+            body = block(source, 'private func fetchLibraryPage(')
+            start = block(source, 'private func startLibraryPage(')
+            wait = block(source, 'func loadLibraryPage(in scope:')
+            assert 'scope == cloudGalleryPageScope, scope == loadedLibraryScope' in wait
+            assert wait.index('if let libraryPageTask') < wait.index('else if let cursor = nextCursor')
+            assert 'await task.value' in wait
+            assert start.index('libraryLoading = true') < start.index('await fetchLibraryPage(')
+            assert 'if scope.generation == libraryGeneration' in body
+            assert 'libraryPageTask = nil' in body and 'libraryLoading = false' in body
+            assert 'libraryPageTask?.cancel()' in block(source, 'private func invalidateLibraryPages(')
+            metadata_start = 'if cursor == nil { Task {'
+            current_scope = 'scope == cloudGalleryPageScope'
+        else:
+            body = block(source, 'func loadLibraryPage(first: Bool = false) async')
+            assert 'guard first || (!libraryLoading && nextCursor != nil)' in body
+            assert 'defer { if generation == libraryGeneration { libraryLoading = false } }' in body
+            assert body.index('libraryLoading = true') < body.index('let page = try await')
+            metadata_start = 'if first { Task {'
+            current_scope = 'identity == profile, generation == libraryGeneration'
         assert 'remoteAssets = []; nextCursor = nil; seenCursors = []' in block(source, 'func refreshLibrary(')
-        self.background = 'if first { Task {' in body
+        self.background = metadata_start in body
         album_call = 'await connection.albums()'
         assert body.count(album_call) == 1
         if self.background:
-            optional = block(body, 'if first { Task {')
+            optional = block(body, metadata_start)
             task = block(optional, 'Task {')
             assert album_call in task and 'let albums = try?' in task
             assert 'let tags = try? await connection.tags()' in task
             assert 'if let albums { remoteAlbums = albums }' in task
             assert 'if let tags { remoteTags = tags }' in task
-            assert task.index('await connection.tags()') < task.index('identity == profile')
-            assert 'identity == profile, generation == libraryGeneration else { return }' in task
+            assert task.index('await connection.tags()') < task.index(current_scope)
+            assert f'{current_scope} else {{ return }}' in task
             assert 'remoteAlbums = albums' in task
-            assert task.index(album_call) < task.index('identity == profile') < task.index('remoteAlbums = albums')
+            assert task.index(album_call) < task.index(current_scope) < task.index('remoteAlbums = albums')
             assert not re.search(r'\b(?:libraryLoading|libraryError|status|remoteAssets|nextCursor)\s*=', task)
             main = body.replace(optional, '')
             assert album_call not in main and 'remoteAlbums = albums' not in main
             assert 'remoteTags = tags' not in main
             assert '.value' not in main and 'async let' not in main
-            metadata_marker = 'if first { Task {'
+            metadata_marker = metadata_start
         else:
             assert 'let albums = first ? (try? await connection.albums()) : nil' in body
             assert 'if let albums { remoteAlbums = albums }' in body
@@ -151,6 +167,16 @@ class Fixture:
 
 
 class GalleryMetadataTests(unittest.IsolatedAsyncioTestCase):
+    def test_cloud_grid_loads_only_on_request_and_select_all_joins_pagination(self):
+        screen = (args.root / 'clients/ios/Ana/CloudGalleryScreen.swift').read_text()
+        load_more = block(screen, 'Button("加载更多")')
+        selection = block(screen, 'private func selectAll(')
+        self.assertIn('await coordinator.loadLibraryPage(in: scope)', load_more)
+        self.assertNotRegex(screen, r'\.task\(id:[^\n]*nextCursor')
+        self.assertIn('guard await coordinator.loadLibraryPage(in: scope) else { return }', selection)
+        self.assertIn('scope == coordinator.cloudGalleryPageScope', selection)
+        self.assertNotIn('Task.sleep', selection)
+
     async def start(self, *, failed=False, immediate=False, cached=False, tag_failed=False):
         fixture = Fixture(failed=failed, immediate=immediate, tag_failed=tag_failed)
         self.addAsyncCleanup(fixture.finish)

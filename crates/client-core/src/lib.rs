@@ -677,20 +677,13 @@ impl Client {
             metadata: input
                 .metadata_json
                 .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?,
+                .map(serde_json::from_str::<serde_json::Value>)
+                .transpose()?
+                // An explicit null and absent metadata have the same wire form.
+                .filter(|metadata| !metadata.is_null()),
             parts: content.parts.iter().map(|part| part.spec.clone()).collect(),
         };
-        let reuse_previous = previous
-            .as_ref()
-            .map(|previous| {
-                Ok::<_, ClientError>(
-                    serde_json::to_value(&previous.request)? == serde_json::to_value(&request)?,
-                )
-            })
-            .transpose()?
-            .unwrap_or(false);
-        if let Some(previous) = previous.filter(|_| reuse_previous) {
+        if let Some(previous) = previous.filter(|previous| previous.request == request) {
             // Only publish identical bytes under the original operation UUID.
             // Stage elsewhere first; a crash must never truncate surviving parts.
             let original_dir = staging.resolve(&RelativePath::new(

@@ -188,6 +188,31 @@ fn changed_source_keeps_inflight_generation_and_creates_an_independent_job() {
 }
 
 #[test]
+fn rebuilding_upload_with_json_null_metadata_keeps_its_operation() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.jpg");
+    let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
+    fs::write(&source, b"same bytes").unwrap();
+    let client = Client::open(root.path().join("client.sqlite3"), current_config(8)).unwrap();
+    let mut input = current_resource();
+    input.file_path = source.to_string_lossy().into_owned();
+    input.source_size = 10;
+    let job = client.enqueue(input).unwrap();
+    let first = client.next_prepared(&staging).unwrap().unwrap();
+    client
+        .lock_connection()
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET state='discovered',metadata_json='null' WHERE id=?1",
+            params![job],
+        )
+        .unwrap();
+    let rebuilt = client.next_prepared(&staging).unwrap().unwrap();
+    assert_eq!(rebuilt.generation_id, first.generation_id);
+    assert_eq!(rebuilt.request, first.request);
+}
+
+#[test]
 fn mobile_json_contract_has_no_defaults_or_unknown_field_tolerance() {
     assert_eq!(MOBILE_APPLICATION_VERSION, "1.0.0");
     let mut config = serde_json::to_value(current_config(16)).unwrap();

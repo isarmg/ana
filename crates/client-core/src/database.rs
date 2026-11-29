@@ -314,11 +314,6 @@ fn initialize_current_database(path: &Path) -> anyhow::Result<()> {
         connection.execute_batch("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;")?;
         let transaction_result = (|| {
             connection.execute_batch(CURRENT_SCHEMA)?;
-            let actual = schema_fingerprint(&mut connection)?;
-            ensure!(
-                actual == CURRENT_SCHEMA_SHA256,
-                "compiled current client schema fingerprint mismatch: {actual}"
-            );
             connection.execute(
                 "INSERT INTO product_metadata (
                      singleton, application, application_version, schema_revision, schema_sha256

@@ -1,0 +1,225 @@
+import XCTest
+
+@testable import Ana
+
+final class CloudGalleryPaginationTests: XCTestCase {
+    @MainActor func testPendingFirstPageIsSharedAndFurtherPagesRequireAnotherRequest() async throws {
+        let gate = PendingTimelineRequest(started: expectation(description: "first page requested"))
+        let waiting = expectation(description: "second caller entered")
+        let first = UUID(), second = UUID(), third = UUID()
+        let requests = TimelineRequests()
+        let (coordinator, _, cleanup) = try fixture { request in
+            requests.record(request.cursor)
+            switch request.cursor {
+            case nil: gate.pause(request)
+            case .some("second"): request.send([first, second], next: "third")
+            case .some("third"): request.send([third], next: nil)
+            default:
+                XCTFail("Unexpected cursor \(String(describing: request.cursor))")
+                request.send([], next: nil)
+            }
+        }
+        defer { cleanup() }
+
+        let refresh = Task { await coordinator.refreshLibrary() }
+        await fulfillment(of: [gate.started], timeout: 5)
+        let scope = coordinator.cloudGalleryPageScope
+        let joiner = Task {
+            waiting.fulfill()
+            return await coordinator.loadLibraryPage(in: scope)
+        }
+        await fulfillment(of: [waiting], timeout: 5)
+        try gate.finish([first], next: "second")
+        await refresh.value
+        let joined = await joiner.value
+
+        XCTAssertTrue(joined)
+        XCTAssertEqual(requests.cursors, [nil])
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [first])
+        XCTAssertEqual(coordinator.nextCursor, "second")
+        XCTAssertFalse(coordinator.libraryLoading)
+
+        while await coordinator.loadLibraryPage(in: scope) { }
+        XCTAssertEqual(requests.cursors, [nil, "second", "third"])
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [first, second, third])
+        XCTAssertNil(coordinator.nextCursor)
+    }
+
+    @MainActor func testReplacingQueryCancelsOldPageAndRejectsItsScope() async throws {
+        let initial = UUID(), replacement = UUID()
+        let started = expectation(description: "old cursor requested")
+        let finished = expectation(description: "old page waiter released")
+        let requests = TimelineRequests()
+        let (coordinator, _, cleanup) = try fixture { request in
+            requests.record(request.cursor)
+            if request.queryValue("favorite") == "true" {
+                request.send([replacement], next: nil)
+            } else if request.cursor == nil {
+                request.send([initial], next: "old-cursor")
+            } else {
+                started.fulfill()
+            }
+        }
+        defer { cleanup() }
+        await coordinator.refreshLibrary()
+        let oldScope = coordinator.cloudGalleryPageScope
+        let old = Task {
+            let loaded = await coordinator.loadLibraryPage(in: oldScope)
+            XCTAssertFalse(loaded)
+            finished.fulfill()
+        }
+        defer { old.cancel() }
+        await fulfillment(of: [started], timeout: 5)
+
+        coordinator.favoritesOnly = true
+        let rejected = expectation(description: "outdated scope rejected before refresh")
+        let staleRequest = Task {
+            let loaded = await coordinator.loadLibraryPage(in: oldScope)
+            XCTAssertFalse(loaded)
+            rejected.fulfill()
+        }
+        defer { staleRequest.cancel() }
+        await fulfillment(of: [rejected], timeout: 5)
+        await coordinator.refreshLibrary()
+        await fulfillment(of: [finished], timeout: 5)
+
+        XCTAssertEqual(requests.cursors, [nil, "old-cursor", nil])
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [replacement])
+        XCTAssertFalse(coordinator.libraryLoading)
+        XCTAssertNil(coordinator.libraryError)
+    }
+
+    @MainActor func testSameProfileCredentialReplacementCancelsThePage() async throws {
+        let started = expectation(description: "initial page requested")
+        let finished = expectation(description: "initial refresh released")
+        let (coordinator, accounts, cleanup) = try fixture { _ in started.fulfill() }
+        defer { cleanup() }
+        let refresh = Task { await coordinator.refreshLibrary(); finished.fulfill() }
+        defer { refresh.cancel() }
+        await fulfillment(of: [started], timeout: 5)
+        let oldScope = coordinator.cloudGalleryPageScope
+        var replacement = accounts
+        let device = try XCTUnwrap(accounts.active?.device)
+        replacement.signIn(AccountSession(device: device, bearerToken: "replacement"))
+
+        coordinator.applyAccountState(replacement)
+        await fulfillment(of: [finished], timeout: 5)
+
+        XCTAssertEqual(coordinator.profile, accounts.profile)
+        XCTAssertNotEqual(coordinator.cloudGalleryPageScope, oldScope)
+        XCTAssertTrue(coordinator.remoteAssets.isEmpty)
+        XCTAssertFalse(coordinator.libraryLoading)
+        XCTAssertNil(coordinator.libraryError)
+    }
+
+    @MainActor private func fixture(_ route: @escaping (TimelineURLProtocol) -> Void) throws
+        -> (BackupCoordinator, AccountState, () -> Void) {
+        let base = try XCTUnwrap(URL(string: "https://timeline.example.test"))
+        let device = AccountDevice(server: base.absoluteString, username: "fixture",
+            accountId: UUID(), deviceId: UUID())
+        var accounts = AccountState()
+        accounts.signIn(AccountSession(device: device, bearerToken: "fixture"))
+        let directory = try FileManager.default.url(for: .applicationSupportDirectory,
+            in: .userDomainMask, appropriateFor: nil, create: true).appendingPathComponent(accounts.profile)
+        TimelineURLProtocol.setRoute(route)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TimelineURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let connection = RemoteLibrary(serverURL: base, token: "fixture", session: session)
+        let coordinator = BackupCoordinator(accounts: accounts, replaceBackgroundRequest: { _ in }, library: connection)
+        return (coordinator, accounts, {
+            session.invalidateAndCancel()
+            TimelineURLProtocol.setRoute(nil)
+            try? FileManager.default.removeItem(at: directory)
+        })
+    }
+}
+
+private final class PendingTimelineRequest {
+    let started: XCTestExpectation
+    private let lock = NSLock()
+    private var request: TimelineURLProtocol?
+
+    init(started: XCTestExpectation) { self.started = started }
+
+    func pause(_ request: TimelineURLProtocol) {
+        lock.lock()
+        self.request = request
+        lock.unlock()
+        started.fulfill()
+    }
+
+    func finish(_ ids: [UUID], next: String?) throws {
+        lock.lock()
+        let pending = request
+        request = nil
+        lock.unlock()
+        try XCTUnwrap(pending).send(ids, next: next)
+    }
+}
+
+private final class TimelineRequests {
+    private let lock = NSLock()
+    private var recorded: [String?] = []
+
+    func record(_ cursor: String?) {
+        lock.lock(); defer { lock.unlock() }
+        recorded.append(cursor)
+    }
+
+    var cursors: [String?] {
+        lock.lock(); defer { lock.unlock() }
+        return recorded
+    }
+}
+
+private final class TimelineURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var route: ((TimelineURLProtocol) -> Void)?
+    static func setRoute(_ action: ((TimelineURLProtocol) -> Void)?) {
+        lock.lock(); defer { lock.unlock() }
+        route = action
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "timeline.example.test" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    var cursor: String? { queryValue("cursor") }
+    func queryValue(_ name: String) -> String? {
+        guard let url = request.url else { return nil }
+        return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == name }?.value
+    }
+
+    override func startLoading() {
+        if request.url?.path != "/v1/timeline" {
+            sendJSON(Data("[]".utf8))
+            return
+        }
+        Self.lock.lock()
+        let action = Self.route
+        Self.lock.unlock()
+        if let action { action(self) }
+        else { client?.urlProtocol(self, didFailWithError: URLError(.cancelled)) }
+    }
+
+    override func stopLoading() { }
+
+    func send(_ ids: [UUID], next: String?) {
+        let items: [[String: Any]] = ids.map { id in
+            ["asset_id": id.uuidString, "source_asset_id": id.uuidString, "media_kind": "photo", "source_created_at_ms": 1,
+             "favorite": false, "archived": false, "trashed_at_ms": NSNull(), "tag_names": [String](), "resources": [String]()]
+        }
+        do {
+            sendJSON(try JSONSerialization.data(withJSONObject: ["items": items, "next_cursor": next as Any? ?? NSNull()]))
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+
+    private func sendJSON(_ data: Data) {
+        guard let url = request.url,
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}

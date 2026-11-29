@@ -44,7 +44,7 @@ def identity(product, version, revision, target):
 
 def inventory(stage):
     # SBOM excludes itself; the complete file manifest must include it.
-    checksums = release_sbom.files(stage, output_relative=MANIFEST)
+    checksums = release_sbom.files(stage, include_sbom=True)
     entries = []
     for name, checksum in checksums.items():
         info = (stage / name).lstat()

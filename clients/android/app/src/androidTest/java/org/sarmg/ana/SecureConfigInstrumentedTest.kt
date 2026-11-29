@@ -39,10 +39,11 @@ class SecureConfigInstrumentedTest {
         val config = open()
         assertFalse(keys().containsAlias(alias))
         seedToken()
+        val olderConfig = androidConfigStore(context, name)
+        olderConfig.update { it.set("last_completed", 3) }
         val selected = SecureConfig.BackupPreferences(true, false, true, true, false, false,
             setOf("测试相册", "camera"))
         config.saveBackupPreferences(config.connection(), selected)
-        config.saveSnapshot(BackupSnapshot(state = "completed", completed = 3, uploadedBytes = 123456789L))
         assertEquals("test-token", config.connection().token)
         assertNull((keys().getKey(alias, null) as SecretKey).encoded)
         assertFalse(file.readText().contains("test-token"))
@@ -51,7 +52,7 @@ class SecureConfigInstrumentedTest {
         val settings = reopened.settingsSnapshot()
         assertEquals(reopened.connection(), settings.connection)
         assertEquals(selected, settings.preferences)
-        assertEquals(3, reopened.snapshot().completed)
+        assertEquals(3, olderConfig.read { it.int("last_completed") })
         reopened.logout()
         val signedOut = open()
         assertEquals("", signedOut.connection().token)

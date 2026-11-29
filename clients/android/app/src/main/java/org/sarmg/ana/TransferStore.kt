@@ -16,6 +16,10 @@ internal fun deviceProfileKey(server: String, deviceId: String): String = Messag
 /** One native handle per profile in this process. Reopening must not reset a live upload. */
 internal object TransferStore {
     data class Session(val handle: Long, val paths: NativeStorage.Paths, val profile: String)
+    data class Batch(val id: String, val count: Int, val complete: Int, val cancelled: Boolean) {
+        val isCompleted get() = count > 0 && complete == count
+    }
+    data class Presentation(val batches: List<Batch>, val photos: List<UploadPhoto>)
     private val sessions = mutableMapOf<String, Session>()
 
     @Synchronized fun open(context: Context, profile: String): Session = sessions.getOrPut(profile) {
@@ -55,6 +59,28 @@ internal object TransferStore {
         command(handle, "clear_completed_batch", JSONObject().put("batch_id", batch))
     }
     fun items(handle: Long, batch: String) = command(handle, "items", JSONObject().put("batch_id", batch)) as JSONArray
+
+    fun presentation(handle: Long): Presentation {
+        val value = command(handle, "presentation_snapshot")
+        // A null snapshot means the queue exceeded the native response budget.
+        val snapshot = if (value === JSONObject.NULL) null else value as JSONObject
+        val summaries = snapshot?.getJSONArray("batches")?.objects() ?: batches(handle).objects().asReversed()
+        val entries = snapshot?.getJSONArray("items")?.objects()?.groupBy { it.getString("batch_id") }
+        val automatic = snapshot?.getJSONArray("automatic_uploads") ?: command(handle, "automatic_uploads") as JSONArray
+        val batches = summaries.map { row ->
+            Batch(row.getString("id"), row.getInt("items"), row.getInt("complete"), row.getBoolean("cancelled"))
+        }
+        val photos = automatic.objects().map { row ->
+            UploadPhoto.fromItem("automatic.${row.getString("asset")}.${row.getLong("modified_ms")}", null, row, automatic = true)
+        } + batches.filterNot { it.cancelled }.flatMap { batch ->
+            val rows = if (entries == null) items(handle, batch.id).objects() else entries[batch.id].orEmpty()
+            rows.map { UploadPhoto.fromItem("${batch.id}.${it.getString("id")}", batch.id, it) }
+        }
+        return Presentation(batches, photos)
+    }
+
+    private fun JSONArray.objects(): List<JSONObject> = List(length(), ::getJSONObject)
+
     fun setItem(handle: Long, batch: String, item: String, state: String, error: String? = null) {
         command(handle, "set_item", JSONObject().put("batch_id", batch).put("item_id", item)
             .put("state", state).put("error", error ?: JSONObject.NULL))

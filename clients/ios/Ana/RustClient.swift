@@ -233,19 +233,6 @@ final class RustClient: @unchecked Sendable {
     func markComplete(job: String) throws {
         let _: EmptyValue? = try call { output in withUTF8(job) { ana_mark_complete_v1(handle, $0, $1, output) } }
     }
-    func markFailed(job: String, error: String, retryable: Bool = true) throws {
-        let _: EmptyValue? = try call { output in
-            withUTF8(job) { jobPointer, jobLength in
-                withUTF8(error) { ana_mark_failed_v1(handle, jobPointer, jobLength, $0, $1,
-                    retryable ? 1 : 0, output) }
-            }
-        }
-    }
-    func statsDescription() -> String {
-        let stats: JSONValue? = try? call { ana_stats_v1(handle, $0) }
-        return stats.map { String(describing: $0) } ?? ""
-    }
-
     private func call<T: Decodable>(_ operation: (UnsafeMutablePointer<XcscFfiResultV1>) -> Int32) throws -> T? {
         try decodeResponse(T.self, operation).decoded
     }

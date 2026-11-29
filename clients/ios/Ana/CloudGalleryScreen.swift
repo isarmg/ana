@@ -8,14 +8,6 @@ private struct RemoteGalleryGroup: Identifiable {
     let assets: [RemoteAsset]
 }
 
-private struct GalleryQuery: Equatable {
-    let discovery: PhotoDiscovery
-    let filters: CloudFilters
-    let album: UUID?
-    let favorite: Bool
-    let trash: Bool
-}
-
 struct CloudGalleryScreen: View {
     let isActive: Bool
     @EnvironmentObject private var coordinator: BackupCoordinator
@@ -23,7 +15,7 @@ struct CloudGalleryScreen: View {
     @State private var preview: RemoteAsset?
     @State private var selectedAssetIds = Set<UUID>()
     @State private var isSelecting = false
-    @State private var selectingAll = false
+    @State private var selectionTask: Task<Void, Never>?
     @State private var selectionGeneration = 0
     @State private var restoreSelection: [RemoteAsset] = []
     @State private var showDateRange = false
@@ -36,11 +28,9 @@ struct CloudGalleryScreen: View {
     @State private var pinchStartColumns: Int?
     @GestureState private var isPinching = false
     private var displayedColumns: Int { min(8, max(1, gridColumns)) }
-    private var mode: PhotoDiscovery { coordinator.showingTrash ? .timeline : coordinator.galleryDiscovery }
-    private var query: GalleryQuery {
-        GalleryQuery(discovery: mode, filters: coordinator.cloudFilters, album: coordinator.selectedRemoteAlbum,
-            favorite: coordinator.favoritesOnly, trash: coordinator.showingTrash)
-    }
+    private var selectingAll: Bool { selectionTask != nil }
+    private var query: CloudGalleryQuery { coordinator.cloudGalleryQuery }
+    private var mode: PhotoDiscovery { query.discovery }
     private func captureDate(_ asset: RemoteAsset) -> Date {
         Date(timeIntervalSince1970: Double(asset.sourceCreatedAtMs) / 1000)
     }
@@ -116,7 +106,7 @@ struct CloudGalleryScreen: View {
                             .accessibilityIdentifier("cloud.date.\(group.id)")
                         Spacer()
                         if isSelecting {
-                            Button("全选") { Task { await selectAll(group: group.id) } }
+                            Button("全选") { selectAll(group: group.id) }
                                 .disabled(selectingAll)
                                 .accessibilityLabel(selectionGroupLabel)
                         } else if let place = group.location {
@@ -161,9 +151,12 @@ struct CloudGalleryScreen: View {
                 }
                 galleryGrid
                 if coordinator.nextCursor != nil {
-                    Button("加载更多") { Task { await coordinator.loadLibraryPage() } }
-                        .disabled(coordinator.libraryLoading).frame(maxWidth: .infinity)
-                        .task(id: coordinator.nextCursor) { await coordinator.loadLibraryPage() }
+                    Button("加载更多") {
+                        let scope = coordinator.cloudGalleryPageScope
+                        Task { await coordinator.loadLibraryPage(in: scope) }
+                    }
+                    .disabled(coordinator.libraryLoading || selectingAll).frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("cloud.load-more")
                 }
             }.padding(.horizontal, 16).padding(.top, 64).padding(.bottom, 12)
         }
@@ -209,10 +202,10 @@ struct CloudGalleryScreen: View {
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showDuplicates = false } } }
             }
         }
-        .task(id: isActive) {
-            guard isActive else { return }
+        .task(id: isActive ? coordinator.gallerySyncIdentity.generation : nil) {
             resetSelection()
-            if coordinator.remoteAssets.isEmpty { await coordinator.refreshLibrary() }
+            guard isActive else { return }
+            if coordinator.remoteAssets.isEmpty && !coordinator.libraryLoading { await coordinator.refreshLibrary() }
             while !Task.isCancelled {
                 if isActive && scenePhase == .active && preview == nil && !isSelecting { await coordinator.synchronizeGallery() }
                 do { try await Task.sleep(for: .seconds(30)) } catch { break }
@@ -242,7 +235,8 @@ struct CloudGalleryScreen: View {
         .fullScreenCover(item: Binding(get: { preview }, set: { setPreview($0) })) { asset in
             PhotoViewerScreen(initial: asset, onClose: { setPreview(nil) }).environmentObject(coordinator)
         }
-        .onChange(of: coordinator.profile) { _, _ in resetSelection(); setPreview(nil) }
+        .onChange(of: coordinator.gallerySyncIdentity.generation) { _, _ in resetSelection(); setPreview(nil) }
+        .onDisappear { resetSelection() }
     }
     private var galleryToolbar: some View {
         HStack(spacing: 8) {
@@ -257,7 +251,7 @@ struct CloudGalleryScreen: View {
                 .disabled(selectingAll || coordinator.remoteAssets.isEmpty || (isSelecting && selectedAssetIds.isEmpty))
                 .accessibilityIdentifier("cloud.download")
             if isSelecting {
-                Button { Task { await selectAll() } } label: { Text("全选") }
+                Button { selectAll() } label: { Text("全选") }
                     .disabled(selectingAll).accessibilityIdentifier("cloud.select-all")
                 Button { resetSelection() } label: { Text("取消") }
                     .accessibilityIdentifier("cloud.cancel-selection")
@@ -333,33 +327,26 @@ struct CloudGalleryScreen: View {
         if selectedAssetIds.remove(asset.id) == nil { selectedAssetIds.insert(asset.id) }
     }
     private func resetSelection(ending: Bool = true) {
-        selectionGeneration += 1; selectingAll = false; selectedAssetIds = []
+        selectionGeneration += 1
+        selectionTask?.cancel(); selectionTask = nil
+        selectedAssetIds = []; restoreSelection = []
         if ending { isSelecting = false }
     }
-    @MainActor private func selectAll(group: String? = nil) async {
-        guard !selectingAll else { return }
-        selectingAll = true
+    @MainActor private func selectAll(group: String? = nil) {
+        guard isSelecting, !selectingAll else { return }
         let generation = selectionGeneration
-        let identity = coordinator.profile
-        defer { if generation == selectionGeneration { selectingAll = false } }
-        func selectLoaded() {
-            let assets = coordinator.remoteAssets.filter { asset in
-                guard let group else { return true }
-                return groupKey(asset) == group
+        let scope = coordinator.cloudGalleryPageScope
+        selectionTask = Task {
+            defer { if generation == selectionGeneration { selectionTask = nil } }
+            var selectedThrough = 0
+            while !Task.isCancelled, generation == selectionGeneration, isSelecting,
+                scope == coordinator.cloudGalleryPageScope {
+                let newAssets = coordinator.remoteAssets.dropFirst(selectedThrough)
+                selectedAssetIds.formUnion(newAssets.lazy.filter { group == nil || groupKey($0) == group }.map(\.id))
+                selectedThrough = coordinator.remoteAssets.count
+                // This joins any in-flight page and returns false at the end or on failure.
+                guard await coordinator.loadLibraryPage(in: scope) else { return }
             }
-            selectedAssetIds.formUnion(assets.map(\.id))
-        }
-        selectLoaded()
-        while generation == selectionGeneration && identity == coordinator.profile && isSelecting && !Task.isCancelled {
-            if coordinator.libraryLoading {
-                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-                continue
-            }
-            guard let cursor = coordinator.nextCursor else { return }
-            await coordinator.loadLibraryPage()
-            guard generation == selectionGeneration && identity == coordinator.profile && isSelecting else { return }
-            selectLoaded()
-            if coordinator.nextCursor == cursor || coordinator.libraryError != nil { return }
         }
     }
     private func downloadSelection() {

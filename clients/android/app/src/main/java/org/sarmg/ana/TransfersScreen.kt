@@ -39,8 +39,8 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, profile: St
     val scope = rememberCoroutineScope()
     val downloads by DownloadTransfers.rows.collectAsState()
     val currentDownloads = downloads.filter { it.profile == profile }
-    var batches by remember(profile) { mutableStateOf<List<Pair<JSONObject, List<JSONObject>>>>(emptyList()) }
-    var automatic by remember(profile) { mutableStateOf<List<UploadPhoto>>(emptyList()) }
+    var presentation by remember(profile) { mutableStateOf(TransferStore.Presentation(emptyList(), emptyList())) }
+    val batches = presentation.batches
     var notice by remember(profile) { mutableStateOf("") }
     var uploadsExpanded by rememberSaveable(profile) { mutableStateOf(false) }
     var downloadsExpanded by rememberSaveable(profile) { mutableStateOf(false) }
@@ -58,21 +58,9 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, profile: St
     var clearHistory by remember(profile) { mutableStateOf<String?>(null) }
     val api = remember(profile, connection) { if (loggedIn) BackupApi(connection.server, connection.token) else null }
     suspend fun refresh() {
-        val result = withContext(Dispatchers.IO) {
-            val handle = TransferStore.open(context, profile).handle
-            val rows = TransferStore.batches(handle)
-            val batchRows = (0 until rows.length()).reversed().map { i ->
-                val batch = rows.getJSONObject(i)
-                val items = TransferStore.items(handle, batch.getString("id"))
-                batch to (0 until items.length()).map(items::getJSONObject)
-            }
-            val autoRows = TransferStore.command(handle, "automatic_uploads") as org.json.JSONArray
-            batchRows to (0 until autoRows.length()).map { i ->
-                val row = autoRows.getJSONObject(i)
-                UploadPhoto.fromItem("automatic.${row.getString("asset")}.${row.getLong("modified_ms")}", null, row, automatic = true)
-            }
+        presentation = withContext(Dispatchers.IO) {
+            TransferStore.presentation(TransferStore.open(context, profile).handle)
         }
-        batches = result.first; automatic = result.second
     }
     fun changeBatch(id: String, retry: Boolean) { scope.launch {
         try {
@@ -84,8 +72,8 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, profile: St
         catch (error: Exception) { notice = error.message ?: "操作失败" }
     } }
     fun requestBatch(id: String, retry: Boolean) {
-        val batch = batches.firstOrNull { it.first.getString("id") == id }?.first ?: return
-        batchAction = BatchAction(id, batch.getInt("items"), retry)
+        val batch = batches.firstOrNull { it.id == id } ?: return
+        batchAction = BatchAction(id, batch.count, retry)
     }
     LaunchedEffect(profile) {
         while (true) {
@@ -95,9 +83,7 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, profile: St
             delay(1500)
         }
     }
-    val photos = automatic + batches.filter { !it.first.getBoolean("cancelled") }.flatMap { (batch, items) ->
-        items.map { UploadPhoto.fromItem("${batch.getString("id")}.${it.getString("id")}", batch.getString("id"), it) }
-    }
+    val photos = presentation.photos
     val pendingUploads = photos.filterNot { it.isCompleted }
     val pendingDownloads = currentDownloads.filterNot { it.isCompleted }
     val active = uploadState?.asset?.let { mapOf(it to uploadState.progress) } ?: emptyMap()
@@ -136,7 +122,7 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, profile: St
                 DropdownMenu(menu, { menu = false }, shape = AppShapes.group) {
                     DropdownMenuItem(text = { Text(photo.status) }, enabled = false, onClick = {})
                     photo.batchId?.let { id ->
-                            val count = batches.firstOrNull { it.first.getString("id") == id }?.first?.getInt("items") ?: 0
+                            val count = batches.firstOrNull { it.id == id }?.count ?: 0
                             DropdownMenuItem(text = { Text("重试整个批次（${count}项）") }, onClick = { menu = false; requestBatch(id, true) })
                             DropdownMenuItem(text = { Text("取消整个批次（${count}项）") }, onClick = { menu = false; requestBatch(id, false) })
                     }
@@ -183,11 +169,11 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, profile: St
     if (cancelledBatchesVisible) AlertDialog(onDismissRequest = { cancelledBatchesVisible = false },
         title = { Text("已取消批次") },
         text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-            val cancelled = batches.filter { it.first.getBoolean("cancelled") }
+            val cancelled = batches.filter { it.cancelled }
             if (cancelled.isEmpty()) Text("没有已取消批次")
-            cancelled.forEach { (batch, _) ->
-                TextButton(onClick = { cancelledBatchesVisible = false; requestBatch(batch.getString("id"), true) }) {
-                    Text("恢复整个批次（${batch.getInt("items")}项，${batch.getInt("complete")}项已完成）")
+            cancelled.forEach { batch ->
+                TextButton(onClick = { cancelledBatchesVisible = false; requestBatch(batch.id, true) }) {
+                    Text("恢复整个批次（${batch.count}项，${batch.complete}项已完成）")
                 }
             }
         } }, confirmButton = { TextButton(onClick = { cancelledBatchesVisible = false }) { Text("关闭") } })
@@ -202,8 +188,7 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, profile: St
                     try {
                         withContext(Dispatchers.IO) {
                             val handle = TransferStore.open(context, profile).handle
-                            batches.filter { it.first.getInt("items") > 0 && it.first.getInt("items") == it.first.getInt("complete") }
-                                .forEach { TransferStore.clearCompletedBatch(handle, it.first.getString("id")) }
+                            batches.filter { it.isCompleted }.forEach { TransferStore.clearCompletedBatch(handle, it.id) }
                         }
                         refresh()
                     } catch (error: CancellationException) { throw error }

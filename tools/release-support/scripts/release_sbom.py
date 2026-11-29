@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Bind resolved runtime graphs and third-party receipts to final release files."""
-import argparse
 import hashlib
 import json
 import os
@@ -19,14 +18,13 @@ MAX_RETAINED_BYTES = 256 * 1024 * 1024
 OUTPUT = 'share/release-sbom.cdx.json'
 # Checksum manifests must hash the SBOM. A SBOM cannot recursively hash itself
 # or that manifest; their own checksum/inventory provides this last edge.
-CONTROL_FILES = {OUTPUT, 'share/package.json', 'share/package.sha256'}
+CHECKSUM_FILES = {'share/package.json', 'share/package.sha256'}
 FONT_SUFFIXES = {'.ttf', '.otf', '.woff', '.woff2'}
 PACKAGE_ARCHIVES = {'.apk', '.aab', '.ipa', '.zip'}
 THIN_MACHO_MAGIC = {bytes.fromhex(value) for value in ('feedface', 'cefaedfe', 'feedfacf', 'cffaedfe')}
 FAT_MACHO_MAGIC = {bytes.fromhex(value) for value in ('cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
 JVM_CLASS_MAGIC = b'\xca\xfe\xba\xbe'
 MAX_CLASS_BYTES = 16 * 1024 * 1024
-INSTALLER_SCRIPTS = {'installer-scripts/postinstall.sh', 'installer-scripts/preremove.sh', 'installer-scripts/postremove.sh'}
 
 
 def load(path):
@@ -169,46 +167,6 @@ def digest(path):
         os.close(descriptor)
 
 
-def package_link_target(stage, name):
-    pending = list(PurePosixPath(name).parts)
-    resolved = []
-    links = 0
-    while pending:
-        part = pending.pop(0)
-        if part in ('', '.'):
-            continue
-        if part == '..':
-            if not resolved:
-                raise ValueError('package link escapes the delivered tree')
-            resolved.pop()
-            continue
-        path = stage.joinpath(*resolved, part)
-        info = path.lstat()
-        if stat.S_ISLNK(info.st_mode):
-            links += 1
-            if links > 32:
-                raise ValueError('package link is cyclic or exceeds its bound')
-            target = os.readlink(path)
-            text(target)
-            if '\\' in target or ':' in target:
-                raise ValueError('package link uses an ambiguous separator')
-            parts = list(PurePosixPath(target).parts)
-            if target.startswith('/'):
-                resolved = []
-                parts = parts[1:]
-            pending = parts + pending
-        else:
-            if pending and not stat.S_ISDIR(info.st_mode):
-                raise ValueError('package link traverses an undelivered directory')
-            resolved.append(part)
-    if not resolved:
-        raise ValueError('package link cannot alias the installation root')
-    path = stage.joinpath(*resolved)
-    if not (stat.S_ISREG(path.lstat().st_mode) or stat.S_ISDIR(path.lstat().st_mode)):
-        raise ValueError('package link does not resolve to a delivered object')
-    return '/'.join(resolved)
-
-
 def physical_directory(path):
     path=Path(path).absolute()
     current=Path(path.anchor)
@@ -220,40 +178,29 @@ def physical_directory(path):
     return path
 
 
-def files(stage, package_symlinks=False, output_relative=OUTPUT):
+def files(stage, *, include_sbom=False):
     stage=physical_directory(stage)
+    excluded = CHECKSUM_FILES if include_sbom else CHECKSUM_FILES | {OUTPUT}
     result = {}
     total = 0
     def walk_error(error):raise error
     for directory, subdirectories, names in os.walk(stage, followlinks=False,onerror=walk_error):
-        for name in subdirectories:
-            info=(Path(directory)/name).lstat()
-            if getattr(info,'st_file_attributes',0)&0x400:
-                raise ValueError('release tree contains a Windows reparse directory')
-        symbolic_directories = [name for name in subdirectories if (Path(directory) / name).is_symlink()]
-        subdirectories[:] = [name for name in subdirectories if name not in symbolic_directories]
-        names = [*names, *symbolic_directories]
-        for name in sorted(names):
-            path = Path(directory) / name
-            name = relative(path.relative_to(stage).as_posix())
+        parent = Path(directory)
+        for path in (parent / name for name in [*subdirectories, *names]):
             info = path.lstat()
             if getattr(info,'st_file_attributes',0)&0x400:
-                raise ValueError('release tree contains a Windows reparse file')
-            if name in {output_relative, 'share/package.json', 'share/package.sha256'}:
+                raise ValueError('release tree contains a Windows reparse point')
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError('release tree does not permit package symbolic links')
+            if stat.S_ISDIR(info.st_mode):
                 continue
-            total += path.lstat().st_size
+            name = relative(path.relative_to(stage).as_posix())
+            if name in excluded:
+                continue
+            total += info.st_size
             if len(result) >= MAX_FILES or total > MAX_BYTES:
                 raise ValueError('release inventory exceeds its bound')
-            if stat.S_ISLNK(info.st_mode):
-                if not package_symlinks:
-                    raise ValueError('release tree does not permit package symbolic links')
-                target = os.readlink(path)
-                package_link_target(stage, name)
-                if identity(path.lstat()) != identity(info):
-                    raise ValueError('package link changed while inspecting its target')
-                result[name] = hashlib.sha256(target.encode()).hexdigest()
-            else:
-                result[name] = digest(path)
+            result[name] = digest(path)
     return dict(sorted(result.items()))
 
 
@@ -265,7 +212,7 @@ def verify_file(item, stage, inventory):
         raise ValueError('component file is absent from the final release')
     entry = item['archive_entry']
     if (stage / path).is_symlink():
-        raise ValueError('component binding must identify the actual delivered regular file, not its installation alias')
+        raise ValueError('component binding must identify the delivered regular file')
     if entry is None:
         if inventory[path] != expected:
             raise ValueError('component digest differs from the final release file')
@@ -513,126 +460,20 @@ def archived_import_requirements(stage, path, covered, checksum):
     return result
 
 
-def native_graphs(stage, paths, inventory, product, version, revision, target):
-    graphs=[];bindings=[];evidence=[]
-    for path in paths:
-        path=Path(path).resolve(strict=True)
-        if not path.is_relative_to(stage):
-            raise ValueError('native package receipt is outside the final release')
-        name=relative(path.relative_to(stage).as_posix())
-        if inventory.get(name)!=digest(path):
-            raise ValueError('native package receipt changed before finalization')
-        receipt=load(path)
-        fields(receipt,['format_version','artifact','inner_bom','installed_files','installed_symlinks','embedded_files'],['package_metadata'])
-        if type(receipt['format_version'])is not int or receipt['format_version']!=1:
-            raise ValueError('native package receipt version is unsupported')
-        artifact=receipt['artifact'];fields(artifact,['path','sha256','size','format'])
-        binary=relative(artifact['path']);checksum=sha(artifact['sha256'])
-        if artifact['format'] not in ('deb','rpm','pkg','msi') or inventory.get(binary)!=checksum or type(artifact['size'])is not int or (stage/binary).stat().st_size!=artifact['size']:
-            raise ValueError('native package differs from its extraction receipt')
-        inner=receipt['inner_bom'];fields(inner,['path','sha256'])
-        inner_path=relative(inner['path'])
-        if inventory.get(inner_path)!=sha(inner['sha256']):
-            raise ValueError('native package inner inventory differs from its receipt')
-        bom=load(stage/inner_path)
-        if bom.get('bomFormat')!='CycloneDX' or bom.get('specVersion')!='1.5':
-            raise ValueError('native package has no supported inner inventory')
-        root=bom['metadata']['component'];properties=bom['metadata'].get('properties',[])
-        props={item['name']:item['value'] for item in properties}
-        if len(props)!=len(properties) or root['name']!=product or root['version']!=version or props.get('source_revision')!=revision or props.get('target')!=target:
-            raise ValueError('native package source or target differs from this release')
-        exclusions=json.loads(props['inventory-self-exclusion'])
-        own=[value for value in exclusions if value.endswith('/release-sbom.cdx.json')]
-        if len(own)!=1:
-            raise ValueError('native inner inventory must identify its exact own output')
-        observed={}
-        for collection,keys in [('installed_files',['path','sha256','size','mode']),
-                                ('installed_symlinks',['path','sha256','target']),
-                                ('embedded_files',['path','sha256','size','mode'])]:
-            for item in receipt[collection]:
-                fields(item,keys);location=relative(item['path']);sha(item['sha256'])
-                if location in observed:
-                    raise ValueError('native receipt repeats an installed object')
-                if 'mode' in item:
-                    mode=item['mode']
-                    header_script=(collection=='embedded_files' and artifact['format']=='rpm' and location in INSTALLER_SCRIPTS and mode is None)
-                    if type(item['size'])is not int or not 0<=item['size']<=MAX_BYTES or (not header_script and (type(mode)is not int or not 0<=mode<=0o7777)):
-                        raise ValueError('native receipt has an invalid size or mode')
-                if 'target' in item and hashlib.sha256(text(item['target']).encode()).hexdigest()!=item['sha256']:
-                    raise ValueError('native receipt link target differs from its digest')
-                observed[location]=item
-        expected={};file_refs=set()
-        for item in bom.get('components',[]):
-            if item.get('type')!='file':continue
-            location=relative(item['name']);hashes=[value['content'] for value in item.get('hashes',[]) if value['alg']=='SHA-256']
-            properties=item.get('properties',[]);values={value['name']:value['value'] for value in properties}
-            if len(hashes)!=1 or location in expected or len(values)!=len(properties):
-                raise ValueError('native inner inventory file metadata is ambiguous')
-            actual=observed.get(location)
-            if actual is None or actual['sha256']!=sha(hashes[0]):
-                raise ValueError('extracted native payload differs from its inner inventory')
-            if values.get('file-kind')=='symbolic-link':
-                if actual.get('target')!=values.get('link-target'):
-                    raise ValueError('extracted native alias differs from its inner inventory')
-            else:
-                if actual.get('size')!=int(values['file-size']):
-                    raise ValueError('native file size differs from its inner inventory')
-                scope=values['file-mode-scope']
-                required_scope='installer-script' if location in INSTALLER_SCRIPTS else ('build-host' if 'windows' in target else 'installed-posix')
-                if scope!=required_scope:
-                    raise ValueError('native file permission scope differs from its target')
-                if scope in ('installed-posix','installer-script') and actual.get('mode')!=int(values['file-mode']) and not (scope=='installer-script' and artifact['format']=='rpm' and actual.get('mode') is None):
-                    raise ValueError('native file mode differs from its inner inventory')
-            expected[location]=item;file_refs.add(item['bom-ref'])
-        if observed.get(own[0],{}).get('sha256')!=inner['sha256'] or set(observed)!=set(expected)|{own[0]}:
-            raise ValueError('native extraction does not match the complete inner file inventory')
-        passive=set()
-        for item in receipt.get('package_metadata',[]):
-            fields(item,['path','sha256','size','mode']);location=relative(item['path']);sha(item['sha256'])
-            if artifact['format']!='deb' or location not in ('DEBIAN/control','DEBIAN/md5sums','DEBIAN/conffiles') or location in observed or location in passive:
-                raise ValueError('native package contains an undeclared installation action or ambiguous metadata')
-            if type(item['size'])is not int or not 0<=item['size']<=MAX_BYTES or type(item['mode'])is not int or not 0<=item['mode']<=0o7777:
-                raise ValueError('passive package metadata size or mode is invalid')
-            passive.add(location)
-        inner_root=root['bom-ref'];outer_root='urn:native-payload:'+checksum
-        kept={inner_root,*[item['bom-ref'] for item in bom.get('components',[]) if item.get('type')!='file']}
-        graph={'bomFormat':'CycloneDX','specVersion':'1.5','version':1,
-               'metadata':{'component':{**root,'bom-ref':outer_root}},
-               'components':[item for item in bom.get('components',[]) if item.get('type')!='file'],
-               'dependencies':[{'ref':outer_root if item['ref']==inner_root else item['ref'],
-                  'dependsOn':[outer_root if child==inner_root else child for child in item.get('dependsOn',[]) if child in kept]}
-                  for item in bom.get('dependencies',[]) if item['ref'] in kept]}
-        graphs.append(graph)
-        bindings.append({'ref':outer_root,'files':[{'path':binary,'sha256':checksum,'archive_entry':None}]})
-        evidence.append({'path':name,'sha256':inventory[name],'receipt':receipt,
-                         'runtime_prerequisites':props.get('runtime-prerequisites','[]')})
-    return graphs,bindings,evidence
-
-
-def finalize(stage, dependency_boms, receipt, product, version, revision, target, build_input_root=None, package_symlinks=False, output_relative=OUTPUT, *, native_packages=()):
+def finalize(stage, dependency_boms, receipt, product, version, revision, target):
     stage = physical_directory(stage)
     if not re.fullmatch('[0-9a-f]{40}', revision):
         raise ValueError('release source is not bound to an immutable Git revision')
     text(product, 128); text(version, 128); text(target, 128)
-    relative(output_relative)
-    if not output_relative.endswith('.cdx.json'):
-        raise ValueError('release inventory output must be an explicit CycloneDX JSON path')
     data = load(receipt)
     fields(data, ['format_version', 'runtime_roots', 'components'])
     if type(data['format_version']) is not int or data['format_version'] != 1:
         raise ValueError('unsupported external inventory contract')
-    inventory = files(stage, package_symlinks, output_relative)
-    native_boms,native_bindings,native_evidence=native_graphs(stage,native_packages,inventory,product,version,revision,target)
-    # Temporary normalized graphs never become extra shipped payload files.
-    with tempfile.TemporaryDirectory(prefix='ana-native-runtime-') as temporary:
-        private_root=Path(temporary).resolve(strict=True)
-        graph_paths=[]
-        for index,bom in enumerate(native_boms):
-            path=private_root/f'{index}.json';path.write_text(json.dumps(bom),encoding='utf-8');graph_paths.append(path)
-        components, edges, roots = dependencies([*dependency_boms,*graph_paths])
+    inventory = files(stage)
+    components, edges, roots = dependencies(dependency_boms)
     covered = set()
     bindings = set()
-    for binding in [*data['runtime_roots'],*native_bindings]:
+    for binding in data['runtime_roots']:
         fields(binding, ['ref', 'files'])
         ref = binding['ref']
         if ref not in roots or ref in bindings or not binding['files']:
@@ -681,14 +522,12 @@ def finalize(stage, dependency_boms, receipt, product, version, revision, target
             fields(embed, ['kind', 'source_files', 'target_files'], ['input_root'])
             if embed['kind'] not in ('static-link', 'compiled-resource') or not embed['source_files']:
                 raise ValueError('embedded component has no actual build-input evidence')
-            location=embed.get('input_root','build' if build_input_root else 'stage')
-            if location not in ('stage','build') or (location=='build' and build_input_root is None):
-                raise ValueError('embedding has no declared actual build-input root')
-            inputs = Path(stage if location=='stage' else build_input_root).resolve(strict=True)
+            if embed.get('input_root', 'stage') != 'stage':
+                raise ValueError('embedded build inputs must be retained in the release stage')
             for file in embed['source_files']:
                 fields(file, ['path', 'sha256'])
-                path = inputs / relative(file['path'])
-                if not path.resolve(strict=True).is_relative_to(inputs) or digest(path) != sha(file['sha256']):
+                path = stage / relative(file['path'])
+                if not path.resolve(strict=True).is_relative_to(stage) or digest(path) != sha(file['sha256']):
                     raise ValueError('embedded source differs from its actual build input')
             if embed['target_files'] != item['files']:
                 raise ValueError('embedding receipt does not identify its final target files')
@@ -707,26 +546,24 @@ def finalize(stage, dependency_boms, receipt, product, version, revision, target
     for children in edges.values():
         if not children <= components.keys():
             raise ValueError('third-party dependency graph refers to an absent component')
-    for path in inventory:
-        if (stage / path).is_symlink():
-            continue
-        if PurePosixPath(path).suffix.lower() in FONT_SUFFIXES and (path, None) not in covered:
-            raise ValueError('shipped font has no upstream component and license receipt')
-        if PurePosixPath(path).suffix.lower() in PACKAGE_ARCHIVES:
-            with zipfile.ZipFile(stage / path) as archive:
-                for item in archive.infolist():
-                    if PurePosixPath(item.filename).suffix.lower() in FONT_SUFFIXES and (path, item.filename) not in covered:
-                        raise ValueError('embedded font has no upstream component and license receipt')
     prerequisites = []
     for path in inventory:
-        if (stage / path).is_symlink():
-            continue
-        native = import_requirements(stage / path)
+        artifact = stage / path
+        if artifact.is_symlink():
+            raise ValueError('release tree does not permit package symbolic links')
+        suffix = PurePosixPath(path).suffix.lower()
+        if suffix in FONT_SUFFIXES and (path, None) not in covered:
+            raise ValueError('shipped font has no upstream component and license receipt')
+        native = import_requirements(artifact)
         if native is not None:
             if (path, None) not in covered:
                 raise ValueError('native executable or library has no resolved component binding')
             prerequisites.append({'path': path, **native})
-        if PurePosixPath(path).suffix.lower() in PACKAGE_ARCHIVES:
+        if suffix in PACKAGE_ARCHIVES:
+            with zipfile.ZipFile(artifact) as archive:
+                for item in archive.infolist():
+                    if PurePosixPath(item.filename).suffix.lower() in FONT_SUFFIXES and (path, item.filename) not in covered:
+                        raise ValueError('embedded font has no upstream component and license receipt')
             prerequisites.extend(archived_import_requirements(stage,path,covered,inventory[path]))
     release_ref = f'urn:release:{product}:{version}:{revision}:{target}'
     file_refs = {}
@@ -740,13 +577,7 @@ def finalize(stage, dependency_boms, receipt, product, version, revision, target
                            'properties': [
                                {'name':'file-size','value':str((stage/path).lstat().st_size)},
                                {'name':'file-mode','value':str(stat.S_IMODE((stage/path).lstat().st_mode))},
-                               {'name':'file-mode-scope','value':'installer-script' if path in INSTALLER_SCRIPTS else ('build-host' if 'windows' in target else 'installed-posix')}]}
-        if (stage / path).is_symlink():
-            components[ref]['properties'].extend([
-                {'name': 'file-kind', 'value': 'symbolic-link'},
-                {'name': 'link-target', 'value': os.readlink(stage / path)},
-                {'name': 'delivered-referent', 'value': package_link_target(stage, path)},
-                {'name': 'hash-input', 'value': 'UTF-8 bytes of the symbolic link target'}])
+                               {'name':'file-mode-scope','value':'build-host' if 'windows' in target else 'installed-posix'}]}
         edges[ref] = set()
     edges[release_ref] = roots | external_refs.difference(item['ref'] for item in platform) | set(file_refs.values())
     document = {'bomFormat': 'CycloneDX', 'specVersion': '1.5', 'version': 1,
@@ -754,16 +585,15 @@ def finalize(stage, dependency_boms, receipt, product, version, revision, target
             'properties': [{'name': 'source_revision', 'value': revision}, {'name': 'target', 'value': target},
                 {'name': 'runtime-prerequisites', 'value': json.dumps(prerequisites, sort_keys=True)},
                 {'name': 'platform-provided-components', 'value': json.dumps(platform, sort_keys=True)},
-                {'name': 'verified-native-packages', 'value': json.dumps(native_evidence,sort_keys=True)},
-                {'name': 'inventory-self-exclusion', 'value': json.dumps(sorted({output_relative, 'share/package.json', 'share/package.sha256'}))}]},
+                {'name': 'inventory-self-exclusion', 'value': json.dumps(sorted(CHECKSUM_FILES | {OUTPUT}))}]},
         'components': [components[key] for key in sorted(components)],
         'dependencies': [{'ref': key, 'dependsOn': sorted(value)} for key, value in sorted(edges.items())]}
-    if files(stage, package_symlinks, output_relative) != inventory:
+    if files(stage) != inventory:
         raise ValueError('release content changed before final inventory publication')
     encoded=(json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2)+'\n').encode('utf-8')
     if len(encoded)>MAX_JSON:
         raise ValueError('final inventory document exceeds its byte bound')
-    destination = stage / output_relative
+    destination = stage / OUTPUT
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix='.release-sbom-', dir=destination.parent)
     try:
@@ -775,26 +605,3 @@ def finalize(stage, dependency_boms, receipt, product, version, revision, target
         if os.path.exists(temporary):
             os.unlink(temporary)
     return destination
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--stage', type=Path, required=True)
-    parser.add_argument('--dependency-bom', type=Path, action='append', default=[])
-    parser.add_argument('--external-components', type=Path, required=True)
-    parser.add_argument('--product', required=True)
-    parser.add_argument('--version', required=True)
-    parser.add_argument('--source-revision', required=True)
-    parser.add_argument('--target', required=True)
-    parser.add_argument('--build-input-root', type=Path)
-    parser.add_argument('--package-symlinks', action='store_true', help='verify native package installation aliases within the delivered tree')
-    parser.add_argument('--output-relative', default=OUTPUT, help='actual metadata location in the final package layout')
-    parser.add_argument('--native-package-receipt',type=Path,action='append',default=[])
-    args = parser.parse_args()
-    finalize(args.stage, args.dependency_bom, args.external_components, args.product,
-             args.version, args.source_revision, args.target, args.build_input_root, args.package_symlinks,args.output_relative,
-             native_packages=args.native_package_receipt)
-
-
-if __name__ == '__main__':
-    main()

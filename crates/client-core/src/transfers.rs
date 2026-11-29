@@ -1,9 +1,178 @@
 use super::*;
+use database::connection::{Parameters, Row};
 use serde_json::{json, Value};
+use std::io::{self, Write as _};
 use url::Url;
 
 const PROFILE_BINDING_QUERY: &str =
     "SELECT server,account_id,device_id FROM profile_binding WHERE singleton=1";
+
+const BATCH_SUMMARIES: &str = "SELECT b.id, b.created_at_ms, b.cancelled,
+    (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id),
+    (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id AND i.state='queued'
+        AND EXISTS(SELECT 1 FROM batch_jobs r WHERE r.batch_id=i.batch_id AND r.item_id=i.id)
+        AND NOT EXISTS(SELECT 1 FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.state!='complete'))
+    FROM backup_batches b ORDER BY b.created_at_ms DESC,b.rowid DESC LIMIT 1000";
+
+const BATCH_ITEMS: &str = "SELECT i.batch_id, i.id, i.source, i.state, i.error,
+    (SELECT COUNT(*) FROM batch_jobs r WHERE r.batch_id=i.batch_id AND r.item_id=i.id),
+    (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.state='complete'),
+    (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.role!='thumbnail' AND j.state='complete'),
+    (SELECT j.error FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.error IS NOT NULL LIMIT 1),
+    COALESCE((SELECT MAX(s.originals) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id JOIN source_resource_sets s ON s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms WHERE r.batch_id=i.batch_id AND r.item_id=i.id),0)
+    FROM backup_batch_items i JOIN backup_batches b ON b.id=i.batch_id
+    WHERE i.batch_id IN (SELECT value FROM json_each(?1)) AND b.cancelled=0
+    ORDER BY i.rowid LIMIT ?2";
+
+const AUTOMATIC_UPLOADS: &str = "SELECT j.source_asset_id,j.modified_ms,
+    COALESCE(MAX(CASE WHEN j.role!='thumbnail' THEN j.filename END),MAX(j.filename)),
+    COUNT(*),SUM(j.state='complete'),MAX(j.error),
+    COALESCE((SELECT s.originals FROM source_resource_sets s
+        WHERE s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms),0)
+    FROM jobs j WHERE j.automatic=1
+        AND NOT EXISTS(SELECT 1 FROM jobs linked JOIN batch_jobs r ON r.job_id=linked.id
+            JOIN backup_batches b ON b.id=r.batch_id
+            WHERE linked.source_asset_id=j.source_asset_id AND linked.modified_ms=j.modified_ms AND b.cancelled=0)
+    GROUP BY j.source_asset_id,j.modified_ms
+    ORDER BY MIN(j.rowid) LIMIT ?1";
+
+fn batch_summary(row: &Row) -> Result<Value, sqlx::Error> {
+    Ok(
+        json!({"id": row.get::<_,String>(0)?, "created_at_ms": row.get::<_,i64>(1)?,
+        "cancelled": row.get::<_,bool>(2)?, "items": row.get::<_,u64>(3)?, "complete": row.get::<_,u64>(4)?}),
+    )
+}
+
+fn batch_item(row: &Row) -> Result<Value, sqlx::Error> {
+    Ok(
+        json!({"id": row.get::<_,String>(1)?, "source": row.get::<_,String>(2)?,
+        "state": row.get::<_,String>(3)?, "error": row.get::<_,Option<String>>(4)?,
+        "resources": row.get::<_,u64>(5)?, "complete": row.get::<_,u64>(6)?,
+        "originals_complete": row.get::<_,u64>(7)?, "upload_error": row.get::<_,Option<String>>(8)?,
+        "originals_expected": row.get::<_,u64>(9)?}),
+    )
+}
+
+fn automatic_upload(row: &Row) -> Result<Value, sqlx::Error> {
+    Ok(
+        json!({"asset":row.get::<_,String>(0)?, "modified_ms":row.get::<_,i64>(1)?,
+        "name":row.get::<_,String>(2)?, "resources":row.get::<_,u64>(3)?,
+        "complete":row.get::<_,u64>(4)?, "upload_error":row.get::<_,Option<String>>(5)?,
+        "originals_expected":row.get::<_,u64>(6)?, "state":"queued"}),
+    )
+}
+
+struct SnapshotBudget {
+    rows: usize,
+    bytes: usize,
+}
+
+impl SnapshotBudget {
+    fn new() -> Self {
+        // Leave room for the enclosing JSON and the native 16 MiB result limit.
+        Self {
+            rows: 16_000,
+            bytes: 8 * 1024 * 1024,
+        }
+    }
+
+    fn take(&mut self, row: &Value) -> bool {
+        if self.rows == 0
+            || serde_json::to_writer(&mut *self, row).is_err()
+            || self.write_all(b",").is_err()
+        {
+            return false;
+        }
+        self.rows -= 1;
+        true
+    }
+}
+
+impl io::Write for SnapshotBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_sub(bytes.len())
+            .ok_or(io::ErrorKind::WriteZero)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn read_rows(
+    tx: &mut Transaction<'_>,
+    sql: &'static str,
+    args: impl Parameters,
+    map: impl FnMut(&Row) -> Result<Value, sqlx::Error>,
+    mut budget: Option<&mut SnapshotBudget>,
+) -> Result<Value, ClientError> {
+    let mut statement = tx.prepare(sql)?;
+    let mut result = Vec::new();
+    for row in statement.query_map(args, map)? {
+        let row = row?;
+        if let Some(budget) = budget.as_deref_mut() {
+            if !budget.take(&row) {
+                return Ok(Value::Null);
+            }
+        }
+        result.push(row);
+    }
+    Ok(Value::Array(result))
+}
+
+fn presentation_snapshot(
+    tx: &mut Transaction<'_>,
+    mut budget: SnapshotBudget,
+) -> Result<Value, ClientError> {
+    let mut batches = read_rows(
+        tx,
+        BATCH_SUMMARIES,
+        params![],
+        batch_summary,
+        Some(&mut budget),
+    )?;
+    let Some(summaries) = batches.as_array_mut() else {
+        return Ok(Value::Null);
+    };
+    summaries.reverse();
+    let ids: Vec<_> = summaries
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    let selection = serde_json::to_string(&ids)?;
+    let items = read_rows(
+        tx,
+        BATCH_ITEMS,
+        params![selection, budget.rows + 1],
+        |row| {
+            let mut item = batch_item(row)?;
+            item["batch_id"] = Value::String(row.get(0)?);
+            Ok(item)
+        },
+        Some(&mut budget),
+    )?;
+    if items.is_null() {
+        return Ok(Value::Null);
+    }
+    let automatic = read_rows(
+        tx,
+        AUTOMATIC_UPLOADS,
+        params![budget.rows + 1],
+        automatic_upload,
+        Some(&mut budget),
+    )?;
+    if automatic.is_null() {
+        return Ok(Value::Null);
+    }
+    Ok(Value::Object(serde_json::Map::from_iter([
+        ("batches".into(), batches),
+        ("items".into(), items),
+        ("automatic_uploads".into(), automatic),
+    ])))
+}
 
 type ProfileBinding = (String, String, String);
 
@@ -53,6 +222,7 @@ pub enum TransferCommand {
     },
     Batches {},
     AutomaticUploads {},
+    PresentationSnapshot {},
     NextPendingItem {},
     Binding {},
     Bind {
@@ -205,20 +375,8 @@ impl Client {
                 json!(id)
             }
             TransferCommand::Items { batch_id } => {
-                let mut q = tx.prepare("SELECT i.id, i.source, i.state, i.error,
-                    (SELECT COUNT(*) FROM batch_jobs r WHERE r.batch_id=i.batch_id AND r.item_id=i.id),
-                    (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.state='complete'),
-                    (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.role!='thumbnail' AND j.state='complete'),
-                    (SELECT j.error FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.error IS NOT NULL LIMIT 1),
-                    COALESCE((SELECT MAX(s.originals) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id JOIN source_resource_sets s ON s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms WHERE r.batch_id=i.batch_id AND r.item_id=i.id),0)
-                    FROM backup_batch_items i JOIN backup_batches b ON b.id=i.batch_id WHERE i.batch_id=?1 AND b.cancelled=0 ORDER BY i.rowid")?;
-                let values = q.query_map(params![batch_id], |r| Ok(json!({
-                    "id": r.get::<_,String>(0)?, "source": r.get::<_,String>(1)?,
-                    "state": r.get::<_,String>(2)?, "error": r.get::<_,Option<String>>(3)?,
-                    "resources": r.get::<_,u64>(4)?, "complete": r.get::<_,u64>(5)?,
-                    "originals_complete": r.get::<_,u64>(6)?, "upload_error": r.get::<_,Option<String>>(7)?, "originals_expected": r.get::<_,u64>(8)?
-                })))?.collect::<Result<Vec<_>, _>>()?;
-                json!(values)
+                let selection = serde_json::to_string(&[batch_id])?;
+                read_rows(&mut tx, BATCH_ITEMS, params![selection, -1], batch_item, None)?
             }
             TransferCommand::NextPendingItem {} => {
                 tx.query_row("SELECT i.batch_id,i.id,i.source FROM backup_batch_items i
@@ -228,40 +386,13 @@ impl Client {
                     }))).optional()?.unwrap_or(Value::Null)
             }
             TransferCommand::Batches {} => {
-                let mut q = tx.prepare("SELECT b.id, b.created_at_ms, b.cancelled,
-                    (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id),
-                    (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id AND i.state='queued'
-                       AND EXISTS(SELECT 1 FROM batch_jobs r WHERE r.batch_id=i.batch_id AND r.item_id=i.id)
-                       AND NOT EXISTS(SELECT 1 FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.state!='complete'))
-                    FROM backup_batches b ORDER BY created_at_ms DESC,b.rowid DESC LIMIT 1000")?;
-                let values = q
-                    .query_map(params![], |r| {
-                        Ok(json!({"id": r.get::<_,String>(0)?,
-                    "created_at_ms": r.get::<_,i64>(1)?, "cancelled": r.get::<_,bool>(2)?,
-                    "items": r.get::<_,u64>(3)?, "complete": r.get::<_,u64>(4)?}))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                json!(values)
+                read_rows(&mut tx, BATCH_SUMMARIES, params![], batch_summary, None)?
             }
             TransferCommand::AutomaticUploads {} => {
-                let mut q = tx.prepare("SELECT j.source_asset_id,j.modified_ms,
-                    COALESCE(MAX(CASE WHEN j.role!='thumbnail' THEN j.filename END),MAX(j.filename)),
-                    COUNT(*),SUM(j.state='complete'),MAX(j.error),
-                    COALESCE((SELECT s.originals FROM source_resource_sets s
-                        WHERE s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms),0)
-                    FROM jobs j WHERE j.automatic=1
-                        AND NOT EXISTS(SELECT 1 FROM jobs linked JOIN batch_jobs r ON r.job_id=linked.id
-                            JOIN backup_batches b ON b.id=r.batch_id
-                            WHERE linked.source_asset_id=j.source_asset_id AND linked.modified_ms=j.modified_ms AND b.cancelled=0)
-                    GROUP BY j.source_asset_id,j.modified_ms
-                    ORDER BY MIN(j.rowid)")?;
-                let values = q.query_map(params![], |r| Ok(json!({
-                    "asset":r.get::<_,String>(0)?,"modified_ms":r.get::<_,i64>(1)?,
-                    "name":r.get::<_,String>(2)?,"resources":r.get::<_,u64>(3)?,
-                    "complete":r.get::<_,u64>(4)?,"upload_error":r.get::<_,Option<String>>(5)?,
-                    "originals_expected":r.get::<_,u64>(6)?,"state":"queued"
-                })))?.collect::<Result<Vec<_>, _>>()?;
-                json!(values)
+                read_rows(&mut tx, AUTOMATIC_UPLOADS, params![-1], automatic_upload, None)?
+            }
+            TransferCommand::PresentationSnapshot {} => {
+                presentation_snapshot(&mut tx, SnapshotBudget::new())?
             }
             TransferCommand::SetItem {
                 batch_id,

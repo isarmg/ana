@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 import copy
+import hashlib
 import importlib.util
+import os
 from pathlib import Path
+import stat
 import tempfile
 import tomllib
 import unittest
@@ -123,6 +126,34 @@ class ReleaseBinaryTests(unittest.TestCase):
         'cafebabe0000003400050100074578616d706c650700010100106a6176612f6c616e672f4f626a656374'
         '0700030021000200040000000000000000'
     )
+
+    @unittest.skipIf(os.name == 'nt', 'creating physical symlinks may require administrator privileges')
+    def test_release_tree_rejects_file_and_directory_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory).resolve()
+            (stage / 'subdir').mkdir()
+            (stage / 'subdir' / 'payload').write_bytes(b'payload')
+            alias = stage / 'alias'
+            for target in ('subdir/payload', 'subdir'):
+                with self.subTest(target=target):
+                    alias.symlink_to(target, target_is_directory=target == 'subdir')
+                    with self.assertRaisesRegex(ValueError, 'does not permit package symbolic links'):
+                        self.inventory.files(stage)
+                    alias.unlink()
+
+    def test_runtime_archive_entry_cannot_be_a_symbolic_link(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory).resolve()
+            package = stage / 'app.apk'
+            entry = zipfile.ZipInfo('lib/arm64-v8a/libana_mobile.so')
+            entry.create_system = 3
+            entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+            target = b'other-library.so'
+            with zipfile.ZipFile(package, 'w') as archive:
+                archive.writestr(entry, target)
+            with self.assertRaisesRegex(ValueError, 'archive entry is not a bounded regular file'):
+                self.inventory.verify_file({'path': package.name, 'archive_entry': entry.filename,
+                    'sha256': hashlib.sha256(target).hexdigest()}, stage, self.inventory.files(stage))
 
     def test_classfile_with_binary_suffix_does_not_require_native_coverage(self):
         with tempfile.TemporaryDirectory() as directory:

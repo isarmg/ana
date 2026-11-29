@@ -70,22 +70,55 @@ final class TransferStore: @unchecked Sendable {
     func gallery(_ command: [String: Any]) throws -> Any {
         try client.transfer(["op": "gallery", "command": command])
     }
+
+    func presentationSnapshot() throws -> (batches: [TransferBatch], photos: [UploadPhoto]) {
+        let value = try client.transfer(["op": "presentation_snapshot"])
+        // Preserve the full list for queues larger than the native response budget.
+        if value is NSNull {
+            let batches = try self.batches()
+            guard let automatic = try client.transfer(["op": "automatic_uploads"]) as? [[String: Any]] else {
+                throw ClientFailure.message("自动上传列表结构无效")
+            }
+            return (batches, try automaticPhotos(automatic) + UploadPhoto.photos(in: batches))
+        }
+        guard let snapshot = value as? [String: Any],
+            let summaries = snapshot["batches"] as? [[String: Any]],
+            let items = snapshot["items"] as? [[String: Any]],
+            let automatic = snapshot["automatic_uploads"] as? [[String: Any]] else {
+            throw ClientFailure.message("本地传输列表结构无效")
+        }
+        let byBatch = try Dictionary(grouping: items) { item in
+            guard let id = item["batch_id"] as? String else {
+                throw ClientFailure.message("本地传输项目结构无效")
+            }
+            return id
+        }
+        let batches = try decodeBatches(summaries) { byBatch[$0] ?? [] }
+        return (batches, try automaticPhotos(automatic) + UploadPhoto.photos(in: batches))
+    }
+
     func batches() throws -> [TransferBatch] {
         guard let rows = try client.transfer(["op": "batches"]) as? [[String: Any]] else {
             throw ClientFailure.message("本地传输列表结构无效")
         }
         // The native history is newest first; preparation and presentation use FIFO order.
-        return try rows.reversed().map { row in
+        return try decodeBatches(Array(rows.reversed())) { id in
+            guard let items = try client.transfer(["op": "items", "batch_id": id]) as? [[String: Any]] else {
+                throw ClientFailure.message("本地传输项目结构无效")
+            }
+            return items
+        }
+    }
+
+    private func decodeBatches(_ rows: [[String: Any]], items: (String) throws -> [[String: Any]]) throws -> [TransferBatch] {
+        try rows.map { row in
             guard let id = row["id"] as? String, let count = row["items"] as? Int,
                 let complete = row["complete"] as? Int, let cancelled = row["cancelled"] as? Bool,
                 count >= 0, complete >= 0, complete <= count else {
                 throw ClientFailure.message("本地传输批次结构无效")
             }
-            guard let items = try client.transfer(["op": "items", "batch_id": id]) as? [[String: Any]] else {
-                throw ClientFailure.message("本地传输项目结构无效")
-            }
             return TransferBatch(id: id, count: count, complete: complete,
-                cancelled: cancelled, items: items)
+                cancelled: cancelled, items: try items(id))
         }
     }
     func setItem(batch: String, item: String, state: String, error: String? = nil) throws {
@@ -95,11 +128,8 @@ final class TransferStore: @unchecked Sendable {
     func clearCompletedBatch(_ id: String) throws {
         try client.transfer(["op": "clear_completed_batch", "batch_id": id])
     }
-    func automaticUploads() throws -> [UploadPhoto] {
-        guard let rows = try client.transfer(["op": "automatic_uploads"]) as? [[String: Any]] else {
-            throw ClientFailure.message("自动上传列表结构无效")
-        }
-        return try rows.map { row in
+    private func automaticPhotos(_ rows: [[String: Any]]) throws -> [UploadPhoto] {
+        try rows.map { row in
             guard let asset = row["asset"] as? String, let modified = row["modified_ms"] as? Int64 else {
                 throw ClientFailure.message("自动上传项目结构无效")
             }
