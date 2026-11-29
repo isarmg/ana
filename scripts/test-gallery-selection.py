@@ -133,7 +133,7 @@ class LoginInputSynchronizationTests(unittest.TestCase):
         self.assertIn('account-keyboard-missing', sync)
         self.assertIn('account-password-not-hittable', sync)
         self.assertIn('XCTAssertFalse(app.buttons["account.submit"].isEnabled)', sync)
-        self.assertIn('app.textFields["account.server"].typeText("http://invalid.example")', body)
+        self.assertIn('app.textFields["account.server"].typeText("http://invalid.example/admin")', body)
         self.assertIn('app.textFields["account.username"].typeText("test-user")', body)
         self.assertIn('app.secureTextFields["account.password"].typeText("test-password")', body)
 
