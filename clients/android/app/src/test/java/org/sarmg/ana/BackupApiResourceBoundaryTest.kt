@@ -10,13 +10,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BackupApiResourceBoundaryTest {
-    @Test fun onlyHttpsSameOriginResourcesAreAccepted() {
+    @Test fun onlySameOriginResourcesAreAcceptedForHttps() {
         val api = BackupApi("https://backup.example.test", "secret")
         assertEquals("https://backup.example.test/v1/resources/id/content", api.resolve("/v1/resources/id/content"))
         assertEquals("https://backup.example.test/a", api.resolve("https://backup.example.test/a"))
         for (url in listOf("http://backup.example.test/a", "https://evil.example/a", "//evil.example/a",
             "https://backup.example.test:444/a", "https://user:pass@backup.example.test/a")) {
             assertThrows(IllegalArgumentException::class.java) { api.resolve(url) }
+        }
+    }
+
+    @Test fun explicitHttpOriginAcceptsOnlyItsOwnSchemeHostAndPort() {
+        val api = BackupApi("http://10.8.0.1:9081/", "secret")
+        assertEquals("http://10.8.0.1:9081", api.serverUrl)
+        assertEquals("http://10.8.0.1:9081/v1/resources/id/content", api.resolve("/v1/resources/id/content"))
+        assertEquals("http://10.8.0.1:9081/a", api.resolve("http://10.8.0.1:9081/a"))
+        for (url in listOf("https://10.8.0.1:9081/a", "http://10.8.0.1/a", "//10.8.0.2:9081/a",
+            "http://user:pass@10.8.0.1:9081/a")) {
+            assertThrows(IllegalArgumentException::class.java) { api.resolve(url) }
+        }
+    }
+
+    @Test fun serverAddressRequiresAnExplicitHttpOrHttpsRoot() {
+        for (url in listOf("backup.example.test", "https:backup.example.test", "ftp://backup.example.test",
+            "http://backup.example.test/library", "http://backup.example.test/?q=1",
+            "https://backup.example.test/#fragment", "http://user:pass@backup.example.test")) {
+            assertThrows(IllegalArgumentException::class.java) { BackupApi.serverOrigin(url) }
         }
     }
     @Test fun streamingRejectsRedirectResponsesWithoutWritingTheirBody() {

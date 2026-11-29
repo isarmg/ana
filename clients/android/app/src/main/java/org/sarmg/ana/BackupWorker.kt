@@ -5,10 +5,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
@@ -279,11 +277,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
     }
 
     private fun hasMediaAccess(preferences: SecureConfig.BackupPreferences, allowPartial: Boolean = true): Boolean {
-        fun granted(permission: String) =
-            ContextCompat.checkSelfPermission(applicationContext, permission) == PackageManager.PERMISSION_GRANTED
-        if (allowPartial && granted(android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)) return true
-        return (!preferences.photos || granted(android.Manifest.permission.READ_MEDIA_IMAGES)) &&
-            (!preferences.videos || granted(android.Manifest.permission.READ_MEDIA_VIDEO))
+        return MediaAccess.hasAccess(applicationContext, preferences.photos, preferences.videos, allowPartial)
     }
 
     private fun createForegroundInfo(message: String, completed: Int, total: Int): ForegroundInfo {

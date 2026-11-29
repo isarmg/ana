@@ -64,10 +64,12 @@ for workflow in .github/workflows/build.yml .github/workflows/release.yml; do
     grep -q -F 'sdkmanager "platforms;android-37.0" "build-tools;37.0.0"' "$workflow" \
         || fail "$workflow must install the stable Android 37 SDK and build tools"
 done
-for android_setting in 'compileSdk = 37' 'minSdk = 37' 'targetSdk = 37' 'buildToolsVersion = "37.0.0"'; do
+for android_setting in 'compileSdk = 37' 'targetSdk = 37' 'buildToolsVersion = "37.0.0"'; do
     grep -q -F "$android_setting" clients/android/app/build.gradle.kts \
         || fail "the Android application must use the current stable API: $android_setting"
 done
+grep -q -F 'minSdk = 30' clients/android/app/build.gradle.kts \
+    || fail "the Android application must match the tested minimum SDK"
 grep -q -F 'iOS: "27.0"' clients/ios/project.yml \
     || fail "the iOS application and tests must require iOS 27.0"
 grep -q -F 'export IPHONEOS_DEPLOYMENT_TARGET=27.0' scripts/build-ios-rust.sh \

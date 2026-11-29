@@ -85,7 +85,7 @@ jobs:
         run: |
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
           export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-          cargo ndk -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
+          cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
       - name: Export the exact Android release runtime graph without signing credentials
         run: |
           gradle -p clients/android -I "$PWD/scripts/export-android-runtime.gradle" \
@@ -144,6 +144,8 @@ jobs:
           test "${actual_fingerprint,,}" = "$ANA_ANDROID_SIGNING_CERT_SHA256"
           badging="$("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$apk")"
           printf '%s\n' "$badging" | grep -F "package: name='$ANA_ANDROID_APPLICATION_ID'"
+          manifest="$("$ANDROID_HOME/build-tools/37.0.0/aapt2" dump xmltree --file AndroidManifest.xml "$apk")"
+          printf '%s\n' "$manifest" | grep -E 'android:minSdkVersion\([^)]*\)=30$'
           test "$(zipinfo -1 "$apk" | awk -F/ '$1 == "lib" { print $2 }' | sort -u)" = "arm64-v8a"
           zipinfo -1 "$apk" | grep -Fx 'lib/arm64-v8a/libana_mobile.so'
           mkdir -p dist

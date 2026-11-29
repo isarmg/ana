@@ -11,7 +11,6 @@ enum MobileContractV1 {
     static let keychainService = "org.sarmg.ana.r1.keychain"
     static let preferences = UserDefaults(suiteName: "org.sarmg.ana.r1.preferences")!
     static let processingTask = "org.sarmg.ana.processing.v1"
-    static let uploadSession = "org.sarmg.ana.upload.v1"
 
     static func requireIdentity(
         product: String,

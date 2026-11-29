@@ -478,7 +478,7 @@ final class BackupCoordinator: ObservableObject {
             let connection = try remoteLibrary()
             guard identity == profile, generation == credentialGeneration else { throw CancellationError() }
             let upload = uploader ?? BackgroundUploader(client: store.client, serverURL: connection.serverURL, token: connection.token,
-                profile: identity, wifiOnly: backupPreferences.wifiOnly)
+                wifiOnly: backupPreferences.wifiOnly)
             uploader = upload
             var processed = 0
             func checkCurrent() throws {
@@ -594,7 +594,7 @@ final class BackupCoordinator: ObservableObject {
         if let library { return library }
         guard let session = accounts.active, let base = try? AccountLogin.serverURL(session.device.server),
             !session.bearerToken.isEmpty else {
-            throw CoordinatorFailure.message("请先使用有效的 HTTPS 服务器、用户名和密码登录")
+            throw CoordinatorFailure.message("请先使用有效的服务器地址、用户名和密码登录")
         }
         try store().client.transfer(["op": "bind", "server": session.device.server,
             "account_id": session.device.accountId.uuidString, "device_id": session.device.deviceId.uuidString])

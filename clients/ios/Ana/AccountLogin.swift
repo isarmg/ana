@@ -17,18 +17,30 @@ struct AccountLogin {
 
     static func serverURL(_ server: String) throws -> URL {
         let address = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: address), url.scheme == "https", url.host?.isEmpty == false,
+        guard let url = URL(string: address), originPort(url) != nil, url.host?.isEmpty == false,
               url.user == nil, url.password == nil, url.path.isEmpty || url.path == "/",
               url.query == nil, url.fragment == nil else {
-            throw CoordinatorFailure.message("请输入 HTTPS 服务器根地址，例如 https://backup.example.com")
+            throw CoordinatorFailure.message("请输入 HTTP 或 HTTPS 服务器根地址，例如 https://backup.example.com")
         }
         return url
     }
 
     static func sameOrigin(_ first: URL, _ second: URL) -> Bool {
-        first.scheme?.lowercased() == second.scheme?.lowercased()
-            && first.host?.lowercased() == second.host?.lowercased()
-            && (first.port ?? 443) == (second.port ?? 443)
+        guard first.scheme?.lowercased() == second.scheme?.lowercased(),
+              let host = first.host, !host.isEmpty, host.lowercased() == second.host?.lowercased(),
+              let port = originPort(first) else { return false }
+        return port == originPort(second)
+    }
+
+    private static func originPort(_ url: URL) -> Int? {
+        let defaultPort: Int
+        switch url.scheme?.lowercased() {
+        case "http": defaultPort = 80
+        case "https": defaultPort = 443
+        default: return nil
+        }
+        let port = url.port ?? defaultPort
+        return (1...65535).contains(port) ? port : nil
     }
 
     func authenticate(

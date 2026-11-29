@@ -4,7 +4,7 @@
 
 ## 定位一次失败
 
-记录发生时间、任务 ID、upload ID 和 asset/resource ID，按照片权限、扫描、本地队列、HTTPS、授权、分块、完成回执和同步逐层检查。服务端返回请求 ID 时，将其与服务端日志关联。
+记录发生时间、任务 ID、upload ID 和 asset/resource ID，按照片权限、扫描、本地队列、HTTP 或 HTTPS 连接、授权、分块、完成回执和同步逐层检查。服务端返回请求 ID 时，将其与服务端日志关联。
 
 数据库问题使用隔离测试夹具重现，保持原队列和 prepared 分块供排查。应用没有 `doctor` CLI；用户可从传输状态与系统日志获得现象，详见[排查指南](../troubleshooting.md)。
 

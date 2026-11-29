@@ -3,7 +3,7 @@ import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// AVFoundation requests byte windows; each is streamed through the same-origin HTTPS boundary.
+/// AVFoundation requests byte windows through the configured server origin.
 /// No bearer token in URLs, public cache or undocumented AVURLAsset header options.
 final class VideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate {
     let library: RemoteLibrary

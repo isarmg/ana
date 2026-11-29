@@ -1,6 +1,6 @@
 # Android：安装、构建与排障
 
-ana 支持 Android 17/API 37 及以上的 arm64-v8a 设备。Windows、Linux 和 macOS 可用作 Android 开发机。
+ana 支持 Android 11/API 30 及以上的 arm64-v8a 设备。Windows、Linux 和 macOS 可用作 Android 开发机。
 
 安装后按[第一次备份](../getting-started.md)登录和验证。两端共享的备份设置、任务操作和数据维护分别见[配置](../configuration.md)、[日常使用](../usage.md)及[维护应用数据](../operations.md)。
 
@@ -8,7 +8,7 @@ ana 支持 Android 17/API 37 及以上的 arm64-v8a 设备。Windows、Linux 和
 
 ### 安装正式 APK
 
-在 [GitHub Releases](https://github.com/isarmg/ana/releases) 下载 `ana-android-1.0.4-arm64.apk` 和同版 `SHA256SUMS`。核对 APK 的 SHA-256 后，在手机打开文件，按系统提示为本次来源允许安装。
+在 [GitHub Releases](https://github.com/isarmg/ana/releases) 下载 `ana-android-1.0.5-arm64.apk` 和同版 `SHA256SUMS`。核对 APK 的 SHA-256 后，在手机打开文件，按系统提示为本次来源允许安装。
 
 电脑计算哈希：Linux 使用 `sha256sum 文件名`，macOS 使用 `shasum -a 256 文件名`，Windows PowerShell 使用 `Get-FileHash 文件名 -Algorithm SHA256`。结果应与同版清单对应行一致。
 
@@ -16,12 +16,13 @@ ana 支持 Android 17/API 37 及以上的 arm64-v8a 设备。Windows、Linux 和
 
 ```sh
 adb devices
+adb shell getprop ro.build.version.sdk
 adb shell getprop ro.product.cpu.abilist
-adb install -r ./ana-android-1.0.4-arm64.apk
+adb install -r ./ana-android-1.0.5-arm64.apk
 adb shell am start -n org.sarmg.ana/.MainActivity
 ```
 
-设备应显示 `device`，ABI 包含 `arm64-v8a`，安装返回 `Success`。`-r` 用同签名包覆盖安装并保留应用数据。
+设备应显示 `device`，API 级别至少为 30，ABI 包含 `arm64-v8a`，安装返回 `Success`。`-r` 用同签名包覆盖安装并保留应用数据。
 
 ### 更新
 
@@ -49,7 +50,7 @@ rustup target add aarch64-linux-android
 cargo install cargo-ndk --version 4.1.2 --locked
 export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
 export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-cargo ndk -t arm64-v8a -o clients/android/app/src/main/jniLibs   build -p ana-mobile --release --locked
+cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs   build -p ana-mobile --release --locked
 gradle -p clients/android testDebugUnitTest assembleDebug
 adb install -r clients/android/app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n org.sarmg.ana/.MainActivity

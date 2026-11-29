@@ -1,6 +1,6 @@
 # ana
 
-ana 是 Android 和 iOS 媒体备份客户端。用账户登录自建 ana-server 后，可通过 HTTPS 备份获准访问的照片和视频。
+ana 是 Android 和 iOS 媒体备份客户端。用账户登录自建 ana-server 后，可备份获准访问的照片和视频。
 
 ## 项目功能
 
@@ -12,19 +12,19 @@ ana 是 Android 和 iOS 媒体备份客户端。用账户登录自建 ana-server
 
 ## 适用平台
 
-当前源码仅支持最新稳定系统系列：Android 17（API 37）及以上，正式 APK 仅支持 arm64-v8a；iOS 27.0 及以上。iOS 发行包未签名，安装前需要使用自己的 Apple 身份签名。当前源码候选版本为 1.0.0，尚未发布；本次重新建立 1.0.0 发行基线；下列包名用于同版源码构建或新发行完成后的资产，不代表旧包已经更新。
+Android 最低支持 Android 11（API 30），正式 APK 适用于 arm64-v8a 设备。iOS 最低支持 iOS 27.0，发行包需使用自己的 Apple 身份签名后安装。
 
 ## 快速部署
 
-1. 获取对应版本的 APK / IPA 和 `SHA256SUMS`，核对安装包 SHA-256。
-2. Android 安装 `ana-android-1.0.0-arm64.apk`；iOS 为 `ana-ios-1.0.0-unsigned.ipa` 签名后，通过 Xcode、Apple Configurator 或受管理部署系统安装。
-3. 请 ana-server 管理员开通备份账号。在应用中输入服务器 HTTPS 根地址（例如 `https://backup.example.com`）、账号和密码。
+1. 从 [GitHub Releases](https://github.com/isarmg/ana/releases) 获取同版 APK 或 IPA 和 `SHA256SUMS`，核对安装包 SHA-256。
+2. Android 安装 `ana-android-1.0.5-arm64.apk`。iOS 为 `ana-ios-1.0.5-unsigned.ipa` 签名后，通过 Xcode、Apple Configurator 或受管理部署系统安装。
+3. 请 ana-server 管理员开通备份账号。在应用中填写服务器根地址、账号和密码。反向代理入口可填 `https://backup.example.com`，WireGuard 隧道内可填 `http://10.112.0.1:8080`。
 4. 在系统界面授权照片/视频访问，设置备份范围与网络、电源条件；先手动备份少量媒体，在“传输”和“云端”确认完成，再启用自动备份。
 
 Android 开发机已配置 ADB、设备已授权 USB 调试时，也可安装并打开正式包：
 
 ```sh
-adb install -r ./ana-android-1.0.0-arm64.apk
+adb install -r ./ana-android-1.0.5-arm64.apk
 adb shell am start -n org.sarmg.ana/.MainActivity
 ```
 
@@ -41,7 +41,7 @@ rustup target add aarch64-linux-android
 cargo install cargo-ndk --version 4.1.2 --locked
 export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
 export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-cargo ndk -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
+cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
 gradle -p clients/android testDebugUnitTest assembleDebug
 adb install -r clients/android/app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n org.sarmg.ana/.MainActivity

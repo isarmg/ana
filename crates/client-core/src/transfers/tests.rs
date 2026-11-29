@@ -41,6 +41,44 @@ fn resource(path: &Path, batch: Option<&str>) -> EnqueueResource {
         batch_item_id: batch.map(|_| "selected".into()),
     }
 }
+
+#[test]
+fn backup_binding_accepts_http_origins_and_keeps_the_transport_in_its_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("client.sqlite");
+    let account = Uuid::new_v4();
+    let device = Uuid::new_v4();
+    let bind = |client: &Client, server: &str| {
+        client.transfer(request(json!({
+            "op": "bind", "server": server, "account_id": account, "device_id": device
+        })))
+    };
+    let client = Client::open(&database, config()).unwrap();
+    for invalid in [
+        "ftp://backup.example",
+        "http:///backup.example",
+        "http://backup.example:0",
+        "http://backup.example:99999",
+        "http://user@backup.example",
+        "http://backup.example/v1",
+        "http://backup.example/?query=1",
+        "http://backup.example#fragment",
+    ] {
+        assert!(bind(&client, invalid).is_err(), "{invalid}");
+    }
+    let server = "HTTP://[fd00::1]:8080";
+    bind(&client, server).unwrap();
+    drop(client);
+
+    let client = Client::open(database, config()).unwrap();
+    assert_eq!(
+        client.transfer(request(json!({"op": "binding"}))).unwrap()["server"],
+        server
+    );
+    bind(&client, server).unwrap();
+    assert!(bind(&client, "https://[fd00::1]:8080").is_err());
+}
+
 #[test]
 fn binding_rejects_device_changes_and_preserves_pending_jobs_and_receipt_identity() {
     let root = tempfile::tempdir().unwrap();

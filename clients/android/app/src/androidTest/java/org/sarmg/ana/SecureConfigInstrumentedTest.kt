@@ -125,6 +125,18 @@ class SecureConfigInstrumentedTest {
         assertFalse(keys().containsAlias(alias))
     }
 
+    @Test fun oversizedCiphertextIsReportedAndPreserved() {
+        val config = open()
+        seedToken()
+        val before = file.readBytes().copyOf(EncryptedConfigStore.MAX_FILE_SIZE + 1)
+        file.writeBytes(before)
+
+        val failure = assertThrows(ConfigStorageException::class.java) { config.settingsSnapshot() }
+        assertTrue(failure.message.orEmpty().contains("本地配置文件过大"))
+        assertArrayEquals(before, file.readBytes())
+        assertTrue(keys().containsAlias(alias))
+    }
+
     @Test fun missingCiphertextIsReportedAndExistingKeyIsPreserved() {
         seedToken()
         assertTrue(file.delete())

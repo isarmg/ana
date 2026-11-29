@@ -1,6 +1,6 @@
 package org.sarmg.ana
 
-import android.Manifest
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -30,8 +30,9 @@ class GalleryNavigationInstrumentedTest {
         override fun before() {
             val instrumentation = InstrumentationRegistry.getInstrumentation()
             val target = instrumentation.targetContext
-            instrumentation.uiAutomation.grantRuntimePermission(target.packageName, Manifest.permission.READ_MEDIA_IMAGES)
-            instrumentation.uiAutomation.grantRuntimePermission(target.packageName, Manifest.permission.READ_MEDIA_VIDEO)
+            for (permission in MediaAccess.permissions(includePartial = false)) {
+                instrumentation.uiAutomation.grantRuntimePermission(target.packageName, permission)
+            }
             target.getSharedPreferences("gallery_ui", Context.MODE_PRIVATE)
                 .edit().putInt("columns", 3).commit()
         }
@@ -84,7 +85,8 @@ class GalleryNavigationInstrumentedTest {
             put(MediaStore.Images.Media.DATE_TAKEN, if (index >= 1000) 1_800_000_000_000L else 1_750_000_000_000L + index * 86_400_000L)
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)!!
+        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val uri = context.contentResolver.insert(collection, values)!!
         val bitmap = Bitmap.createBitmap(160, 160, Bitmap.Config.ARGB_8888)
         bitmap.eraseColor(android.graphics.Color.rgb(40 + index % 150, 90, 170))
         context.contentResolver.openOutputStream(uri)!!.use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -150,7 +152,8 @@ class GalleryNavigationInstrumentedTest {
 
     @Test fun videoOpensFullScreenPausedAndSupportsSeekingSpeedAndBackupSelection() {
         val name = "video-preview-${UUID.randomUUID()}.mp4"
-        val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
+        val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val uri = context.contentResolver.insert(collection, ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/AnaLayoutTest")
@@ -164,8 +167,9 @@ class GalleryNavigationInstrumentedTest {
         context.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
         // Lazy grids compose visible rows only; wait for catalog refresh before locating the video.
         compose.waitUntil(30_000) { compose.onAllNodesWithText("共 41 项").fetchSemanticsNodes().isNotEmpty() }
-        compose.onNodeWithTag("gallery.grid").performScrollToNode(hasTestTag("gallery.photo.$uri"))
-        compose.onNodeWithTag("gallery.photo.$uri").assertIsDisplayed().performClick()
+        val tag = galleryTag(uri, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+        compose.onNodeWithTag("gallery.grid").performScrollToNode(hasTestTag(tag))
+        compose.onNodeWithTag(tag).assertIsDisplayed().performClick()
         compose.waitUntil(15_000) { compose.onAllNodesWithContentDescription("播放").fetchSemanticsNodes().isNotEmpty() }
         val viewport = compose.onNodeWithTag("video.preview").fetchSemanticsNode().boundsInRoot
         assertEquals(context.resources.displayMetrics.widthPixels.toFloat(), viewport.width, 1f)
@@ -228,12 +232,12 @@ class GalleryNavigationInstrumentedTest {
         assertEquals(field.left, cancel.left, 1f)
         assertEquals(field.right, submit.right, 1f)
         screenshot("native-login-default")
-        compose.onNodeWithTag("account.server").assertIsDisplayed().performTextInput("http://example.com")
+        compose.onNodeWithTag("account.server").assertIsDisplayed().performTextInput("http://example.com/library")
         compose.onNodeWithTag("account.username").performTextInput("test-user")
         compose.onNodeWithTag("account.password").performTextInput("test-password")
         compose.onNodeWithTag("account.submit").performClick()
         compose.waitUntil(10_000) {
-            compose.onAllNodesWithText("请输入 HTTPS 服务器根地址，例如 https://backup.example.com").fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodesWithText("请输入 HTTP 或 HTTPS 服务器根地址，例如 https://backup.example.com").fetchSemanticsNodes().isNotEmpty()
         }
         screenshot("native-login")
         compose.onNodeWithTag("account.cancel").performClick()
@@ -288,7 +292,7 @@ class GalleryNavigationInstrumentedTest {
         compose.waitUntil(30_000) { compose.onAllNodesWithText("共 361 项").fetchSemanticsNodes().isNotEmpty() }
         compose.waitUntil(30_000) { compose.onNodeWithTag("gallery.filter").isEnabled() }
         compose.onNodeWithText("加载更多").assertDoesNotExist()
-        val oldest = "gallery.photo.${photos.first()}"
+        val oldest = galleryTag(photos.first(), MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
         compose.onNodeWithTag("gallery.grid").performScrollToNode(hasTestTag(oldest))
         compose.onNodeWithTag(oldest).assertIsDisplayed()
         val position = compose.onNodeWithTag(oldest).fetchSemanticsNode().boundsInRoot.top
@@ -307,6 +311,9 @@ class GalleryNavigationInstrumentedTest {
         compose.waitUntil(30_000) { compose.onAllNodesWithText("已选 362 项").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("加载更多").assertDoesNotExist()
     }
+
+    private fun galleryTag(inserted: Uri, collection: Uri): String =
+        "gallery.photo.${ContentUris.withAppendedId(collection, ContentUris.parseId(inserted))}"
 
     private fun hasTestTagPrefix(prefix: String) = SemanticsMatcher("tag starts with $prefix") {
         it.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.TestTag)?.startsWith(prefix) == true

@@ -9,7 +9,7 @@ final class BackgroundUploaderCancellationTests: XCTestCase {
         let root = try BackupDirectory.canonicalSystemDirectory(temporary)
         let client = try RustClient(databasePath: root.appendingPathComponent(MobileContractV1.databaseFilename).path)
         return BackgroundUploader(client: client, serverURL: URL(string: "https://127.0.0.1:1")!,
-            token: "fixture-token", profile: UUID().uuidString, wifiOnly: true, sessionConfiguration: sessionConfiguration)
+            token: "fixture-token", wifiOnly: true, sessionConfiguration: sessionConfiguration)
     }
 
     private func preparedJob(jobId: String = UUID().uuidString) -> PreparedJob {
@@ -126,7 +126,7 @@ final class BackgroundUploaderCancellationTests: XCTestCase {
         let operation = Task {
             defer { finished.fulfill() }
             do {
-                try await upload.uploadPart(heldRequest, file: file, description: "hold") { _ in }
+                try await upload.uploadPart(heldRequest, file: file) { _ in }
                 XCTFail("The pending part must be cancelled")
             } catch is CancellationError {
             } catch { XCTFail("Expected task cancellation, got \(error)") }
@@ -136,7 +136,7 @@ final class BackgroundUploaderCancellationTests: XCTestCase {
         await fulfillment(of: [finished], timeout: 5)
 
         request.url = URL(string: "https://upload-part.example.test/retry")!
-        try await upload.uploadPart(request, file: file, description: "retry") { _ in }
+        try await upload.uploadPart(request, file: file) { _ in }
     }
 }
 

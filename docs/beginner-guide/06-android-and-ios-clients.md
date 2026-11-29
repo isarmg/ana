@@ -5,7 +5,7 @@
 ## 共同状态机
 
 ```text
-未登录 -> 提交 HTTPS 地址、用户名和密码 -> 取得设备 Token
+未登录 -> 提交 HTTP 或 HTTPS 地址、用户名和密码 -> 取得设备 Token
  -> 请求照片权限 -> 选择/排除相册 -> 扫描
  -> durable enqueue -> background upload -> sync cursor
  -> timeline browse -> authenticated download -> system restore

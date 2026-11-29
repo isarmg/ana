@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.KeyStore
@@ -46,9 +47,17 @@ private class AndroidConfigFile(private val context: Context, private val name: 
     override fun read(): ByteArray? {
         try {
             return atomic.openRead().use { input ->
-                val bytes = input.readNBytes(EncryptedConfigStore.MAX_FILE_SIZE + 1)
-                check(bytes.size <= EncryptedConfigStore.MAX_FILE_SIZE) { "本地配置文件过大，原数据已保留" }
-                bytes
+                val output = ByteArrayOutputStream()
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                val limit = EncryptedConfigStore.MAX_FILE_SIZE
+                while (true) {
+                    val remaining = limit - output.size()
+                    val count = input.read(buffer, 0, minOf(buffer.size, remaining + 1))
+                    if (count < 0) break
+                    check(count <= remaining) { "本地配置文件过大，原数据已保留" }
+                    output.write(buffer, 0, count)
+                }
+                output.toByteArray()
             }
         } catch (failure: FileNotFoundException) {
             check(!file.exists() && !File("${file.path}.new").exists() && !File("${file.path}.bak").exists()) {

@@ -83,16 +83,15 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
         return value
     }()
 
-    init(client: RustClient, serverURL: URL, token: String, profile: String, wifiOnly: Bool,
+    init(client: RustClient, serverURL: URL, token: String, wifiOnly: Bool,
         sessionConfiguration: URLSessionConfiguration? = nil) {
         self.client = client
         self.serverURL = serverURL
         self.token = token
         super.init()
-        let configuration = sessionConfiguration ??
-            URLSessionConfiguration.background(withIdentifier: MobileContractV1.uploadSession + "." + profile)
-        if sessionConfiguration == nil { configuration.sessionSendsLaunchEvents = true }
-        configuration.isDiscretionary = false
+        // A background URLSession follows redirects without consulting its delegate.
+        // BGProcessing runs this session while the app has a scheduled execution window.
+        let configuration = sessionConfiguration ?? .ephemeral
         configuration.allowsCellularAccess = !wifiOnly
         configuration.waitsForConnectivity = true
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
@@ -135,8 +134,7 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
             partRequest.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             let baseline = confirmedBytes
             var lastSent: Int64 = 0
-            try await uploadPart(partRequest, file: URL(fileURLWithPath: path),
-                description: "\(job.jobId)|\(uploadId)|\(index)") { sent in
+            try await uploadPart(partRequest, file: URL(fileURLWithPath: path)) { sent in
                 let current = max(0, sent)
                 let delta = current >= lastSent ? current - lastSent : current
                 lastSent = current
@@ -151,7 +149,7 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
         progress(1)
     }
 
-    func uploadPart(_ request: URLRequest, file: URL, description: String, progress: @escaping (Int64) -> Void) async throws {
+    func uploadPart(_ request: URLRequest, file: URL, progress: @escaping (Int64) -> Void) async throws {
         let operation = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, Error>) in
@@ -162,7 +160,6 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
                     return
                 }
                 let task = session.uploadTask(with: request, fromFile: file)
-                task.taskDescription = description
                 transfers[task.taskIdentifier] = PartTransfer(operation: operation, task: task,
                     completion: completion, progress: progress)
                 task.resume()
@@ -194,8 +191,7 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
     }
 
     private func ensureActive(jobId: String) throws {
-        // Control requests use SecureSession, so invalidating the background
-        // part session alone cannot stop a resumed create/complete operation.
+        // Control requests use SecureSession and can finish after the upload session stops.
         try checkCancellation()
         guard try client.transfer(["op": "active", "job_id": jobId]) as? Bool == true else {
             throw CancellationError()

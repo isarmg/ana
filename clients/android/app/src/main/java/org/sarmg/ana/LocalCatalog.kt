@@ -1,12 +1,9 @@
 package org.sarmg.ana
 
-import android.Manifest
 import android.content.Context
 import android.content.ContentUris
-import android.content.pm.PackageManager
 import android.provider.MediaStore
 import android.database.Cursor
-import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -21,24 +18,16 @@ internal object LocalCatalog {
         "datetaken", "bucket_id", "bucket_display_name")
 
     data class Page(val rows: List<JSONObject>, val hasMore: Boolean)
-    fun permissions() = arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO,
-        Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-    fun hasAccess(context: Context): Boolean = permissions().any {
-        ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
-    }
-    fun hasFullAccess(context: Context): Boolean =
-        listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
-            .all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
+    fun hasAccess(context: Context): Boolean = MediaAccess.read(context).any
+    fun hasFullAccess(context: Context): Boolean = MediaAccess.hasAccess(context, photos = true, videos = true, allowPartial = false)
     data class Scan(val albums: Map<String, String>, val sources: Set<String>, val changes: Set<String>? = null)
-    private fun scan(context: Context, h: Long): Scan {
-        check(hasAccess(context)) { "需要重新授权访问本地照片" }
+    private fun scan(context: Context, h: Long, access: MediaAccess): Scan {
+        check(access.any) { "需要重新授权访问本地照片" }
         TransferStore.gallery(h, "begin_catalog")
         val albums = mutableMapOf<String, String>()
         val sources = mutableSetOf<String>()
         for ((collection, kind) in collections) {
-            val permission = if (kind == "photo") Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_MEDIA_VIDEO
-            if (ContextCompat.checkSelfPermission(context, permission) != PackageManager.PERMISSION_GRANTED &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) != PackageManager.PERMISSION_GRANTED) continue
+            if (!access.allows(photos = kind == "photo", videos = kind == "video")) continue
             val cursor = context.contentResolver.query(collection, catalogColumns, null, null, null)
                 ?: error("无法读取系统媒体库，请稍后重试")
             cursor.use { c ->
@@ -139,7 +128,8 @@ internal object LocalCatalog {
     @Synchronized
     fun refresh(context: Context, h: Long, profile: String): Scan? {
         val preferences = context.getSharedPreferences("local_catalog_sync", Context.MODE_PRIVATE)
-        val permissionKey = permissions().joinToString { ContextCompat.checkSelfPermission(context, it).toString() }
+        val access = MediaAccess.read(context)
+        val permissionKey = listOf(access.photos, access.videos, access.selected).joinToString()
         val versions = MediaStore.getExternalVolumeNames(context).sorted().associateWith {
             MediaStore.getVersion(context, it) to MediaStore.getGeneration(context, it)
         }
@@ -147,7 +137,7 @@ internal object LocalCatalog {
             versions.forEach { (volume, value) -> put(volume, JSONObject().put("version", value.first).put("generation", value.second)) }
         }).toString()
         // Partial photo permission can change its selection without a MediaStore generation change.
-        val fullAccess = hasFullAccess(context)
+        val fullAccess = access.photos && access.videos
         val previous = preferences.getString("signature.$profile", null)
         if (versions.isNotEmpty() && fullAccess && previous == signature) return null
         val old = previous?.let { runCatching { JSONObject(it) }.getOrNull() }
@@ -158,7 +148,7 @@ internal object LocalCatalog {
         val result = if (canIncrement) {
             val since = versions.keys.minOf { oldVolumes!!.getJSONObject(it).getLong("generation") }
             incremental(context, h, since)
-        } else scan(context, h)
+        } else scan(context, h, access)
         // Save the watermark observed before scanning; a concurrent change will be picked up next time.
         preferences.edit().putString("signature.$profile", signature).putString("albums.$profile", JSONObject(result.albums).toString()).apply()
         return result

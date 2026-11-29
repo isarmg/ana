@@ -52,7 +52,7 @@ android {
 
     defaultConfig {
         applicationId = "org.sarmg.ana"
-        minSdk = 37
+        minSdk = 30
         targetSdk = 37
         versionCode = semanticVersion[0] * 1_000_000 + semanticVersion[1] * 1_000 + semanticVersion[2]
         versionName = workspaceVersion

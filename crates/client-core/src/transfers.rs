@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::{json, Value};
+use url::Url;
 
 const PROFILE_BINDING_QUERY: &str =
     "SELECT server,account_id,device_id FROM profile_binding WHERE singleton=1";
@@ -11,6 +12,20 @@ fn profile_binding(tx: &mut Transaction<'_>) -> Result<Option<ProfileBinding>, s
         Ok((row.get(0)?, row.get(1)?, row.get(2)?))
     })
     .optional()
+}
+
+fn is_server_origin(server: &str) -> bool {
+    let Some((scheme, authority)) = server.split_once("://") else {
+        return false;
+    };
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !authority.is_empty()
+        && !authority.contains(['/', '\\', '@', '?', '#'])
+        && !authority
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        && Url::parse(server).is_ok_and(|url| url.has_host() && url.port() != Some(0))
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,7 +155,7 @@ impl Client {
                 let (Ok(account), Ok(device)) = (Uuid::parse_str(&account_id), Uuid::parse_str(&device_id)) else {
                     return Err(ClientError::InvalidContract("invalid backup account identity".into()));
                 };
-                if !server.starts_with("https://") || account.is_nil() || device.is_nil() {
+                if !is_server_origin(&server) || account.is_nil() || device.is_nil() {
                     return Err(ClientError::InvalidContract(
                         "invalid backup account identity".into(),
                     ));

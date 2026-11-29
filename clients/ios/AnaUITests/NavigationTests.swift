@@ -255,7 +255,7 @@ final class NavigationTests: XCTestCase {
         assertGlassLogin(app)
         screenshot("account-login")
         app.textFields["account.server"].tap()
-        app.textFields["account.server"].typeText("http://invalid.example")
+        app.textFields["account.server"].typeText("http://invalid.example/admin")
         app.textFields["account.username"].tap()
         app.textFields["account.username"].typeText("test-user")
         app.secureTextFields["account.password"].tap()
@@ -264,7 +264,7 @@ final class NavigationTests: XCTestCase {
         app.buttons["account.submit"].tap()
         let error = app.staticTexts["account.error"]
         XCTAssertTrue(error.waitForExistence(timeout: 5))
-        XCTAssertTrue(error.label.contains("请输入 HTTPS 服务器根地址"))
+        XCTAssertTrue(error.label.contains("请输入 HTTP 或 HTTPS 服务器根地址"))
         app.buttons["account.cancel"].tap()
         app.tabBars.buttons["云端"].tap()
         XCTAssertFalse(app.navigationBars.firstMatch.exists)

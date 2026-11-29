@@ -79,7 +79,7 @@ fn copy_verified(
 
 /// Split an original media file into resumable plaintext parts.
 ///
-/// Confidentiality is provided by HTTPS while the parts are transmitted. The
+/// Confidentiality in transit is provided by the deployment's HTTPS or VPN. The
 /// bytes written here and reconstructed by the server are intentionally the
 /// original media bytes so server-side browsing and processing remain possible.
 pub fn prepare_file(

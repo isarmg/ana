@@ -100,16 +100,18 @@ object RemoteLibrary {
                 "原件校验失败，请重新下载"
             }
             checkCurrent()
-            val collection = if (resource.mimeType.startsWith("video/")) {
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            val video = resource.mimeType.startsWith("video/")
+            val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
+            val collection = if (video) {
+                MediaStore.Video.Media.getContentUri(volume)
             } else {
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                MediaStore.Images.Media.getContentUri(volume)
             }
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, resource.filename)
                 put(MediaStore.MediaColumns.MIME_TYPE, resource.mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH,
-                    if (resource.mimeType.startsWith("video/")) "Movies/ana Restored" else "Pictures/ana Restored")
+                    if (video) "Movies/ana Restored" else "Pictures/ana Restored")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             checkCurrent()

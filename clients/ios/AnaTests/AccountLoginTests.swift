@@ -41,10 +41,36 @@ final class AccountLoginTests: XCTestCase {
         XCTAssertEqual(state.rememberedDevice(for: anotherLogin)?.deviceId, another.deviceId)
         let otherPort = try AccountLogin(server: "https://backup.example.com:8443", username: "another", password: "password")
         XCTAssertNil(state.rememberedDevice(for: otherPort))
+        let otherScheme = try AccountLogin(server: "http://backup.example.com:443", username: "first", password: "password")
+        XCTAssertNil(state.rememberedDevice(for: otherScheme))
 
         state.signIn(AccountSession(device: first, bearerToken: "refreshed-token"))
         XCTAssertEqual(state.profile, first.profile)
         XCTAssertEqual(state.devices.count, 2)
+    }
+
+    func testExplicitHTTPOriginSupportsVPNAddressesAndDefaultPort() throws {
+        let ipv4 = try AccountLogin.serverURL("http://10.10.0.2:8080")
+        let ipv6 = try AccountLogin.serverURL("http://[fd00::2]:8080")
+        XCTAssertEqual(ipv4.scheme, "http")
+        XCTAssertEqual(ipv6.port, 8080)
+        XCTAssertEqual(try SecureSession.resolve("/v1/timeline?limit=1", base: ipv4).absoluteString,
+            "http://10.10.0.2:8080/v1/timeline?limit=1")
+        let base = try AccountLogin.serverURL("http://backup.example.com")
+        XCTAssertTrue(AccountLogin.sameOrigin(base, try AccountLogin.serverURL("http://BACKUP.example.com:80")))
+        XCTAssertFalse(AccountLogin.sameOrigin(base, try AccountLogin.serverURL("http://backup.example.com:443")))
+    }
+
+    func testResourceURLRejectsSchemeHostPortAndUserInfoChanges() throws {
+        let base = try AccountLogin.serverURL("http://backup.example.com:8080")
+        let path = "/v1/resources/fixture/content"
+        XCTAssertEqual(try SecureSession.resolve(path, base: base).path, path)
+        for origin in ["https://backup.example.com:8080", "http://another.example.com:8080",
+                       "http://backup.example.com:80", "http://user@backup.example.com:8080"] {
+            XCTAssertThrowsError(try SecureSession.resolve(origin + path, base: base), origin)
+        }
+        let https = try AccountLogin.serverURL("https://backup.example.com:8080")
+        XCTAssertThrowsError(try SecureSession.resolve("http://backup.example.com:8080" + path, base: https))
     }
 
     @MainActor
@@ -80,8 +106,10 @@ final class AccountLoginTests: XCTestCase {
     }
 
     func testRejectsInvalidOriginAndMissingCredentials() {
-        for address in ["http://backup.example.com", "https://user:secret@backup.example.com", "https://backup.example.com/admin/", "https://backup.example.com/?token=x"] {
-            XCTAssertThrowsError(try AccountLogin(server: address, username: "user", password: "password"))
+        for address in ["backup.example.com", "ftp://backup.example.com", "https://user:secret@backup.example.com",
+                        "http://backup.example.com/admin/", "https://backup.example.com/?token=x", "http://backup.example.com/#fragment",
+                        "http://backup.example.com:0", "http://backup.example.com:65536", "http:///"] {
+            XCTAssertThrowsError(try AccountLogin(server: address, username: "user", password: "password"), address)
         }
         XCTAssertThrowsError(try AccountLogin(server: "https://backup.example.com", username: " ", password: "password"))
         XCTAssertThrowsError(try AccountLogin(server: "https://backup.example.com", username: "user", password: ""))

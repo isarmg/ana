@@ -10,7 +10,7 @@
 | 分页云端图库与离线缓存 | 云端 | RemoteLibrary、Rust gallery 缓存和同步游标 |
 | 收藏、归档、相册、回收站、重复项 | 云端菜单 | 设备授权的 `/v1` 接口 |
 | 原件下载与校验 | 云端下载、传输 | 平台下载队列、Rust size/BLAKE3 校验、系统照片库 |
-| 全屏视频 | 本地或云端预览 | Android Media3 / iOS AVPlayer，分段 HTTPS 读取 |
+| 全屏视频 | 本地或云端预览 | Android Media3 / iOS AVPlayer，同源分段读取 |
 | 照片授权与后台调度 | 设置、系统权限 | Android WorkManager / iOS PhotoKit、BGProcessingTask |
 | 私有凭据 | 账户登录 | Android Keystore + AES-GCM 原子配置快照 / iOS Keychain |
 | 构建和发行 | 开发工具 | Rust/C/JNI、Gradle、Xcode、APK 签名、IPA 打包 |

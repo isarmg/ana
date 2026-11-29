@@ -1,6 +1,6 @@
 package org.sarmg.ana
 
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -243,8 +243,8 @@ class BackupApi(
 
     internal fun resolve(path: String): String {
         val url = origin.resolve(path) ?: error("资源地址无效")
-        require(url.isHttps && url.host == origin.host && url.port == origin.port &&
-            url.username.isEmpty() && url.password.isEmpty()) { "资源地址必须与服务器 HTTPS 同源" }
+        require(url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port &&
+            url.username.isEmpty() && url.password.isEmpty()) { "资源地址必须与配置的服务器同源" }
         return url.toString()
     }
 
@@ -253,10 +253,12 @@ class BackupApi(
 
     companion object {
         internal fun serverOrigin(address: String): okhttp3.HttpUrl {
-            val origin = address.toHttpUrl()
-            require(origin.isHttps && origin.username.isEmpty() && origin.password.isEmpty() &&
+            val input = address.trim()
+            val origin = input.toHttpUrlOrNull()
+            require(origin != null && input.startsWith("${origin.scheme}://", ignoreCase = true) &&
+                origin.username.isEmpty() && origin.password.isEmpty() &&
                 origin.encodedPath == "/" && origin.query == null && origin.fragment == null) {
-                "请输入 HTTPS 服务器根地址，例如 https://backup.example.com"
+                "请输入 HTTP 或 HTTPS 服务器根地址，例如 https://backup.example.com"
             }
             return origin
         }

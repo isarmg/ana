@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "1.0.4"
-    CURRENT_PROJECT_VERSION: "1000004"
+    MARKETING_VERSION: "1.0.5"
+    CURRENT_PROJECT_VERSION: "1000005"
     "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
 targets:
   Ana:
@@ -22,7 +22,10 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
-        NSPhotoLibraryUsageDescription: 用于读取您选择的照片和视频，并通过 HTTPS 备份到自己的服务器。
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        NSLocalNetworkUsageDescription: 用于连接您设置的本地照片备份服务器。
+        NSPhotoLibraryUsageDescription: 用于读取您选择的照片和视频，并备份到自己的服务器。
         NSPhotoLibraryAddUsageDescription: 用于将您从服务器恢复的原始照片和视频写回系统照片库。
         UIBackgroundModes:
           - fetch

@@ -8,7 +8,12 @@ data class DeviceAlbum(val id: String, val name: String, val count: Int)
 object DeviceAlbums {
     fun list(context: Context): List<DeviceAlbum> {
         val albums = linkedMapOf<String, Pair<String, Int>>()
-        for (collection in listOf(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)) {
+        val access = MediaAccess.read(context)
+        val collections = buildList {
+            if (access.allows(photos = true, videos = false)) add(MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+            if (access.allows(photos = false, videos = true)) add(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+        }
+        for (collection in collections) {
             context.contentResolver.query(
                 collection,
                 arrayOf(MediaStore.Images.ImageColumns.BUCKET_ID, MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME),

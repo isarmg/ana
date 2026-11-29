@@ -100,31 +100,31 @@ jobs:
         run: |
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
           export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-          cargo ndk -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
+          cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
       - run: gradle -p clients/android --build-cache -PanaCiCompilationCache=true testDebugUnitTest assembleDebug assembleDebugAndroidTest
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ana-android-debug
           path: clients/android/app/build/outputs/apk/debug/*.apk
 
-      - name: Prepare Android 17 sandbox tests
+      - name: Prepare Android sandbox tests
         run: |
-          sdkmanager "emulator" "system-images;android-37.0;google_apis;x86_64"
+          sdkmanager "emulator" "system-images;android-30;google_apis;x86_64" "system-images;android-36;google_apis;x86_64" "system-images;android-37.0;google_apis;x86_64"
           sudo chown "$(id -un)" /dev/kvm
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
           export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-          cargo ndk -t x86_64 -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
-      - name: Test actual JNI backup on Android 17
-        timeout-minutes: 18
-        run: bash scripts/test-android-emulator.sh
+          cargo ndk --platform 30 -t x86_64 -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
+      - name: Test actual JNI backup on the minimum, Android 16 and Android 17
+        timeout-minutes: 48
+        run: |
+          for api in 30 36 37; do
+            bash scripts/test-android-emulator.sh "$api"
+          done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: ana-android17-test-results
-          path: |
-            clients/android/app/build/reports/androidTests/
-            clients/android/app/build/outputs/androidTest-results/
-            ${{ runner.temp }}/ana-emulator.log
+          name: ana-android-test-results
+          path: ${{ runner.temp }}/ana-android-tests/
 
   ios_simulator:
     name: iOS simulator tests

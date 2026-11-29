@@ -47,7 +47,8 @@ class TransfersInstrumentedTest {
         val config = isolatedConfig(context)
         val storage = TransferStore.open(context, profile).also { session = it }; val handle = storage.handle
         val bitmap = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.rgb(30, 130, 190)) }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
+        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val uri = context.contentResolver.insert(collection, ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "transfer-fixture-${UUID.randomUUID()}.png")
             put(MediaStore.Images.Media.MIME_TYPE, "image/png"); put(MediaStore.Images.Media.IS_PENDING, 1)
         })!!.also { media = it }

@@ -30,9 +30,10 @@ class DownloadRestoreInstrumentedTest {
             putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, arrayOf(filename))
             if (includePending) putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
         }
-        return context.contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        return context.contentResolver.query(collection,
             arrayOf(MediaStore.Images.Media._ID), args, null)!!.use { cursor ->
-            buildList { while (cursor.moveToNext()) add(android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cursor.getLong(0))) }
+            buildList { while (cursor.moveToNext()) add(android.content.ContentUris.withAppendedId(collection, cursor.getLong(0))) }
         }
     }
     @After fun cleanUp() {

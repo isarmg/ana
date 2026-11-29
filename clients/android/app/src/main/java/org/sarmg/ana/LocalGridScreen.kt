@@ -243,7 +243,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, profile:
         val permissionsState = context.getSharedPreferences("photo_access_ui", Context.MODE_PRIVATE)
         if (!LocalCatalog.hasAccess(context) && !permissionsState.getBoolean("requested", false)) {
             permissionsState.edit().putBoolean("requested", true).apply()
-            permission.launch(LocalCatalog.permissions())
+            permission.launch(MediaAccess.permissions())
         } else load(scan = true)
     }
     LaunchedEffect(directory, gridState, thumbnailSize) {
@@ -285,7 +285,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, profile:
             if (directory.entries.isEmpty() && !busy) item(span = { GridItemSpan(maxLineSpan) }) {
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                     GalleryEmptyState(if (hasFilters) "没有符合条件的照片" else "这里还没有照片",
-                        if (hasFilters) "清除筛选后查看全部可访问的媒体。" else "允许访问选定照片或全部照片后，在这里浏览和备份。", R.drawable.ic_photo_library)
+                        if (hasFilters) "清除筛选后查看全部可访问的媒体。" else "授权访问照片或视频后，可在这里浏览和备份。", R.drawable.ic_photo_library)
                     if (!hasFilters) Text("请在“设置 → 照片权限设置”中授权访问照片。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (hasFilters) TextButton(shape = AppShapes.control, onClick = { album = null; kind = null; unbacked = false; load() }) { Text("清除筛选") }
                 }

@@ -1,6 +1,5 @@
 package org.sarmg.ana
 
-import android.Manifest
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.test.assertIsDisplayed
@@ -54,8 +53,9 @@ class ConfigurationUnavailableInstrumentedTest {
 
     @Test fun navigationHandlesCiphertextDamagedAfterTheAppIsDisplayed() {
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
-        automation.grantRuntimePermission(context.packageName, Manifest.permission.READ_MEDIA_IMAGES)
-        automation.grantRuntimePermission(context.packageName, Manifest.permission.READ_MEDIA_VIDEO)
+        for (permission in MediaAccess.permissions(includePartial = false)) {
+            automation.grantRuntimePermission(context.packageName, permission)
+        }
         val config = configured()
         compose.setContent { AppTheme { AppNavigation(context, config) {} } }
         compose.onNodeWithTag("navigation.3").assertIsDisplayed()

@@ -61,17 +61,18 @@ class CompilationCacheTests(unittest.TestCase):
             self.assertNotIn('--build-cache', source)
             self.assertNotIn('anaCiCompilationCache', source)
         self.assertIn('gradle -p clients/android -PanaEmulatorTests=true '
-                      'connectedDebugAndroidTest\n', EMULATOR)
+                      'connectedDebugAndroidTest', EMULATOR)
         self.assertNotIn('android.testInstrumentationRunnerArguments', EMULATOR)
-        self.assertIn('run: bash scripts/test-android-emulator.sh', WORKFLOW)
+        self.assertIn('for api in 30 36 37; do', WORKFLOW)
+        self.assertIn('bash scripts/test-android-emulator.sh "$api"', WORKFLOW)
         methods = sum(len(re.findall(r'@Test\b', path.read_text())) for path in
                       (ROOT / 'clients/android/app/src/androidTest').rglob('*.kt'))
         self.assertGreaterEqual(methods, 58)
 
     def test_arm64_apk_is_uploaded_before_x86_native_rebuild(self):
-        markers = ['cargo ndk -t arm64-v8a', '--build-cache -PanaCiCompilationCache=true',
-                   'name: ana-android-debug', 'cargo ndk -t x86_64',
-                   'run: bash scripts/test-android-emulator.sh']
+        markers = ['cargo ndk --platform 30 -t arm64-v8a', '--build-cache -PanaCiCompilationCache=true',
+                   'name: ana-android-debug', 'cargo ndk --platform 30 -t x86_64',
+                   'bash scripts/test-android-emulator.sh']
         positions = [WORKFLOW.index(marker) for marker in markers]
         self.assertEqual(positions, sorted(positions))
 

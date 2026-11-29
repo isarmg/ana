@@ -4,7 +4,7 @@
 
 ## Android
 
-[Android 安装与构建](platforms/android.md)：Android 17/API 37+、arm64-v8a，使用正式签名 APK。
+[Android 安装与构建](platforms/android.md)：Android 11/API 30+、arm64-v8a，使用正式签名 APK。
 
 ## iOS
 
