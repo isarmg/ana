@@ -76,9 +76,9 @@ C ABI 为 v1。登录取得设备令牌、账户 ID 和设备 ID。
 ## 自动化验证入口
 
 - Rust：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`。
-- Android：`gradle -p clients/android testDebugUnitTest assembleDebug`；系统集成验证使用 `scripts/test-android-emulator.sh`。
-- C/JNI：`scripts/test-mobile-ffi-c.sh`、`scripts/test-mobile-ffi-jni.sh`。
-- 移动契约与打包：`scripts/check-mobile-contract.sh`、`scripts/check-workflow-supply-chain.sh`、`python3 scripts/test-package-ios-ipa.py`。
+- Android：`gradle -p clients/android testDebugUnitTest assembleDebug`；系统集成验证使用 `scripts/android/test-android-emulator.sh`。
+- C/JNI：`scripts/tests/test-mobile-ffi-c.sh`、`scripts/tests/test-mobile-ffi-jni.sh`。
+- 移动契约与打包：`scripts/checks/check-mobile-contract.sh`、`scripts/checks/check-workflow-supply-chain.sh`、`python3 scripts/tests/test-package-ios-ipa.py`。
 - iOS：按[构建指南](development.md#ios)使用 Xcode 构建和运行单元/UI 测试；语法检查不能替代 Apple SDK 类型检查。
 
 核心回归覆盖：重复选择保留分块、进程重开恢复、共享批次取消、自动引用保留、
@@ -107,7 +107,7 @@ iOS 通过 `scripts/seed-ios-ui.sh` 导入与 Android 相同的视频素材，�
 
 ## iOS IPA 交付
 
-普通 CI 与正式 Release 通过 `scripts/package-ios-ipa.py` 输出
+普通 CI 与正式 Release 通过 `scripts/release/package-ios-ipa.py` 输出
 `ana-ios-<版本>-unsigned.ipa`，内部为标准 `Payload/Ana.app`，保留可执行权限、资源和包内符号链接。
 IPA 未配置 Apple 发布签名，需要自行签名后安装。
 

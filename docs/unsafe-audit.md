@@ -8,7 +8,7 @@
 
 | 保留的 unsafe | 必要性和约束 | 验证 |
 |---|---|---|
-| crates/mobile-ffi/src/lib.rs 的 12 个 C ABI 入口 | C 提供原始指针，不能用 Rust 引用替换现有 ABI。入口明确文档化指针、长度、结果所有权；非空指针的实际可读范围、结果对齐和独占可写生命周期仍由 C 调用者保证，空值检查不能证明任意地址有效；统一 xcsc 检查字节预算、UTF-8、panic 边界和结果释放。业务内部使用安全 Rust。 | 当前 ABI 开关、重复关闭、无效输入零写入、静态错误和共享 C/JNI 原生夹具。 |
+| crates/mobile-ffi/src/c_api.rs 的 12 个 C ABI 入口 | C 提供原始指针，不能用 Rust 引用替换现有 ABI。入口明确文档化指针、长度、结果所有权；非空指针的实际可读范围、结果对齐和独占可写生命周期仍由 C 调用者保证，空值检查不能证明任意地址有效；统一 xcsc 检查字节预算、UTF-8、panic 边界和结果释放。业务内部使用安全 Rust。 | 当前 ABI 开关、重复关闭、无效输入零写入、静态错误和共享 C/JNI 原生夹具。 |
 | database/sandbox_vfs.rs::register 的 VFS 注册 | 必须向 SQLite C ABI 注册原生 Unix VFS 的克隆，保留其锁、WAL 和 I/O；注册成功的对象具有进程生命周期，失败立即回收。SQLx 本身没有提供所需的移动容器路径回调。 | 当前数据原行保留与实际打开；注册后 callback 边界、路径别名拒绝。 |
 | sandbox_vfs.rs::open_nofollow 的 xOpen 调用 | C callback 参数由 SQLite 提供，原 callback 及 ABI 完整保留，仅增加 SQLITE_OPEN_NOFOLLOW；不复制数据库驱动。 | 实际日志软链接拒绝且目标文件、主库字节保持不变。 |
 | sandbox_vfs.rs::full_pathname 的 CStr 和输出复制 | 原生 C 输入为 NUL 字符串，输出使用 SQLite 提供的显式容量；先检查空指针、大小、私有真实文件路径，然后复制并加 NUL，panic 不跨 C 边界。 | 小缓冲区、空指针、软链接和尾部哨兵字节测试。 |

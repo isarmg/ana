@@ -70,7 +70,7 @@ cargo install cargo-ndk --version 4.1.2 --locked
 gradle -p clients/android testDebugUnitTest assembleDebug
 ```
 
-真实 JVM/JNI 检查运行 `./scripts/test-mobile-ffi-jni.sh`。准备 Android 模拟器后执行 `./scripts/test-android-emulator.sh`，覆盖权限、图库、上传和重开等原生路径。正式 APK 仅打包 arm64，签名配置见[Android 正式签名](../android-signing.md)。
+真实 JVM/JNI 检查运行 `./scripts/tests/test-mobile-ffi-jni.sh`。准备 Android 模拟器后执行 `./scripts/android/test-android-emulator.sh`，覆盖权限、图库、上传和重开等原生路径。正式 APK 仅打包 arm64，签名配置见[Android 正式签名](../android-signing.md)。
 
 ## 平台排障
 

@@ -32,8 +32,8 @@ jobs:
       - name: Require complete branch CI for the exact release source
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/check-release-ci.py --sha "$(git rev-parse HEAD)"
-      - run: ./scripts/verify-release-version.sh "$RELEASE_TAG"
+        run: python3 scripts/release/check-release-ci.py --sha "$(git rev-parse HEAD)"
+      - run: ./scripts/release/verify-release-version.sh "$RELEASE_TAG"
 
   android:
     name: Android APK
@@ -88,7 +88,7 @@ jobs:
           cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
       - name: Export the exact Android release runtime graph without signing credentials
         run: |
-          gradle -p clients/android -I "$PWD/scripts/export-android-runtime.gradle" \
+          gradle -p clients/android -I "$PWD/scripts/android/export-android-runtime.gradle" \
             "-PanaRuntimeExport=$RUNNER_TEMP/ana-android-runtime.json" :app:exportAnaRuntimeInventory
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
@@ -153,13 +153,13 @@ jobs:
       - name: Inventory the final signed APK and its actual runtime artifacts
         run: |
           version="${RELEASE_TAG#v}"
-          python3 scripts/package-mobile-inventory.py --platform android \
+          python3 scripts/release/package-mobile-inventory.py --platform android \
             --package "dist/ana-android-${version}-arm64.apk" \
             --gradle-export "$RUNNER_TEMP/ana-android-runtime.json" \
             --output "$RUNNER_TEMP/ana-android-delivery"
       - name: Finalize and verify the complete Android release manifest
         run: |
-          python3 scripts/verify-release-inventory.py --stage "$RUNNER_TEMP/ana-android-delivery" \
+          python3 scripts/release/verify-release-inventory.py --stage "$RUNNER_TEMP/ana-android-delivery" \
             --target aarch64-linux-android
           tar -C "$RUNNER_TEMP/ana-android-delivery" -czf "dist/ana-android-${RELEASE_TAG#v}-delivery.tar.gz" .
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -192,9 +192,9 @@ jobs:
         with:
           key: release-ios27
       - name: Verify stable Xcode 27 and iOS 27 SDKs
-        run: bash scripts/verify-ios-toolchain.sh
+        run: bash scripts/ios/verify-ios-toolchain.sh
       - name: Install and verify the reviewed XcodeGen version
-        run: bash scripts/install-ios-xcodegen.sh
+        run: bash scripts/ios/install-ios-xcodegen.sh
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 26.7.0
@@ -209,18 +209,18 @@ jobs:
       - name: Package unsigned IPA
         run: |
           version="${RELEASE_TAG#v}"
-          python3 scripts/package-ios-ipa.py \
+          python3 scripts/release/package-ios-ipa.py \
             --app clients/ios/DerivedData/Build/Products/Release-iphoneos/Ana.app \
             --version "$version" \
             --output "dist/ana-ios-${version}-unsigned.ipa"
       - name: Inventory the final device IPA without changing its bytes
         run: |
-          python3 scripts/package-mobile-inventory.py --platform ios-device \
+          python3 scripts/release/package-mobile-inventory.py --platform ios-device \
             --package "dist/ana-ios-${RELEASE_TAG#v}-unsigned.ipa" \
             --output "$RUNNER_TEMP/ana-ios-delivery"
       - name: Finalize and verify the complete iOS release manifest
         run: |
-          python3 scripts/verify-release-inventory.py --stage "$RUNNER_TEMP/ana-ios-delivery" \
+          python3 scripts/release/verify-release-inventory.py --stage "$RUNNER_TEMP/ana-ios-delivery" \
             --target aarch64-apple-ios
           tar -C "$RUNNER_TEMP/ana-ios-delivery" -czf "dist/ana-ios-${RELEASE_TAG#v}-delivery.tar.gz" .
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

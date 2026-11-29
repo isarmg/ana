@@ -1,5 +1,9 @@
-use super::*;
+use crate::{
+    database::connection::{params, OptionalExtension, Row, Transaction},
+    Client, ClientError,
+};
 use ana_protocol::{AssetSummary, SyncPage};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::LazyLock};
 
@@ -78,10 +82,7 @@ pub struct LocalAsset {
     pub size: u64,
     pub descriptor: String,
 }
-fn save_assets(
-    tx: &mut database::connection::Transaction<'_>,
-    items: &[AssetSummary],
-) -> Result<(), ClientError> {
+fn save_assets(tx: &mut Transaction<'_>, items: &[AssetSummary]) -> Result<(), ClientError> {
     for asset in items {
         tx.execute("INSERT INTO gallery_assets(asset_id,summary) VALUES (?1,?2) ON CONFLICT(asset_id) DO UPDATE SET summary=excluded.summary",params![asset.asset_id.to_string(),serde_json::to_string(asset)?])?;
     }
@@ -89,7 +90,7 @@ fn save_assets(
 }
 
 fn apply_sync_page(
-    tx: &mut database::connection::Transaction<'_>,
+    tx: &mut Transaction<'_>,
     expected_sequence: i64,
     page: SyncPage,
 ) -> Result<(), ClientError> {
@@ -210,7 +211,7 @@ impl LocalQuery {
         }
     }
 }
-fn local_row(r: &database::connection::Row) -> Result<Value, sqlx::Error> {
+fn local_row(r: &Row) -> Result<Value, sqlx::Error> {
     let originals: u64 = r.get(9)?;
     let uploading: bool = r.get(10)?;
     let failed: bool = r.get(11)?;

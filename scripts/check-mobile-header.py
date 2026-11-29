@@ -116,7 +116,7 @@ def main() -> None:
     args = parser.parse_args()
     generated = generate(
         (MOBILE_FFI / "src/support/mod.rs").read_text(encoding="utf-8"),
-        (MOBILE_FFI / "src/lib.rs").read_text(encoding="utf-8"),
+        (MOBILE_FFI / "src/c_api.rs").read_text(encoding="utf-8"),
         "ANA_FFI_V1_H",
     )
     header = MOBILE_FFI / "include/ana_ffi_v1.h"

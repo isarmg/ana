@@ -1,9 +1,15 @@
-use std::{collections::BTreeMap, fs::File};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
+use crate::database::connection::params;
+use ana_protocol::StorageEncoding;
+use uuid::Uuid;
 
 fn current_config(part_size: usize) -> ClientConfig {
     ClientConfig {

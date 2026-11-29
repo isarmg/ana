@@ -52,7 +52,7 @@ adb shell am start -n org.sarmg.ana/.MainActivity
 iOS：在装有稳定版 Xcode 27.0、iOS 27.0 SDK 和 XcodeGen `2.46.0` 的 Mac 上执行：
 
 ```sh
-./scripts/verify-ios-toolchain.sh
+./scripts/ios/verify-ios-toolchain.sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 ./scripts/build-ios-rust.sh
 (cd clients/ios && xcodegen generate)

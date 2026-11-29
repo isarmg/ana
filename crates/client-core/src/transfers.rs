@@ -1,8 +1,14 @@
-use super::*;
-use database::connection::{Parameters, Row};
+use crate::{
+    contract::validate_contract,
+    database::connection::{params, OptionalExtension, Parameters, Row, Transaction},
+    queue::{now_ms, prepared_manifest, record_completion},
+    Client, ClientError,
+};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, Write as _};
 use url::Url;
+use uuid::Uuid;
 
 const PROFILE_BINDING_QUERY: &str =
     "SELECT server,account_id,device_id FROM profile_binding WHERE singleton=1";

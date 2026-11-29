@@ -35,7 +35,7 @@ shasum -a 256 ./ana-ios-1.0.5-unsigned.ipa
 在 Mac 上准备稳定版 Xcode 27.0、iOS 27.0 SDK、iOS 27.0 模拟器运行时和 XcodeGen `2.46.0`。CI 使用官方 `xcode-27` 镜像，明确选择 `/Applications/Xcode_27.app/Contents/Developer`，排除镜像中同时安装的 beta Xcode：
 
 ```sh
-./scripts/verify-ios-toolchain.sh
+./scripts/ios/verify-ios-toolchain.sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 ./scripts/build-ios-rust.sh
 (cd clients/ios && xcodegen generate)
@@ -54,8 +54,8 @@ xcodebuild -project clients/ios/Ana.xcodeproj -scheme Ana   -sdk iphonesimulator
 专项检查：
 
 ```sh
-./scripts/test-ios-system-directory.sh
-python3 scripts/test-package-ios-ipa.py
+./scripts/tests/test-ios-system-directory.sh
+python3 scripts/tests/test-package-ios-ipa.py
 ```
 
 真机安装时在 Xcode 选择自己的 Team 和设备，见[实机安装步骤](#从源码安装到设备)。工程配置来自 `clients/ios/project.yml`。
