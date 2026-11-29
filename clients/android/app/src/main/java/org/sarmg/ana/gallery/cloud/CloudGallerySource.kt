@@ -14,12 +14,18 @@ internal interface CloudGallerySource {
     suspend fun synchronize(): Boolean = false
 }
 
-internal class AccountCloudGallerySource(val context: Context, val config: SecureConfig, val profile: String,
+internal class AccountCloudGallerySource(private val context: Context, private val config: SecureConfig,
     private val credentials: SecureConfig.Connection) : CloudGallerySource {
+    private val profile = credentials.profile
     override val api = BackupApi(credentials.server, credentials.token)
-    override suspend fun page(cursor: String?, trash: Boolean, favorite: Boolean, album: String?, filters: CloudFilters) = withContext(Dispatchers.IO) {
+
+    private fun verifyConnection() {
         val current = config.connection()
         check(current.token.isNotBlank() && current == credentials) { "账户已退出或切换" }
+    }
+
+    override suspend fun page(cursor: String?, trash: Boolean, favorite: Boolean, album: String?, filters: CloudFilters) = withContext(Dispatchers.IO) {
+        verifyConnection()
         val handle = TransferStore.open(context, profile).handle
         TransferStore.command(handle, "bind", org.json.JSONObject().put("server", credentials.server)
             .put("account_id", credentials.accountId).put("device_id", credentials.deviceId))
@@ -37,5 +43,8 @@ internal class AccountCloudGallerySource(val context: Context, val config: Secur
         val rows = api.listTags()
         (0 until rows.length()).map { rows.getJSONObject(it).let { r -> r.getString("tag_id") to r.getString("name") } }
     }
-    override suspend fun synchronize() = withContext(Dispatchers.IO) { GalleryCache.synchronize(context, profile, api) }
+    override suspend fun synchronize() = withContext(Dispatchers.IO) {
+        verifyConnection()
+        GalleryCache.synchronize(context, profile, api)
+    }
 }

@@ -23,9 +23,10 @@ def job(name):
 
 
 class SliceTests(unittest.TestCase):
-    def run_build(self, *args, failure='0'):
+    def run_build(self, *args, failure='0', version='1.0.5'):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            (root / 'VERSION').write_text(version + '\n')
             (root / 'scripts').mkdir()
             (root / 'bin').mkdir()
             headers = root / 'crates/mobile-ffi/include'
@@ -45,14 +46,16 @@ class SliceTests(unittest.TestCase):
                        PROBE_LOG=str(log), FAIL_CARGO=failure)
             result = subprocess.run(['bash', str(script), *args], env=env,
                                     capture_output=True, text=True, timeout=5)
-            return result.returncode, log.read_text() if log.exists() else ''
+            config = root / 'clients/ios/Vendor/AnaVersion.xcconfig'
+            return result.returncode, log.read_text() if log.exists() else '', config.read_text() if config.exists() else None
 
     def test_each_slice_builds_and_packages_only_its_target(self):
         for mode, target in [('device', 'aarch64-apple-ios'),
                              ('simulator', 'aarch64-apple-ios-sim')]:
             with self.subTest(mode=mode):
-                code, log = self.run_build(mode)
+                code, log, config = self.run_build(mode)
                 self.assertEqual(code, 0)
+                self.assertEqual(config, 'MARKETING_VERSION = 1.0.5\nCURRENT_PROJECT_VERSION = 1000005\n')
                 lines = log.splitlines()
                 self.assertEqual(lines[0], 'cargo:build -p ana-mobile --release --locked --target ' + target)
                 self.assertEqual(len(lines), 2)
@@ -62,21 +65,37 @@ class SliceTests(unittest.TestCase):
 
     def test_default_and_explicit_all_keep_both_slices(self):
         for args in [(), ('all',)]:
-            code, log = self.run_build(*args)
+            code, log, _ = self.run_build(*args)
             self.assertEqual(code, 0)
             self.assertEqual(log.count('cargo:build'), 2)
             self.assertEqual(log.count('-library '), 2)
 
     def test_invalid_arguments_fail_before_build(self):
         for args in [('invalid',), ('device', 'extra')]:
-            code, log = self.run_build(*args)
+            code, log, _ = self.run_build(*args)
             self.assertNotEqual(code, 0)
             self.assertEqual(log, '')
 
     def test_build_failure_stops_packaging(self):
-        code, log = self.run_build('device', failure='7')
+        code, log, config = self.run_build('device', failure='7')
         self.assertEqual(code, 7)
         self.assertNotIn('xcodebuild:', log)
+        self.assertIsNone(config)
+
+    def test_version_changes_flow_into_both_xcode_build_configurations(self):
+        code, _, config = self.run_build('device', version='2.19.83')
+        self.assertEqual(code, 0)
+        self.assertEqual(config, 'MARKETING_VERSION = 2.19.83\nCURRENT_PROJECT_VERSION = 2019083\n')
+        project = (ROOT / 'clients/ios/project.yml').read_text()
+        self.assertIn('configFiles:\n  Debug: Vendor/AnaVersion.xcconfig\n  Release: Vendor/AnaVersion.xcconfig\n', project)
+
+    def test_invalid_version_stops_before_rust_build(self):
+        for version in ['1.2', '1.002.3', '1.1000.3', '2148.0.0']:
+            with self.subTest(version=version):
+                code, log, config = self.run_build('device', version=version)
+                self.assertEqual(code, 2)
+                self.assertEqual(log, '')
+                self.assertIsNone(config)
 
 
 class SeedTimingTests(unittest.TestCase):

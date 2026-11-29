@@ -42,7 +42,7 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 xcrun simctl list devices available
 ```
 
-脚本生成实机和模拟器 Rust 库及 `AnaRust.xcframework`。从列表选择已安装 iOS 27.0 的模拟器 UUID，将占位值替换后运行：
+脚本生成实机和模拟器 Rust 库、`AnaRust.xcframework`，并从仓库根目录的 `VERSION` 生成 Xcode 版本设置。从列表选择已安装 iOS 27.0 的模拟器 UUID，将占位值替换后运行：
 
 ```sh
 simulator_udid="REPLACE_WITH_AVAILABLE_IOS27_SIMULATOR_UUID"

@@ -136,12 +136,12 @@ struct LocalGalleryScreen: View {
         }
         .onDisappear {
             isVisible = false; loadGeneration += 1
+            if catalogTask != nil { photoChanges.requireFullScan() }
             catalogTask?.cancel(); catalogTask = nil
-            if busy { photoChanges.requireFullScan() }
             busy = false; queuedRefresh = false; queuedScan = false
             entryGeneration += 1; selection.invalidate(); details.stop()
         }
-        .onChange(of: album) { _, _ in filtersChanged(scan: true) }
+        .onChange(of: album) { _, _ in filtersChanged() }
         .onChange(of: kind) { _, _ in filtersChanged() }
         .onChange(of: unbacked) { _, _ in filtersChanged() }
         .fullScreenCover(item: Binding(get: { preview }, set: { setPreview($0) })) { row in
@@ -312,10 +312,10 @@ struct LocalGalleryScreen: View {
     private func clearFilters() {
         album = nil; kind = nil; unbacked = false
     }
-    private func filtersChanged(scan: Bool = false) {
+    private func filtersChanged() {
         entryGeneration += 1
         selection.invalidate()
-        Task { await load(scan: scan) }
+        Task { await load() }
     }
     @MainActor private func finishLoad(generation: Int, profile: String) {
         guard isVisible, generation == loadGeneration, profile == coordinator.profile else { return }
@@ -333,7 +333,6 @@ struct LocalGalleryScreen: View {
         guard isVisible, !Task.isCancelled else { return }
         guard !busy else { queuedRefresh = true; queuedScan = queuedScan || scan; return }
         let query = LocalGalleryQuery(profile: coordinator.profile, album: album, kind: kind, unbacked: unbacked)
-        let changingFilter = loadedQuery != query
         busy = true
         let generation = loadGeneration
         defer { finishLoad(generation: generation, profile: query.profile) }
@@ -344,28 +343,47 @@ struct LocalGalleryScreen: View {
             return
         }
         let startedTracking = photoChanges.ensureTracking()
+        if scan || startedTracking { photoChanges.requireFullScan() }
         do {
             let store = try coordinator.store()
             func current() -> Bool { query == LocalGalleryQuery(profile: coordinator.profile, album: album, kind: kind, unbacked: unbacked) }
             func readDirectory() async throws {
-                let next = try await Task.detached { try LocalCatalog.index(store: store, album: query.album, kind: query.kind, unbacked: query.unbacked) }.value
+                let membership = photoChanges.membership(for: query.album)
+                let revision = photoChanges.revision
+                let reader = Task.detached {
+                    try LocalCatalog.index(store: store, kind: query.kind, unbacked: query.unbacked,
+                        memberIDs: membership.sourceIDs())
+                }
+                let next = try await withTaskCancellationHandler {
+                    try await reader.value
+                } onCancel: { reader.cancel() }
                 try Task.checkCancellation()
                 guard alive() else { return }
                 guard current() else { queuedRefresh = true; return }
-                directory = next; loadedQuery = query; details.reset(directory: next, store: store); message = ""
+                guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == status else {
+                    directory = LocalGalleryDirectory(); details.stop(); resetSelection(); loadedQuery = nil
+                    queuedRefresh = true; queuedScan = true
+                    return
+                }
+                guard query.album == nil || revision == photoChanges.revision else { queuedRefresh = true; return }
+                directory = next
+                if loadedQuery != query { scrollAnchor = next.entries.first?.id }
+                loadedQuery = query
+                details.reset(directory: next, store: store)
+                message = membership.isUnavailable ? "所选相册不可访问，请重新选择" : ""
             }
             // Existing metadata is visible immediately, before any PhotoKit reconciliation.
             if status == .authorized { try await readDirectory() }
             else { directory = LocalGalleryDirectory(); details.stop() }
             guard alive() else { return }
-            if changingFilter { scrollAnchor = directory.entries.first?.id }
-            guard current() else { queuedRefresh = true; queuedScan = queuedScan || scan || startedTracking; return }
+            guard current() else { queuedRefresh = true; return }
             let change = photoChanges.takeChanges()
-            let full = scan || startedTracking || status == .limited || change.fullScan || (query.album != nil && change.albumsChanged)
-            if full || !change.updated.isEmpty || !change.removed.isEmpty {
+            let full = status == .limited || change.fullScan
+            let changedCatalog = full || !change.updated.isEmpty || !change.removed.isEmpty
+            if changedCatalog {
                 let worker = Task.detached { () throws -> [PhotoAlbum]? in
-                    if full { return try LocalCatalog.scan(store: store, album: query.album) }
-                    try LocalCatalog.patch(store: store, change: change, album: query.album)
+                    if full { return try LocalCatalog.scan(store: store) }
+                    try LocalCatalog.patch(store: store, change: change)
                     return nil
                 }
                 catalogTask = worker
@@ -374,27 +392,36 @@ struct LocalGalleryScreen: View {
                 } onCancel: { worker.cancel() }
                 guard alive() else { return }
                 if let nextAlbums { albums = nextAlbums }
+                catalogTask = nil
+                if !selection.values.isEmpty {
+                    let selected = Set(selection.values.keys)
+                    let available = try await Task.detached {
+                        try LocalCatalog.index(store: store, kind: nil, unbacked: false, memberIDs: Array(selected)).positions
+                    }.value
+                    guard alive() else { return }
+                    selection.values = selection.values.filter { !selected.contains($0.key) || available[$0.key] != nil }
+                }
             }
             guard alive() else { return }
-            guard current() else { queuedRefresh = true; queuedScan = queuedScan || full; return }
+            guard current() else { queuedRefresh = true; return }
             if change.albumsChanged && !full {
                 let nextAlbums = try await Task.detached { PhotoScanner().albums() }.value
                 guard alive() else { return }
                 albums = nextAlbums
             }
-            if full || !change.updated.isEmpty || !change.removed.isEmpty {
-                try await readDirectory()
-                let available = try await Task.detached { try LocalCatalog.index(store: store, album: nil, kind: nil, unbacked: false).positions }.value
-                guard alive(), current() else { return }
-                selection.values = selection.values.filter { available[$0.key] != nil }
-            }
+            if changedCatalog { try await readDirectory() }
             guard alive() else { return }
             guard current() else { queuedRefresh = true; return }
         } catch is CancellationError {
             // SwiftUI can cancel its task before onDisappear. Preserve consumed
             // changes even when that cancellation has already made alive false.
-            if generation == loadGeneration, query.profile == coordinator.profile { photoChanges.requireFullScan() }
-        } catch { if alive() { photoChanges.requireFullScan(); message = error.localizedDescription } }
+            if generation == loadGeneration, query.profile == coordinator.profile, catalogTask != nil { photoChanges.requireFullScan() }
+        } catch {
+            if alive() {
+                if catalogTask != nil { photoChanges.requireFullScan() }
+                message = error.localizedDescription
+            }
+        }
     }
     @MainActor private func selectScope(day: Date? = nil, deselect: Bool = false) async {
         guard selection.active, !busy else { return }

@@ -3,11 +3,12 @@ options:
   bundleIdPrefix: org.sarmg
   deploymentTarget:
     iOS: "27.0"
+configFiles:
+  Debug: Vendor/AnaVersion.xcconfig
+  Release: Vendor/AnaVersion.xcconfig
 settings:
   base:
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "1.0.5"
-    CURRENT_PROJECT_VERSION: "1000005"
     "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
 targets:
   Ana:

@@ -27,29 +27,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () -> Unit, onLogout: () -> Unit,
-    onConfigFailure: (String) -> Unit, onConfigRetry: () -> Unit, logoutPending: Boolean = false,
-    logoutNotice: String = "") {
-    val loaded = remember(config) { readConfiguration { config.settingsSnapshot() } }
-    val snapshot = loaded.getOrNull()
-    if (snapshot == null) {
-        val message = loaded.exceptionOrNull()?.message ?: "本地配置不可用，原数据已保留"
-        LaunchedEffect(message) { onConfigFailure(message) }
-        ConfigurationUnavailableScreen(message, onConfigRetry)
-        return
-    }
-    var preferences by remember(snapshot) { mutableStateOf(snapshot.preferences) }
+internal fun SettingsScreen(context: Context, config: SecureConfig, snapshot: SecureConfig.SettingsSnapshot,
+    onLogin: () -> Unit, onLogout: () -> Unit, onPreferencesSaved: (SecureConfig.BackupPreferences) -> Unit,
+    onConfigFailure: (String) -> Unit, logoutPending: Boolean, logoutNotice: String) {
+    val preferences = snapshot.preferences
     val scope = rememberCoroutineScope()
     var notice by remember { mutableStateOf("") }
     var albumsExpanded by remember { mutableStateOf(false) }
     var albums by remember(albumsExpanded) { mutableStateOf<List<DeviceAlbum>>(emptyList()) }
     var albumRefresh by remember { mutableIntStateOf(0) }
     var cacheLimit by remember { mutableIntStateOf(RemoteImageCache.limit(context)) }
-    fun applyPreferences(updated: SecureConfig.BackupPreferences) {
+    fun applyPreferences(change: (SecureConfig.BackupPreferences) -> SecureConfig.BackupPreferences) {
         try {
-            val constraintsChanged = updated.wifi != preferences.wifi || updated.charging != preferences.charging
-            config.saveBackupPreferences(snapshot.connection, updated)
-            preferences = updated
+            val (updated, constraintsChanged) = config.updateBackupPreferences(snapshot.connection, change)
+            onPreferencesSaved(updated)
             BackupScheduler.syncAutomatic(context, snapshot.copy(preferences = updated), restart = constraintsChanged)
             notice = when {
                 updated.auto && !updated.photos && !updated.videos -> "自动备份已开启，请至少选择一种媒体类型"
@@ -106,11 +97,11 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
         }
         item {
             SettingsGroup("备份偏好") {
-                SettingToggle("自动备份", preferences.auto) { applyPreferences(preferences.copy(auto = it)) }; SettingsDivider()
-                SettingToggle("仅 Wi-Fi 上传", preferences.wifi) { applyPreferences(preferences.copy(wifi = it)) }; SettingsDivider()
-                SettingToggle("后台仅充电时运行", preferences.charging) { applyPreferences(preferences.copy(charging = it)) }; SettingsDivider()
-                SettingToggle("自动备份照片", preferences.photos) { applyPreferences(preferences.copy(photos = it)) }; SettingsDivider()
-                SettingToggle("自动备份视频", preferences.videos) { applyPreferences(preferences.copy(videos = it)) }
+                SettingToggle("自动备份", preferences.auto) { applyPreferences { it.copy(auto = !it.auto) } }; SettingsDivider()
+                SettingToggle("仅 Wi-Fi 上传", preferences.wifi) { applyPreferences { it.copy(wifi = !it.wifi) } }; SettingsDivider()
+                SettingToggle("后台仅充电时运行", preferences.charging) { applyPreferences { it.copy(charging = !it.charging) } }; SettingsDivider()
+                SettingToggle("自动备份照片", preferences.photos) { applyPreferences { it.copy(photos = !it.photos) } }; SettingsDivider()
+                SettingToggle("自动备份视频", preferences.videos) { applyPreferences { it.copy(videos = !it.videos) } }
             }
         }
         item {
@@ -123,12 +114,14 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
                 if (albumsExpanded) {
                     SettingsDivider()
                     SettingsAction("选择可访问的相册") { albumRefresh++ }; SettingsDivider()
-                    SettingToggle("仅相机目录", preferences.camera) { applyPreferences(preferences.copy(camera = it)) }
+                    SettingToggle("仅相机目录", preferences.camera) { applyPreferences { it.copy(camera = !it.camera) } }
                     if (!preferences.camera) albums.forEach { album ->
                         SettingsDivider()
-                        SettingToggle("${album.name}（${album.count} 项）", album.id in preferences.albums) { enabled ->
-                            val selected = if (enabled) preferences.albums + album.id else preferences.albums - album.id
-                            applyPreferences(preferences.copy(albums = selected))
+                        SettingToggle("${album.name}（${album.count} 项）", album.id in preferences.albums) {
+                            applyPreferences {
+                                val selected = if (album.id in it.albums) it.albums - album.id else it.albums + album.id
+                                it.copy(albums = selected)
+                            }
                         }
                     }
                 }
@@ -161,8 +154,8 @@ internal fun SettingsScreen(context: Context, config: SecureConfig, onLogin: () 
 }
 
 @Composable
-private fun SettingToggle(label: String, value: Boolean, changed: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().toggleable(value = value, role = Role.Switch, onValueChange = changed).padding(horizontal = 16.dp).heightIn(min = 52.dp),
+private fun SettingToggle(label: String, value: Boolean, toggle: () -> Unit) {
+    Row(Modifier.fillMaxWidth().toggleable(value = value, role = Role.Switch, onValueChange = { toggle() }).padding(horizontal = 16.dp).heightIn(min = 52.dp),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
         Switch(value, onCheckedChange = null, thumbContent = { Spacer(Modifier.size(24.dp)) }, colors = SwitchDefaults.colors(checkedTrackColor = Color(0xFF34C759), checkedThumbColor = Color.White,

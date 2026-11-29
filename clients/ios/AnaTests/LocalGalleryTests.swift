@@ -36,7 +36,7 @@ final class LocalGalleryTests: XCTestCase {
                         try store.gallery(["op": "catalog", "items": [item]])
                         try store.gallery(["op": "finish_catalog"])
                     }
-                    let visible = try LocalCatalog.index(store: store, album: "latest", kind: nil, unbacked: false)
+                    let visible = try LocalCatalog.index(store: store, kind: nil, unbacked: false)
                     XCTAssertEqual(visible.entries.map(\.id), [Self.id(0)])
                     try store.withCatalogMutation {
                         try store.gallery(["op": "patch_catalog", "items": [],
@@ -49,7 +49,7 @@ final class LocalGalleryTests: XCTestCase {
             release.signal()
             wait(for: [firstDone, secondDone], timeout: 10)
             XCTAssertEqual(secondEntered.wait(timeout: .now() + 1), .success)
-            XCTAssertTrue(try LocalCatalog.index(store: store, album: nil, kind: nil, unbacked: false).entries.isEmpty)
+            XCTAssertTrue(try LocalCatalog.index(store: store, kind: nil, unbacked: false).entries.isEmpty)
         }
     }
 
@@ -84,7 +84,7 @@ final class LocalGalleryTests: XCTestCase {
             release.signal()
             wait(for: [holderDone, cancelledDone], timeout: 10)
             let count = try store.withCatalogMutation {
-                try LocalCatalog.index(store: store, album: nil, kind: nil, unbacked: false).entries.count
+                try LocalCatalog.index(store: store, kind: nil, unbacked: false).entries.count
             }
             XCTAssertEqual(count, 2)
         }
@@ -92,7 +92,7 @@ final class LocalGalleryTests: XCTestCase {
 
     func testCompleteDirectoryAndVisibleDetailsHaveNo150ItemLimit() throws {
         try withCatalog(count: 10_003) { store in
-            let directory = try LocalCatalog.index(store: store, album: nil, kind: nil, unbacked: false)
+            let directory = try LocalCatalog.index(store: store, kind: nil, unbacked: false)
             XCTAssertEqual(directory.entries.count, 10_003)
             XCTAssertEqual(directory.entries.first?.id, Self.id(10_002))
             XCTAssertEqual(directory.entries.last?.id, Self.id(0))
@@ -101,8 +101,32 @@ final class LocalGalleryTests: XCTestCase {
             let rows = try LocalCatalog.items(store: store, ids: [Self.id(10_002), Self.id(150), Self.id(0), "missing"])
             XCTAssertEqual(Set(rows.map(\.id)), Set([Self.id(10_002), Self.id(150), Self.id(0)]))
             XCTAssertTrue(rows.allSatisfy { $0.state == "unknown" })
-            let videos = try LocalCatalog.index(store: store, album: "a", kind: "video", unbacked: true)
+            let members = (0..<10_003).filter { $0.isMultiple(of: 2) }.map(Self.id)
+            let videos = try LocalCatalog.index(store: store, kind: "video", unbacked: true, memberIDs: members)
             XCTAssertEqual(videos.entries.map(\.id), (0..<10_003).reversed().filter { $0.isMultiple(of: 6) }.map(Self.id))
+        }
+    }
+
+    func testAlbumMembershipCanOverlapAndChangesWithoutRewritingTheCatalog() throws {
+        try withCatalog(count: 2_011, created: { Int64($0 / 3) * 1000 }) { store in
+            let members = Array(500..<2_011) + Array(0..<501)
+            let original = try LocalCatalog.index(store: store, kind: nil, unbacked: false)
+            let large = try LocalCatalog.index(store: store, kind: nil, unbacked: true,
+                memberIDs: members.map(Self.id) + ["missing"])
+            XCTAssertEqual(large.entries.map(\.id), original.entries.map(\.id))
+            XCTAssertEqual(large.entries.first?.id, Self.id(2_010))
+            XCTAssertEqual(large.entries.dropFirst().first?.id, Self.id(2_007))
+
+            let other = try LocalCatalog.index(store: store, kind: "video", unbacked: false,
+                memberIDs: [3, 501, 500, 1_002].map(Self.id))
+            XCTAssertEqual(other.entries.map(\.id), [1_002, 501, 3].map(Self.id))
+            let updated = try LocalCatalog.index(store: store, kind: "video", unbacked: false,
+                memberIDs: [3, 500, 1_002, 1_500].map(Self.id))
+            XCTAssertEqual(updated.entries.map(\.id), [1_500, 1_002, 3].map(Self.id))
+            XCTAssertTrue(try LocalCatalog.index(store: store, kind: nil, unbacked: false, memberIDs: []).entries.isEmpty)
+            // The legacy persisted Android-style album association is never rewritten by iOS filtering.
+            let stored = try LocalCatalog.page(store: store, album: "b", kind: "video", unbacked: false, offset: 0, limit: 2)
+            XCTAssertEqual(stored.map(\.id), [2_007, 2_001].map(Self.id))
         }
     }
 
@@ -325,7 +349,8 @@ final class LocalGalleryTests: XCTestCase {
 
     private static func id(_ index: Int) -> String { String(format: "media-%06d", index) }
 
-    private func withCatalog(count: Int, body: (TransferStore) throws -> Void) throws {
+    private func withCatalog(count: Int, created: (Int) -> Int64 = { Int64($0 * 1000) },
+        body: (TransferStore) throws -> Void) throws {
         let profile = "local-pagination-test-\(UUID().uuidString)"
         let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
             appropriateFor: nil, create: true)
@@ -337,7 +362,7 @@ final class LocalGalleryTests: XCTestCase {
                 ["source_id": Self.id(index), "name": "media-\(index)",
                  "media_kind": index.isMultiple(of: 3) ? "video" : "photo",
                  "album_id": index.isMultiple(of: 2) ? "a" : "b",
-                 "created_ms": Int64(index * 1000), "modified_ms": Int64(index * 1000),
+                 "created_ms": created(index), "modified_ms": Int64(index * 1000),
                  "size": 0, "descriptor": "{}"]
             }
             try store.gallery(["op": "catalog", "items": items])

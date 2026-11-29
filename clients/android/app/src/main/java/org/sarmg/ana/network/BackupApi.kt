@@ -109,6 +109,8 @@ class BackupApi(
         }
     }
     internal fun devices() = jsonArrayRequest("$serverUrl/v1/devices")
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     internal fun videoFactory(resource: RemoteResource): androidx.media3.datasource.DataSource.Factory {
         val headers = mutableMapOf("Authorization" to "Bearer $bearerToken")
         val digest = resource.contentDigest

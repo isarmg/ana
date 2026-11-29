@@ -20,19 +20,23 @@ class SecureConfig internal constructor(context: Context, name: String) {
     data class BackupPreferences(val auto: Boolean, val wifi: Boolean, val charging: Boolean,
         val photos: Boolean, val videos: Boolean, val camera: Boolean, val albums: Set<String>)
     data class SettingsSnapshot(val connection: Connection, val preferences: BackupPreferences)
+    internal data class BackupPreferenceUpdate(val preferences: BackupPreferences, val constraintsChanged: Boolean)
 
     private fun albums(values: ConfigValues): Set<String> = try {
         val array = JSONArray(values.string("selected_album_ids", "[]"))
         buildSet { for (index in 0 until array.length()) add(array.getString(index)) }
     } catch (failure: Exception) { throw ConfigStorageException("本地相册配置无效，原数据已保留", failure) }
 
-    fun settingsSnapshot(): SettingsSnapshot = store.read {
+    private fun backupPreferences(values: ConfigValues): BackupPreferences =
         try {
-            SettingsSnapshot(connection(it), BackupPreferences(it.boolean("auto_backup", false),
-                it.boolean("wifi_only", true), it.boolean("charging_only", false), it.boolean("backup_medias", true),
-                it.boolean("backup_videos", true), it.boolean("camera_only", true), albums(it)))
+            BackupPreferences(values.boolean("auto_backup", false), values.boolean("wifi_only", true),
+                values.boolean("charging_only", false), values.boolean("backup_medias", true),
+                values.boolean("backup_videos", true), values.boolean("camera_only", true), albums(values))
         } catch (failure: ConfigStorageException) { throw failure }
         catch (failure: Exception) { throw ConfigStorageException("本地备份设置无效，原数据已保留", failure) }
+
+    fun settingsSnapshot(): SettingsSnapshot = store.read {
+        SettingsSnapshot(connection(it), backupPreferences(it))
     }
 
     private fun profile(values: ConfigValues): String =
@@ -112,8 +116,10 @@ class SecureConfig internal constructor(context: Context, name: String) {
     }
     fun verifyWritable() = store.update { it.set("storage_verified", true) }
 
-    fun saveBackupPreferences(expected: Connection, preferences: BackupPreferences) = store.update {
+    internal fun updateBackupPreferences(expected: Connection, change: (BackupPreferences) -> BackupPreferences): BackupPreferenceUpdate = store.update {
         check(connection(it) == expected) { "账户已改变，请重新操作" }
+        val previous = backupPreferences(it)
+        val preferences = change(previous)
         it.set("auto_backup", preferences.auto)
         it.set("wifi_only", preferences.wifi)
         it.set("charging_only", preferences.charging)
@@ -123,8 +129,6 @@ class SecureConfig internal constructor(context: Context, name: String) {
         val array = JSONArray()
         preferences.albums.sorted().forEach(array::put)
         it.set("selected_album_ids", array.toString())
+        BackupPreferenceUpdate(preferences, preferences.wifi != previous.wifi || preferences.charging != previous.charging)
     }
 }
-
-internal fun <T> readConfiguration(block: () -> T): Result<T> = try { Result.success(block()) }
-    catch (failure: ConfigStorageException) { Result.failure(failure) }

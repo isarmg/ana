@@ -238,6 +238,128 @@ fn directory(c: &Client, album: Option<&str>, kind: Option<&str>, unbacked: bool
 }
 
 #[test]
+fn selected_sources_keep_gallery_filters_and_index_order() {
+    let root = tempfile::tempdir().unwrap();
+    let c = open(&root.path().join("client.sqlite"));
+    let mut visible = [4, 6, 9, 12, 18, 30, 36].map(local_asset);
+    visible[3]["created_ms"] = json!(20);
+    visible[4]["created_ms"] = json!(20);
+    call(
+        &c,
+        json!({"op":"patch_catalog","items":visible,"removed_source_ids":[]}),
+    )
+    .unwrap();
+    call(
+        &c,
+        json!({"op":"patch_catalog","items":[],"removed_source_ids":["media-000030"]}),
+    )
+    .unwrap();
+    call(
+        &c,
+        json!({"op":"catalog","items":[visible[3],local_asset(24)]}),
+    )
+    .unwrap();
+    c.lock_connection().unwrap().execute_batch(
+        "INSERT INTO jobs(id,source_asset_id,source_resource_id,media_kind,role,file_path,filename,mime_type,
+                          source_created_at_ms,modified_ms,source_size,state,updated_at_ms)
+         VALUES ('done','media-000018','video','video','primary','/fixture','video.mp4','video/mp4',20,18,8,'complete',20);
+         INSERT INTO source_resource_sets VALUES ('media-000018',18,1);
+         INSERT INTO backup_receipts VALUES ('done','asset','resource','digest',20,'https://example.com','account','device');",
+    ).unwrap();
+    let ids = [
+        "missing",
+        "media-000006",
+        "media-000018",
+        "media-000012",
+        "media-000012",
+        "media-000004",
+        "media-000009",
+        "media-000024",
+        "media-000030",
+    ];
+    let selected = |unbacked| {
+        call(
+            &c,
+            json!({"op":"local_index","album":"a","media_kind":"video",
+        "unbacked":unbacked,"source_ids":ids}),
+        )
+        .unwrap()
+    };
+    let all = directory(&c, Some("a"), Some("video"), false);
+    assert_eq!(all[0]["source_id"], "media-000036");
+    let matching = selected(false);
+    assert_eq!(matching, json!(&all.as_array().unwrap()[1..]));
+    assert_eq!(matching[0]["source_id"], "media-000012");
+    assert_eq!(matching[1]["source_id"], "media-000018");
+    assert_eq!(matching[2]["source_id"], "media-000006");
+    assert_eq!(selected(true), json!([matching[0], matching[2]]));
+    assert_eq!(
+        call(
+            &c,
+            json!({"op":"local_index","album":"a","media_kind":"video",
+        "unbacked":false,"source_ids":null})
+        )
+        .unwrap(),
+        all
+    );
+
+    let query = format!("EXPLAIN QUERY PLAN {}", LOCAL_QUERIES.index_by_source);
+    let mut connection = c.lock_connection().unwrap();
+    let mut statement = connection
+        .prepare(sqlx::AssertSqlSafe(query.as_str()))
+        .unwrap();
+    let plan = statement
+        .query_map(params!["a", "video", true, "[]"], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("SEARCH c USING INDEX") && step.contains("(source_id=?)")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn source_selection_is_optional_empty_and_bounded_by_count_and_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let c = open(&root.path().join("client.sqlite"));
+    let longest_id = "é".repeat(MAX_SOURCE_ID_BYTES / 2);
+    let mut photo = local_asset(1);
+    photo["source_id"] = json!(longest_id);
+    call(
+        &c,
+        json!({"op":"patch_catalog","items":[photo],"removed_source_ids":[]}),
+    )
+    .unwrap();
+    let selected = |ids: Value| {
+        call(
+            &c,
+            json!({"op":"local_index","unbacked":false,"source_ids":ids}),
+        )
+    };
+    let old = directory(&c, None, None, false);
+    assert_eq!(old.as_array().unwrap().len(), 1);
+    assert_eq!(selected(json!([])).unwrap(), json!([]));
+    let mut ids = vec!["missing"; MAX_LOOKUP_IDS - 1];
+    ids.push(&longest_id);
+    assert_eq!(selected(json!(ids)).unwrap(), old);
+    ids.push("missing");
+    assert!(matches!(
+        selected(json!(ids)),
+        Err(ClientError::InvalidContract(_))
+    ));
+    for invalid in ["", "with\0nul", "with\nnewline", &format!("{longest_id}x")] {
+        assert!(matches!(
+            selected(json!([invalid])),
+            Err(ClientError::InvalidContract(_))
+        ));
+    }
+}
+
+#[test]
 fn complete_directory_is_lightweight_and_visible_batches_resolve_stable_ids() {
     let root = tempfile::tempdir().unwrap();
     let c = open(&root.path().join("client.sqlite"));

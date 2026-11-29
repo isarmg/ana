@@ -107,8 +107,10 @@ internal object DownloadQueue {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var queue: SessionDownloadQueue? = null
 
-    @Synchronized fun enqueue(context: Context, config: SecureConfig, assets: List<RemoteAsset>): Int {
+    @Synchronized fun enqueue(context: Context, config: SecureConfig, expected: SecureConfig.Connection,
+        assets: List<RemoteAsset>): Int {
         val credentials = config.connection()
+        check(credentials == expected) { "账户已改变，请重新操作" }
         if (credentials.token.isBlank()) return 0
         val app = context.applicationContext
         // Each request captures its own connection; an account change invalidates pending writes.

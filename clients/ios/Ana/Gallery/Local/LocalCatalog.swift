@@ -55,21 +55,12 @@ enum LocalCatalog {
         return options
     }
     private static let log = Logger(subsystem: "org.sarmg.ana", category: "LocalCatalog")
-    static func scan(store: TransferStore, album: String?) throws -> [PhotoAlbum] {
+    static func scan(store: TransferStore) throws -> [PhotoAlbum] {
         return try store.withCatalogMutation {
             let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
             log.info("catalog authorization \(authorization.rawValue)")
             guard authorization == .authorized || authorization == .limited else {
                 throw CoordinatorFailure.message("需要重新授权访问本地照片")
-            }
-            var selectedMembers = Set<String>()
-            if let album {
-                guard let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [album], options: nil).firstObject else {
-                    throw CoordinatorFailure.message("所选相册不可访问，请重新选择")
-                }
-                PHAsset.fetchAssets(in: collection, options: nil).enumerateObjects { asset, _, _ in
-                    selectedMembers.insert(asset.localIdentifier)
-                }
             }
             try Task.checkCancellation()
             log.info("catalog begin")
@@ -105,7 +96,7 @@ enum LocalCatalog {
 #endif
                 let descriptor = try JSONSerialization.data(withJSONObject: ["kind": "photokit", "id": asset.localIdentifier, "name": name])
                 page.append(["source_id": asset.localIdentifier, "name": name, "media_kind": asset.mediaType == .video ? "video" : "photo",
-                    "album_id": selectedMembers.contains(asset.localIdentifier) ? (album ?? "") : "",
+                    "album_id": "",
                     "created_ms": Int64((asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000),
                     "modified_ms": Int64((asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000),
                     "size": 0, "descriptor": String(decoding: descriptor, as: UTF8.self)])
@@ -139,12 +130,33 @@ enum LocalCatalog {
             return albums
         }
     }
-    static func index(store: TransferStore, album: String?, kind: String?, unbacked: Bool) throws -> LocalGalleryDirectory {
-        guard let rows = try store.gallery(["op": "local_index", "album": album as Any? ?? NSNull(),
-            "media_kind": kind as Any? ?? NSNull(), "unbacked": unbacked]) as? [[String: Any]] else {
-            throw CoordinatorFailure.message("本地图库目录无效，请重试")
+    static func index(store: TransferStore, kind: String?, unbacked: Bool,
+        memberIDs: [String]? = nil) throws -> LocalGalleryDirectory {
+        let calendar = UTCDate.calendar
+        func entries(_ ids: ArraySlice<String>? = nil) throws -> [LocalGalleryEntry] {
+            try Task.checkCancellation()
+            var query: [String: Any] = ["op": "local_index", "album": NSNull(),
+                "media_kind": kind as Any? ?? NSNull(), "unbacked": unbacked]
+            if let ids { query["source_ids"] = Array(ids) }
+            guard let rows = try store.gallery(query) as? [[String: Any]] else {
+                throw CoordinatorFailure.message("本地图库目录无效，请重试")
+            }
+            return rows.compactMap { LocalGalleryEntry($0, calendar: calendar) }
         }
-        return LocalGalleryDirectory(rows)
+        guard let memberIDs else { return LocalGalleryDirectory(entries: try entries()) }
+        var seen = Set<String>()
+        let uniqueIDs = memberIDs.filter { seen.insert($0).inserted }
+        let batchSize = 1000
+        var selected: [LocalGalleryEntry] = []
+        for start in stride(from: 0, to: uniqueIDs.count, by: batchSize) {
+            selected += try entries(uniqueIDs[start..<min(start + batchSize, uniqueIDs.count)])
+        }
+        // Merge the batches using the catalog's date order and SQLite's binary ID tie break.
+        selected.sort { first, second in
+            if first.created != second.created { return first.created > second.created }
+            return first.id.utf8.lexicographicallyPrecedes(second.id.utf8)
+        }
+        return LocalGalleryDirectory(entries: selected)
     }
     static func items(store: TransferStore, ids: [String]) throws -> [LocalMedia] {
         guard !ids.isEmpty else { return [] }
@@ -153,12 +165,8 @@ enum LocalCatalog {
         }
         return rows.compactMap(LocalMedia.init)
     }
-    static func patch(store: TransferStore, change: LocalPhotoChanges, album: String?) throws {
+    static func patch(store: TransferStore, change: LocalPhotoChanges) throws {
         return try store.withCatalogMutation {
-            var members = Set<String>()
-            if let album, let collection = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [album], options: nil).firstObject {
-                PHAsset.fetchAssets(in: collection, options: nil).enumerateObjects { asset, _, _ in members.insert(asset.localIdentifier) }
-            }
             for offset in stride(from: 0, to: change.removed.count, by: 200) {
                 try Task.checkCancellation()
                 try store.gallery(["op": "patch_catalog", "items": [], "removed_source_ids": Array(change.removed[offset..<min(offset + 200, change.removed.count)])])
@@ -170,7 +178,7 @@ enum LocalCatalog {
                 let name = asset.extendedMetadata.originalFilename ?? "媒体"
                 let descriptor = try JSONSerialization.data(withJSONObject: ["kind": "photokit", "id": asset.localIdentifier, "name": name])
                 items.append(["source_id": asset.localIdentifier, "name": name, "media_kind": asset.mediaType == .video ? "video" : "photo",
-                    "album_id": members.contains(asset.localIdentifier) ? (album ?? "") : "",
+                    "album_id": "",
                     "created_ms": Int64((asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000),
                     "modified_ms": Int64((asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000),
                     "size": 0, "descriptor": String(decoding: descriptor, as: UTF8.self)])

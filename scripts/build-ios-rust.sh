@@ -10,6 +10,17 @@ esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VENDOR="$ROOT/clients/ios/Vendor"
+version="$(< "$ROOT/VERSION")"
+version="${version%$'\r'}"
+if [[ ! "$version" =~ ^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]; then
+  echo 'VERSION must contain a canonical major.minor.patch mobile version' >&2
+  exit 2
+fi
+build_number=$((BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 1000 + BASH_REMATCH[3]))
+if (( build_number > 2147483647 )); then
+  echo 'VERSION exceeds the Android versionCode range' >&2
+  exit 2
+fi
 rm -rf "$VENDOR/AnaRust.xcframework"
 mkdir -p "$VENDOR/device/headers" "$VENDOR/simulator/headers"
 
@@ -29,3 +40,4 @@ if [[ "$slice" == all || "$slice" == simulator ]]; then
 fi
 
 xcodebuild -create-xcframework "${libraries[@]}" -output "$VENDOR/AnaRust.xcframework"
+printf 'MARKETING_VERSION = %s\nCURRENT_PROJECT_VERSION = %s\n' "$version" "$build_number" > "$VENDOR/AnaVersion.xcconfig"

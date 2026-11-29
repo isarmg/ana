@@ -45,6 +45,7 @@ class TransfersInstrumentedTest {
     }
     @Test fun nativeProgressHeadersShowActivePhotosAndRetainCompletedHistory() {
         val config = isolatedConfig(context)
+        val connection = config.connection().copy(profile = profile)
         val storage = TransferStore.open(context, profile).also { session = it }; val handle = storage.handle
         val bitmap = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.rgb(30, 130, 190)) }
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -72,7 +73,9 @@ class TransfersInstrumentedTest {
         DownloadTransfers.update(done, 100, "已保存到手机")
         val waiting = DownloadTransfers.start(profile, "waiting.png", 100, "等待下载", cloudFixture(1))
         assertEquals(1, TransferStore.items(handle, finished).getJSONObject(0).getInt("complete"))
-        compose.setContent { AppTheme { Scaffold { padding -> Box(Modifier.fillMaxSize().padding(padding)) { TransfersScreen(context, config, profile) } } } }
+        compose.setContent { AppTheme { Scaffold { padding -> Box(Modifier.fillMaxSize().padding(padding)) {
+            TransfersScreen(context, config, connection, onConfigFailure = { error(it) })
+        } } } }
         try {
             compose.waitUntil(10_000) { compose.onNodeWithTag("transfers.upload").fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.StateDescription].contains("14%") }
         } catch (error: Throwable) { screenshot("transfers-failure"); throw AssertionError(compose.onRoot().printToString(), error) }

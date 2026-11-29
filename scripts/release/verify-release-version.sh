@@ -21,21 +21,19 @@ cargo_version="$({
     }
   ' Cargo.toml
 })"
-ios_version="$(sed -n 's/^[[:space:]]*MARKETING_VERSION:[[:space:]]*"\([^"]*\)"/\1/p' clients/ios/project.yml | head -n 1)"
 state_version="$(sed -n 's/^pub const MOBILE_APPLICATION_VERSION: &str = "\([^"]*\)";/\1/p' crates/client-core/src/contract.rs)"
 abi_revision="$(sed -n 's/^#define XCSC_FFI_ABI_REVISION \([0-9]*\)u$/\1/p' crates/mobile-ffi/include/ana_ffi_v1.h)"
 
-if [[ -z "$cargo_version" || -z "$ios_version" ]]; then
-  echo "Unable to read the Cargo or iOS project version." >&2
+if [[ -z "$cargo_version" ]]; then
+  echo "Unable to read the Cargo workspace version." >&2
   exit 1
 fi
 
-if ! [[ "$release_version" == "$distribution_version" && "$release_version" == "$ios_version" && "$release_version" == "$cargo_version" ]]; then
+if ! [[ "$release_version" == "$distribution_version" && "$release_version" == "$cargo_version" ]]; then
   echo "Release versions do not match:" >&2
   echo "  tag:   $release_version" >&2
   echo "  VERSION: $distribution_version" >&2
   echo "  Rust software: $cargo_version" >&2
-  echo "  iOS:   $ios_version" >&2
   exit 1
 fi
 

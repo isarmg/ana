@@ -24,17 +24,9 @@ private data class TransferPreview(val id: String, val name: String, val uri: St
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun TransfersScreen(context: Context, config: SecureConfig, profile: String) {
-    var configFailure by remember { mutableStateOf<String?>(null) }
-    val configRead = readConfiguration { config.settingsSnapshot() }
-    val configSnapshot = configRead.getOrNull()
-    if (configSnapshot == null || configFailure != null) {
-        ConfigurationUnavailableScreen(configFailure ?: configRead.exceptionOrNull()?.message ?: "本地配置不可用") {
-            (context as? android.app.Activity)?.recreate()
-        }
-        return
-    }
-    val connection = configSnapshot.connection
+internal fun TransfersScreen(context: Context, config: SecureConfig, connection: SecureConfig.Connection,
+    onConfigFailure: (String) -> Unit) {
+    val profile = connection.profile
     val loggedIn = connection.token.isNotBlank()
     val scope = rememberCoroutineScope()
     val downloads by DownloadTransfers.rows.collectAsState()
@@ -66,9 +58,10 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, profile: St
         try {
             withContext(Dispatchers.IO) { TransferStore.command(TransferStore.open(context, profile).handle,
                 if (retry) "retry_batch" else "cancel_batch", JSONObject().put("batch_id", id)) }
-            if (retry) BackupScheduler.enqueueNow(context, config)
+            if (retry && loggedIn) BackupScheduler.enqueueNow(context, config, connection)
             refresh(); notice = ""
         } catch (error: CancellationException) { throw error }
+        catch (error: ConfigStorageException) { onConfigFailure(error.message ?: "本地配置不可用") }
         catch (error: Exception) { notice = error.message ?: "操作失败" }
     } }
     fun requestBatch(id: String, retry: Boolean) {
@@ -98,8 +91,8 @@ internal fun TransfersScreen(context: Context, config: SecureConfig, profile: St
                 DropdownMenu(uploadMenu, { uploadMenu = false }, shape = AppShapes.group) {
                     DropdownMenuItem(text = { Text("继续上传") }, enabled = loggedIn && uploadState == null, onClick = {
                         uploadMenu = false
-                        try { BackupScheduler.enqueueNow(context, config, automatic = configSnapshot.preferences.auto) }
-                        catch (failure: ConfigStorageException) { configFailure = failure.message ?: "本地配置不可用" }
+                        try { BackupScheduler.enqueueNow(context, config, connection, automaticIfEnabled = true) }
+                        catch (failure: ConfigStorageException) { onConfigFailure(failure.message ?: "本地配置不可用") }
                         catch (failure: Exception) { notice = failure.message ?: "无法调度上传" }
                     })
                     DropdownMenuItem(text = { Text("已取消批次") }, onClick = {

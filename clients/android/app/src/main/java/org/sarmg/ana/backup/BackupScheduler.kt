@@ -45,9 +45,11 @@ object BackupScheduler {
         )
     }
 
-    fun enqueueNow(context: Context, config: SecureConfig, automatic: Boolean = false): UUID {
+    fun enqueueNow(context: Context, config: SecureConfig, expected: SecureConfig.Connection,
+        automaticIfEnabled: Boolean = false): UUID {
         val settings = config.settingsSnapshot()
-        val request = nowRequest(settings, automatic)
+        check(settings.connection == expected) { "账户已改变，请重新操作" }
+        val request = nowRequest(settings, automaticIfEnabled && settings.preferences.auto)
         WorkManager.getInstance(context)
             .enqueueUniqueWork(nowWorkName(settings), ExistingWorkPolicy.APPEND_OR_REPLACE, request)
         return request.id

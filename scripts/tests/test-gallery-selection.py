@@ -66,6 +66,7 @@ class SelectionWiringTests(unittest.TestCase):
 class PhotoObserverLifecycleTests(unittest.TestCase):
     def test_tracking_initializes_without_directory_readiness_and_preserves_pending_changes(self):
         source = IOS.read_text()
+        load = block(source, 'private func load(scan:')
         ensure = block((IOS_LOCAL / 'LocalPhotoLibraryChanges.swift').read_text(), 'func ensureTracking()')
         self.assertIn('guard assets == nil else { return false }', ensure)
         # Execute the source guard for both lifecycle orderings. The fetch calls
@@ -90,7 +91,7 @@ class PhotoObserverLifecycleTests(unittest.TestCase):
                 self.assertTrue(startedTracking)
                 # A scene-phase load may already have a persisted directory;
                 # that cannot suppress the initial reconciliation.
-                full_prefix = re.search(r'let full = (.*?) \|\| status', source).group(1)
+                full_prefix = re.search(r'if (scan .*?) \{ photoChanges.requireFullScan\(\) \}', load).group(1)
                 self.assertTrue(eval(full_prefix.replace('||', ' or '),
                                      {'__builtins__': {}},
                                      dict(scan=not cached_directory, startedTracking=startedTracking)))
@@ -101,16 +102,37 @@ class PhotoObserverLifecycleTests(unittest.TestCase):
                 self.assertEqual(state['removed'], {'deleted'})
                 self.assertTrue(state['fullScan'])
                 self.assertTrue(state['albumsChanged'])
-        load = block(source, 'private func load(scan:')
         self.assertIn('let startedTracking = photoChanges.ensureTracking()', load)
         self.assertLess(load.index('guard status == .authorized || status == .limited'),
                         load.index('photoChanges.ensureTracking()'))
         self.assertLess(load.index('photoChanges.ensureTracking()'), load.index('try await readDirectory()'))
         self.assertNotIn('firstLoad', load[:load.index('photoChanges.ensureTracking()')])
-        self.assertIn('let full = scan || startedTracking || status == .limited || change.fullScan', load)
-        self.assertIn('queuedScan = queuedScan || scan || startedTracking', load)
+        self.assertLess(load.index('if scan || startedTracking { photoChanges.requireFullScan() }'),
+                        load.index('try await readDirectory()'))
+        self.assertIn('let full = status == .limited || change.fullScan', load)
         self.assertIn('await load(scan: firstLoad)', source)
         self.assertNotIn('trackLibrary()', source)
+
+    def test_selected_album_members_are_observed_and_read_without_reconciling_catalog(self):
+        screen = IOS.read_text()
+        observer = (IOS_LOCAL / 'LocalPhotoLibraryChanges.swift').read_text()
+        catalog = (IOS_LOCAL / 'LocalCatalog.swift').read_text()
+        self.assertIn('.onChange(of: album) { _, _ in filtersChanged() }', screen)
+        self.assertIn('Task { await load() }', block(screen, 'private func filtersChanged()'))
+        self.assertIn('let full = status == .limited || change.fullScan\n', screen)
+        read = block(screen, 'func readDirectory()')
+        self.assertIn('membership(for: query.album)', read)
+        self.assertIn('memberIDs: membership.sourceIDs()', read)
+        self.assertIn('revision == photoChanges.revision', read)
+        self.assertIn('case .unavailable: return []', block(observer, 'func sourceIDs()'))
+        members_changed = block(observer, 'if let albumAssets, let details = changeInstance.changeDetails(for: albumAssets)')
+        self.assertIn('self.albumAssets = details.fetchResultAfterChanges', members_changed)
+        self.assertIn('changed = true', members_changed)
+        self.assertNotIn('fullScan', members_changed)
+        for name in ['scan', 'patch']:
+            operation = block(catalog, f'static func {name}(store:')
+            self.assertNotIn('PHAssetCollection', operation)
+            self.assertIn('"album_id": ""', operation)
 
 
 class LoginInputSynchronizationTests(unittest.TestCase):
@@ -190,7 +212,7 @@ class CatalogLifecycleTests(unittest.TestCase):
         source = IOS.read_text()
         disappear = block(source, '.onDisappear {\n            isVisible')
         for text in ['isVisible = false; loadGeneration += 1', 'catalogTask?.cancel()',
-                     'queuedRefresh = false; queuedScan = false', 'photoChanges.requireFullScan()']:
+                     'queuedRefresh = false; queuedScan = false', 'if catalogTask != nil { photoChanges.requireFullScan() }']:
             self.assertIn(text, disappear)
         finish = block(source, 'private func finishLoad(')
         self.assertEqual(finish.count('generation == loadGeneration'), 2)
@@ -203,7 +225,7 @@ class CatalogLifecycleTests(unittest.TestCase):
         self.assertIn('defer { finishLoad(generation: generation, profile: query.profile) }', load)
         cancelled = block(load, 'catch is CancellationError')
         self.assertNotIn('if alive()', cancelled)
-        self.assertIn('if generation == loadGeneration, query.profile == coordinator.profile { photoChanges.requireFullScan() }', cancelled)
+        self.assertIn('if generation == loadGeneration, query.profile == coordinator.profile, catalogTask != nil { photoChanges.requireFullScan() }', cancelled)
 
 
 class CatalogDiagnosticsTests(unittest.TestCase):

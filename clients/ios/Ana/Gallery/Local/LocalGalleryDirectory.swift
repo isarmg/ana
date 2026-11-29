@@ -28,9 +28,8 @@ struct LocalGalleryDirectory {
     var sections: [LocalGallerySection] = []
     var positions: [String: Int] = [:]
     init() {}
-    init(_ rows: [[String: Any]]) {
-        let calendar = UTCDate.calendar
-        entries = rows.compactMap { LocalGalleryEntry($0, calendar: calendar) }
+    init(entries: [LocalGalleryEntry]) {
+        self.entries = entries
         let grouped = Dictionary(grouping: entries, by: \.day)
         sections = grouped.keys.sorted(by: >).map { LocalGallerySection(id: $0, entries: grouped[$0]!) }
         positions = Dictionary(uniqueKeysWithValues: entries.enumerated().map { ($0.element.id, $0.offset) })

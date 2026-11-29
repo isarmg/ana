@@ -56,8 +56,12 @@ class CloudGalleryInstrumentedTest {
     }
     private fun show(source: CloudGallerySource, download: (List<RemoteAsset>) -> Unit = {}) {
         context.getSharedPreferences("gallery_ui", Context.MODE_PRIVATE).edit().putInt("columns", 3).commit()
-        val config = isolatedConfig(context)
-        compose.setContent { AppTheme { Scaffold { padding -> Box(Modifier.fillMaxSize().padding(padding)) { CloudGalleryScreen(context, config, "cloud-test", source, download) } } } }
+        compose.setContent { AppTheme { Scaffold { padding -> Box(Modifier.fillMaxSize().padding(padding)) {
+            CloudGalleryScreen(context, "cloud-test", source, onConfigFailure = { error(it) }) { values ->
+                download(values)
+                values.distinctBy { it.id }.size
+            }
+        } } } }
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("cloud.photo.fixture-0").fetchSemanticsNodes().isNotEmpty() }
     }
     private fun screenshot(name: String) {
@@ -282,12 +286,14 @@ class CloudGalleryInstrumentedTest {
         val queue = SessionDownloadQueue(workerScope) { _, transfer, checkCurrent ->
             gate.await(); checkCurrent(); DownloadTransfers.update(transfer, phase = "已保存到手机")
         }
-        val config = isolatedConfig(context); val pages = Pages()
+        val pages = Pages()
         var showingCloud by mutableStateOf(true)
         try {
             compose.setContent { AppTheme {
-                if (showingCloud) CloudGalleryScreen(context, config, profile, pages) { values ->
-                    queue.enqueue(profile, values, current = { true }); showingCloud = false
+                if (showingCloud) CloudGalleryScreen(context, profile, pages, onConfigFailure = { error(it) }) { values ->
+                    val added = queue.enqueue(profile, values, current = { true })
+                    showingCloud = false
+                    added
                 } else Text("另一页面")
             } }
             compose.waitUntil(10_000) { compose.onAllNodesWithTag("cloud.photo.fixture-0").fetchSemanticsNodes().isNotEmpty() }

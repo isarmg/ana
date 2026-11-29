@@ -28,15 +28,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun AccountDialog(context: Context, config: SecureConfig, onDismiss: () -> Unit, onConfigFailure: (String) -> Unit, onLoggedIn: () -> Unit) {
-    val savedRead = remember(config) { readConfiguration { config.connection() } }
-    val savedConfiguration = savedRead.getOrNull()
-    if (savedConfiguration == null) {
-        val message = savedRead.exceptionOrNull()?.message ?: "本地凭据不可用"
-        LaunchedEffect(message) { onConfigFailure(message) }
-        ConfigurationUnavailableScreen(message) { (context as? android.app.Activity)?.recreate() }
-        return
-    }
+internal fun AccountDialog(context: Context, config: SecureConfig, savedConfiguration: SecureConfig.Connection,
+    onDismiss: () -> Unit, onConfigFailure: (String) -> Unit, onLoggedIn: () -> Unit) {
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     var server by remember { mutableStateOf(savedConfiguration.server) }

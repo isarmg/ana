@@ -44,15 +44,9 @@ private data class LocalGalleryQuery(val profile: String, val album: String?, va
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun LocalGalleryScreen(context: Context, config: SecureConfig, profile: String, onSubmitted: () -> Unit, onLogin: () -> Unit) {
-    val connectionRead = readConfiguration { config.connection() }
-    val connection = connectionRead.getOrNull()
-    if (connection == null) {
-        ConfigurationUnavailableScreen(connectionRead.exceptionOrNull()?.message ?: "本地配置不可用") {
-            (context as? android.app.Activity)?.recreate()
-        }
-        return
-    }
+internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connection: SecureConfig.Connection,
+    onSubmitted: () -> Unit, onLogin: () -> Unit, onConfigFailure: (String) -> Unit) {
+    val profile = connection.profile
     val scope = rememberCoroutineScope()
     var directory by remember(profile) { mutableStateOf(LocalGalleryDirectory()) }
     val details = remember(profile) { LocalGalleryDetails() }
@@ -205,12 +199,14 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, profile:
             try {
                 withContext(Dispatchers.IO) {
                     LocalCatalog.persist(TransferStore.open(context, profile).handle, selectedRows)
-                    BackupScheduler.enqueueNow(context, config)
+                    BackupScheduler.enqueueNow(context, config, connection)
                 }
                 // The saved batch still runs, but Cancel/new choices own the current UI.
                 if (generation == selectionState.generation) { resetSelection(); onSubmitted() }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: ConfigStorageException) {
+                onConfigFailure(e.message ?: "本地配置不可用")
             } catch (e: Exception) {
                 if (generation == selectionState.generation) notice = e.message ?: "提交失败"
             } finally {

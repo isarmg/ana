@@ -43,7 +43,7 @@ class SecureConfigInstrumentedTest {
         olderConfig.update { it.set("last_completed", 3) }
         val selected = SecureConfig.BackupPreferences(true, false, true, true, false, false,
             setOf("测试相册", "camera"))
-        config.saveBackupPreferences(config.connection(), selected)
+        config.updateBackupPreferences(config.connection()) { selected }
         assertEquals("test-token", config.connection().token)
         assertNull((keys().getKey(alias, null) as SecretKey).encoded)
         assertFalse(file.readText().contains("test-token"))
@@ -93,12 +93,12 @@ class SecureConfigInstrumentedTest {
         assertEquals("first", config.connection().username)
         val firstConnection = config.connection()
         val firstPreferences = SecureConfig.BackupPreferences(true, false, true, true, false, false, setOf("first-album"))
-        config.saveBackupPreferences(firstConnection, firstPreferences)
+        config.updateBackupPreferences(firstConnection) { firstPreferences }
         val secondAccount = UUID.randomUUID().toString()
         val secondDevice = UUID.randomUUID().toString()
         signIn("second", secondAccount, secondDevice, null)
         assertThrows(IllegalStateException::class.java) {
-            config.saveBackupPreferences(firstConnection, firstPreferences)
+            config.updateBackupPreferences(firstConnection) { firstPreferences }
         }
         val secondPreferences = config.settingsSnapshot().preferences
         assertFalse(secondPreferences.auto)
@@ -113,6 +113,43 @@ class SecureConfigInstrumentedTest {
         assertEquals(setOf("first-album"), firstSettings.preferences.albums)
         assertTrue(firstSettings.preferences.auto)
         assertEquals(secondDevice, open().rememberedDevice(address, "second")?.deviceId)
+    }
+
+    @Test fun rapidPreferenceChangesAreAppliedToTheLastCommittedSettings() {
+        val first = open()
+        val second = open()
+        val before = first.settingsSnapshot()
+        val wifi = first.updateBackupPreferences(before.connection) { it.copy(wifi = !it.wifi) }
+        val videos = second.updateBackupPreferences(before.connection) { it.copy(videos = !it.videos) }
+        assertTrue(wifi.constraintsChanged)
+        assertFalse(videos.constraintsChanged)
+        assertEquals(before.preferences.copy(wifi = !before.preferences.wifi, videos = !before.preferences.videos),
+            videos.preferences)
+        val restored = first.updateBackupPreferences(before.connection) { it.copy(videos = !it.videos) }
+        assertEquals(wifi.preferences, restored.preferences)
+        assertEquals(restored.preferences, open().settingsSnapshot().preferences)
+    }
+
+    @Test fun outgoingQueuesRejectPreviousTokenEvenWhenProfileIsUnchanged() {
+        val store = androidConfigStore(context, name)
+        store.update {
+            it.set(MobileContractV1.TOKEN_KEY, "previous-test-token")
+            it.set("queue_profile", "a".repeat(64))
+        }
+        val config = open()
+        val displayed = config.connection()
+        store.update { it.set(MobileContractV1.TOKEN_KEY, "replacement-test-token") }
+        val current = config.connection()
+        assertEquals(displayed.profile, current.profile)
+        assertNotEquals(displayed.token, current.token)
+        val upload = assertThrows(IllegalStateException::class.java) { BackupScheduler.enqueueNow(context, config, displayed) }
+        val download = assertThrows(IllegalStateException::class.java) { DownloadQueue.enqueue(context, config, displayed, emptyList()) }
+        assertEquals("账户已改变，请重新操作", upload.message)
+        assertEquals("账户已改变，请重新操作", download.message)
+
+        keys().deleteEntry(alias)
+        assertThrows(ConfigStorageException::class.java) { BackupScheduler.enqueueNow(context, config, current) }
+        assertThrows(ConfigStorageException::class.java) { DownloadQueue.enqueue(context, config, current, emptyList()) }
     }
 
     @Test fun deletedKeystoreKeyIsReportedAndCiphertextIsPreserved() {

@@ -15,6 +15,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -41,21 +42,9 @@ private fun pickerDate(boundary: Long?, exclusiveEnd: Boolean = false): Long? = 
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-internal fun CloudGalleryScreen(context: Context, config: SecureConfig, profile: String,
-    sourceOverride: CloudGallerySource? = null, onDownload: ((List<RemoteAsset>) -> Unit)? = null) {
+internal fun CloudGalleryScreen(context: Context, profile: String, source: CloudGallerySource,
+    onConfigFailure: (String) -> Unit, onDownload: (List<RemoteAsset>) -> Int) {
     val scope = rememberCoroutineScope()
-    var configFailure by remember { mutableStateOf<String?>(null) }
-    val connectionRead = if (sourceOverride == null) readConfiguration { config.connection() } else null
-    if (configFailure != null || connectionRead?.isFailure == true) {
-        ConfigurationUnavailableScreen(configFailure ?: connectionRead?.exceptionOrNull()?.message ?: "本地配置不可用") {
-            (context as? android.app.Activity)?.recreate()
-        }
-        return
-    }
-    val credentials = connectionRead?.getOrNull()
-    val source = remember(profile, sourceOverride, credentials) {
-        sourceOverride ?: AccountCloudGallerySource(context, config, profile, checkNotNull(credentials))
-    }
     val api = source.api
     var assets by remember(profile) { mutableStateOf<List<RemoteAsset>>(emptyList()) }
     var cursor by remember(profile) { mutableStateOf<String?>(null) }
@@ -95,8 +84,9 @@ internal fun CloudGalleryScreen(context: Context, config: SecureConfig, profile:
     var duplicateGroups by remember(profile) { mutableStateOf<org.json.JSONArray?>(null) }
     var downloadNotice by remember(profile) { mutableStateOf("") }
     val hasFilters = favorites || albumId != null || filters != CloudFilters()
-    val monthFormat = remember(Locale.getDefault()) { DateTimeFormatter.ofPattern("uuuu-MM 'UTC'", Locale.getDefault()).withZone(ZoneOffset.UTC) }
-    val dayFormat = remember(Locale.getDefault()) { DateTimeFormatter.ofPattern("uuuu-MM-dd 'UTC'", Locale.getDefault()).withZone(ZoneOffset.UTC) }
+    val locale = LocalLocale.current.platformLocale
+    val monthFormat = remember(locale) { DateTimeFormatter.ofPattern("uuuu-MM 'UTC'", locale).withZone(ZoneOffset.UTC) }
+    val dayFormat = remember(locale) { DateTimeFormatter.ofPattern("uuuu-MM-dd 'UTC'", locale).withZone(ZoneOffset.UTC) }
     fun monthLabel(asset: RemoteAsset) = monthFormat.format(Instant.ofEpochMilli(asset.createdAtMs))
     fun groupLabel(asset: RemoteAsset) = when (mode) {
         PhotoDiscovery.TIMELINE -> if (timelineByDay) dayFormat.format(Instant.ofEpochMilli(asset.createdAtMs)) else monthLabel(asset)
@@ -147,6 +137,7 @@ internal fun CloudGalleryScreen(context: Context, config: SecureConfig, profile:
                 refreshOptions(source::tags) { tags = it }
             }
         } catch (error: CancellationException) { throw error }
+        catch (error: ConfigStorageException) { onConfigFailure(error.message ?: "本地配置不可用") }
         catch (error: Exception) {
             if (requestGeneration == generation) { loadError = error.message ?: "加载失败"; notice = loadError.orEmpty() }
         } finally { if (requestGeneration == generation) loading = false }
@@ -179,10 +170,9 @@ internal fun CloudGalleryScreen(context: Context, config: SecureConfig, profile:
     }
     fun enqueue(values: List<RemoteAsset>) {
         try {
-            val added = if (onDownload != null) { onDownload(values); values.distinctBy { it.id }.size }
-                else DownloadQueue.enqueue(context, config, values)
+            val added = onDownload(values)
             if (added > 0) downloadNotice = "已加入下载：$added 项"
-        } catch (failure: ConfigStorageException) { configFailure = failure.message ?: "本地配置不可用" }
+        } catch (failure: ConfigStorageException) { onConfigFailure(failure.message ?: "本地配置不可用") }
         catch (failure: CancellationException) { throw failure }
         catch (failure: Exception) { downloadNotice = failure.message ?: "下载入队失败" }
     }
@@ -221,6 +211,7 @@ internal fun CloudGalleryScreen(context: Context, config: SecureConfig, profile:
             if (foreground && !loading && selected == null && !selecting) {
                 try { if (source.synchronize()) refreshPending = true }
                 catch (error: CancellationException) { throw error }
+                catch (error: ConfigStorageException) { onConfigFailure(error.message ?: "本地配置不可用") }
                 catch (error: Exception) { notice = "图库缓存待同步：${error.message}" }
             }
         }

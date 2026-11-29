@@ -1,7 +1,5 @@
 package org.sarmg.ana
 
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -33,16 +31,9 @@ class ConfigurationUnavailableInstrumentedTest {
 
     @Test fun settingsHandleAKeyLostAfterThePageIsDisplayed() {
         val config = configured()
-        compose.setContent { AppTheme {
-            val failure = remember { mutableStateOf<String?>(null) }
-            val message = failure.value
-            if (message == null) {
-                SettingsScreen(context, config, onLogin = {}, onLogout = {},
-                    onConfigFailure = { failure.value = it }, onConfigRetry = {})
-            } else {
-                ConfigurationUnavailableScreen(message) {}
-            }
-        } }
+        val snapshot = config.settingsSnapshot()
+        compose.setContent { AppTheme { AppNavigation(context, config, snapshot) {} } }
+        compose.onNodeWithTag("navigation.3").performClick()
         compose.onNodeWithText("仅 Wi-Fi 上传").performScrollTo().assertIsDisplayed()
         val before = file.readBytes()
         compose.runOnIdle { KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) } }
@@ -57,12 +48,17 @@ class ConfigurationUnavailableInstrumentedTest {
             automation.grantRuntimePermission(context.packageName, permission)
         }
         val config = configured()
-        compose.setContent { AppTheme { AppNavigation(context, config) {} } }
+        val snapshot = config.settingsSnapshot()
+        var retries = 0
+        compose.setContent { AppTheme { AppNavigation(context, config, snapshot) { retries++ } } }
         compose.onNodeWithTag("navigation.3").assertIsDisplayed()
         val broken = "damaged-config-test-fixture".toByteArray()
         compose.runOnIdle { file.writeBytes(broken) }
         compose.onNodeWithTag("navigation.3").performClick()
         compose.onNodeWithTag("config.unavailable").assertIsDisplayed()
+        compose.onNodeWithTag("navigation.3").assertDoesNotExist()
+        compose.onNodeWithTag("config.retry").performClick()
+        compose.runOnIdle { assertEquals(1, retries) }
         assertArrayEquals(broken, file.readBytes())
     }
 

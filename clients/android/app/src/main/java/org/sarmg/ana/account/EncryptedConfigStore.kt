@@ -32,10 +32,10 @@ internal class EncryptedConfigStore(
 
     fun <T> read(block: (ConfigValues) -> T): T = synchronized(lock) { storageOperation { block(load().values) } }
 
-    fun update(block: (ConfigValues) -> Unit) = synchronized(lock) {
+    fun <T> update(block: (ConfigValues) -> T): T = synchronized(lock) {
         val loaded = storageOperation { load() }
         val values = loaded.values
-        block(values)
+        val result = block(values)
         storageOperation {
             // Validate and serialize before creating a persistent key or touching the file.
             val plaintext = encode(values.entries)
@@ -47,6 +47,7 @@ internal class EncryptedConfigStore(
             val bytes = HEADER + cipher.iv + cipher.doFinal(plaintext)
             file.write(bytes)
         }
+        result
     }
 
     private fun <T> storageOperation(block: () -> T): T = try { block() }
