@@ -125,14 +125,21 @@ final class PhotoKitThumbnails {
         if size != self.pixels { clear(); self.pixels = size }
         let incoming = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0.modified) })
         let removed = assets.keys.filter { incoming[$0] == nil || incoming[$0] != versions[$0] }
+        let missing = entries.compactMap { entry in
+            assets[entry.id] == nil || versions[entry.id] != entry.modified ? entry.id : nil
+        }
+        guard !removed.isEmpty || !missing.isEmpty else { return }
         let options = Self.options()
         let target = CGSize(width: size, height: size)
-        manager.stopCachingImages(for: removed.compactMap { assets[$0] }, targetSize: target, contentMode: .aspectFill, options: options)
-        for id in removed { assets.removeValue(forKey: id); versions.removeValue(forKey: id) }
-        let missing = entries.filter { assets[$0.id] == nil }
-        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: missing.map(\.id), options: nil)
+        if !removed.isEmpty {
+            manager.stopCachingImages(for: removed.compactMap { assets[$0] }, targetSize: target, contentMode: .aspectFill, options: options)
+            for id in removed { assets.removeValue(forKey: id); versions.removeValue(forKey: id) }
+        }
+        guard !missing.isEmpty else { return }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: missing, options: nil)
         var additions: [PHAsset] = []
         fetched.enumerateObjects { asset, _, _ in additions.append(asset) }
+        guard !additions.isEmpty else { return }
         for asset in additions { assets[asset.localIdentifier] = asset; versions[asset.localIdentifier] = incoming[asset.localIdentifier] }
         manager.startCachingImages(for: additions, targetSize: target, contentMode: .aspectFill, options: options)
     }
