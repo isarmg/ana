@@ -142,7 +142,6 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
                 progress(min(0.99, (baseline + Double(current)) / total))
             }
             try ensureActive(jobId: job.jobId)
-            try client.markPart(job: job.jobId, index: index)
             confirmedBytes += Double(job.request.parts.first(where: { $0.index == index })?.size ?? 0)
         }
         try await finish(job: job, uploadId: uploadId)
@@ -281,7 +280,6 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
         try ensureActive(jobId: job.jobId)
         try client.transfer(["op": "receipt", "job_id": job.jobId, "asset_id": receipt.assetId.uuidString,
             "resource_id": receipt.resourceId.uuidString, "content_blake3": job.request.contentBlake3])
-        try client.markComplete(job: job.jobId)
     }
 
     private func authorized(path: String, method: String) -> URLRequest {

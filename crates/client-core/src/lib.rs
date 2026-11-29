@@ -21,8 +21,8 @@ pub use ana_protocol::UPLOAD_OPERATION_HEADER;
 use ana_protocol::{parse_upload_operation, CreateUploadRequest, MediaKind, StorageEncoding};
 use database::connection::{params, Connection, OptionalExtension, Transaction};
 use platform::fs_safety::{
-    bounded_directory_inventory, sync_directory, sync_file_and_parent, InventoryLimits,
-    PrivateDirectory, RelativePath,
+    bounded_directory_inventory, remove_staged_parts, sync_directory, sync_file_and_parent,
+    InventoryLimits, PrivateDirectory, RelativePath,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -241,6 +241,39 @@ impl PreparedJob {
         }
         Ok(())
     }
+
+    fn parts_match_generation(&self, generation: &Path) -> bool {
+        !self.local_parts.is_empty()
+            && self.local_parts.len() == self.request.parts.len()
+            && self
+                .local_parts
+                .iter()
+                .zip(&self.request.parts)
+                .all(|(local, specification)| {
+                    local.index == specification.index
+                        && Path::new(&local.path)
+                            == generation.join(format!("{:08}.part", local.index))
+                })
+    }
+
+    fn cleanup_staging(&self) {
+        let Some(root) = self
+            .local_parts
+            .first()
+            .and_then(|part| Path::new(&part.path).ancestors().nth(3))
+        else {
+            return;
+        };
+        let generation = root.join(&self.job_id).join(&self.generation_id);
+        if root.is_absolute() && self.parts_match_generation(&generation) {
+            let _ = remove_staged_parts(
+                root,
+                &self.job_id,
+                &self.generation_id,
+                self.local_parts.iter().map(|part| part.index),
+            );
+        }
+    }
 }
 
 struct PreparationSource {
@@ -281,6 +314,9 @@ impl Client {
             params![],
         )?;
         recovery.commit()?;
+        // A completed row keeps its manifest for both receipt retries and
+        // cleanup after an interrupted or temporarily unsuccessful removal.
+        let _ = recover_completed_staging(&mut connection);
         Ok(Self {
             connection: Mutex::new(connection),
             config,
@@ -721,10 +757,22 @@ impl Client {
     }
 
     pub fn mark_upload(&self, job_id: &str, upload_id: &str) -> Result<(), ClientError> {
-        self.update_job(
-            "UPDATE jobs SET state = 'uploading', upload_id = ?2, updated_at_ms = ?3 WHERE id = ?1",
+        let mut connection = self.lock_connection()?;
+        let changed = connection.execute(
+            "UPDATE jobs SET state='uploading',upload_id=?2,updated_at_ms=?3
+             WHERE id=?1 AND state!='complete'",
             params![job_id, upload_id, now_ms()],
-        )
+        )?;
+        if changed == 0
+            && !connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1)",
+                params![job_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(ClientError::NotFound);
+        }
+        Ok(())
     }
 
     pub fn mark_part_uploaded(&self, job_id: &str, index: u32) -> Result<(), ClientError> {
@@ -737,38 +785,13 @@ impl Client {
     }
 
     pub fn mark_complete(&self, job_id: &str) -> Result<(), ClientError> {
-        let prepared: Option<String> = {
-            let mut connection = self.lock_connection()?;
-            connection
-                .query_row(
-                    "SELECT prepared_json FROM jobs WHERE id = ?1",
-                    params![job_id],
-                    |row| row.get(0),
-                )
-                .optional()?
-        };
-        let prepared = prepared
-            .as_deref()
-            .map(serde_json::from_str::<PreparedJob>)
-            .transpose()?;
-        if let Some(job) = &prepared {
-            job.validate()?;
-        }
-        self.update_job(
-            "UPDATE jobs SET state = 'complete', error = NULL, updated_at_ms = ?2 WHERE id = ?1",
-            params![job_id, now_ms()],
-        )?;
+        let mut connection = self.lock_connection()?;
+        let mut tx = connection.immediate_transaction()?;
+        let prepared = prepared_manifest(&mut tx, job_id)?;
+        record_completion(&mut tx, job_id, now_ms())?;
+        tx.commit()?;
         if let Some(job) = prepared {
-            for part in &job.local_parts {
-                let _ = fs::remove_file(&part.path);
-            }
-            if let Some(parent) = job
-                .local_parts
-                .first()
-                .and_then(|part| Path::new(&part.path).parent())
-            {
-                let _ = fs::remove_dir(parent);
-            }
+            job.cleanup_staging();
         }
         Ok(())
     }
@@ -843,18 +866,6 @@ impl Client {
         }
         Ok(stats)
     }
-
-    fn update_job(
-        &self,
-        sql: &'static str,
-        values: impl database::connection::Parameters,
-    ) -> Result<(), ClientError> {
-        let mut connection = self.lock_connection()?;
-        if connection.execute(sql, values)? == 0 {
-            return Err(ClientError::NotFound);
-        }
-        Ok(())
-    }
 }
 
 fn gc_staging_generations(
@@ -890,30 +901,21 @@ fn gc_staging_generations(
 }
 
 fn prepared_parts_available(prepared: &PreparedJob, staging_root: &Path) -> bool {
-    if prepared.local_parts.is_empty() || prepared.local_parts.len() != prepared.request.parts.len()
-    {
-        return false;
-    }
     let generation = staging_root
         .join(&prepared.job_id)
         .join(&prepared.generation_id);
-    prepared
-        .local_parts
-        .iter()
-        .zip(&prepared.request.parts)
-        .all(|(local, specification)| {
-            let path = Path::new(&local.path);
-            if local.index != specification.index
-                || path != generation.join(format!("{:08}.part", local.index))
-            {
-                return false;
-            }
-            fs::symlink_metadata(path).is_ok_and(|metadata| {
-                metadata.is_file()
-                    && !metadata.file_type().is_symlink()
-                    && metadata.len() == specification.size
+    prepared.parts_match_generation(&generation)
+        && prepared
+            .local_parts
+            .iter()
+            .zip(&prepared.request.parts)
+            .all(|(local, specification)| {
+                fs::symlink_metadata(&local.path).is_ok_and(|metadata| {
+                    metadata.is_file()
+                        && !metadata.file_type().is_symlink()
+                        && metadata.len() == specification.size
+                })
             })
-        })
 }
 
 fn thumbnail_parent_size(metadata_json: Option<&str>) -> Option<u64> {
@@ -946,6 +948,46 @@ fn remove_staging_source(path: &Path, expected_root: Option<&Path>) -> Result<()
         .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
     {
         fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn prepared_manifest(
+    tx: &mut Transaction<'_>,
+    job_id: &str,
+) -> Result<Option<PreparedJob>, ClientError> {
+    let manifest: Option<String> = tx
+        .query_row(
+            "SELECT prepared_json FROM jobs WHERE id=?1",
+            params![job_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(ClientError::NotFound)?;
+    manifest
+        .as_deref()
+        .map(|manifest| PreparedJob::from_queue_row(job_id, manifest))
+        .transpose()
+}
+
+fn record_completion(tx: &mut Transaction<'_>, job_id: &str, now: i64) -> Result<(), ClientError> {
+    tx.execute(
+        "UPDATE jobs SET state='complete',error=NULL,updated_at_ms=?2 WHERE id=?1 AND state!='complete'",
+        params![job_id, now],
+    )?;
+    Ok(())
+}
+
+fn recover_completed_staging(connection: &mut Connection) -> Result<(), ClientError> {
+    let mut statement = connection.prepare(
+        "SELECT id,prepared_json FROM jobs WHERE state='complete' AND prepared_json IS NOT NULL",
+    )?;
+    let rows = statement.query_map(params![], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (job_id, manifest) = row?;
+        PreparedJob::from_queue_row(&job_id, &manifest)?.cleanup_staging();
     }
     Ok(())
 }

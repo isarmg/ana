@@ -222,7 +222,6 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 ensureActive()
                 confirmedBytes += file.length()
                 uploadedBytes += file.length()
-                MobileContractV1.requireEnvelope(NativeBridgeV1.markPart(handle, jobId, index))
             }
             ensureActive()
             val completed = api.complete(uploadId)

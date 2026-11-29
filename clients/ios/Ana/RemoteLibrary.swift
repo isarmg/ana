@@ -113,9 +113,8 @@ struct RemoteLibrary {
         }
     }
 
-    func json(_ path: String, allowMissing: Bool = false) async throws -> Any? {
+    func json(_ path: String) async throws -> Any {
         let (data, response) = try await session.data(for: authorized(url: SecureSession.resolve(path, base: serverURL), method: "GET"))
-        if allowMissing, (response as? HTTPURLResponse)?.statusCode == 404 { return nil }
         try requireSuccess(response)
         return try JSONSerialization.jsonObject(with: data)
     }

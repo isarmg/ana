@@ -77,6 +77,5 @@ internal object TransferStore {
         command(handle, "receipt", JSONObject().put("job_id", job.getString("job_id"))
             .put("asset_id", result.getString("asset_id")).put("resource_id", result.getString("resource_id"))
             .put("content_blake3", request.getString("content_blake3")))
-        MobileContractV1.requireEnvelope(NativeBridgeV1.markComplete(handle, job.getString("job_id")))
     }
 }

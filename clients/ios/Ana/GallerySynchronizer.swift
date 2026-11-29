@@ -30,16 +30,16 @@ actor GallerySynchronizer {
     func synchronize(library: RemoteLibrary, store: TransferStore, profile: String,
                      onChange: @MainActor @Sendable () -> Void) async throws -> Bool {
         try await synchronize(store: store, profile: profile,
-            read: { path, allowMissing in try await library.json(path, allowMissing: allowMissing) }, onChange: onChange)
+            read: { path in try await library.json(path) }, onChange: onChange)
     }
     func synchronize(store: TransferStore, profile: String,
-                     read: @Sendable (String, Bool) async throws -> Any?,
+                     read: @Sendable (String) async throws -> Any,
                      onChange: @MainActor @Sendable () -> Void) async throws -> Bool {
         guard active.insert(profile).inserted else { return false }
         defer { active.remove(profile) }
         var state = try store.gallery(["op": "state"]) as? [String: Any]
         if state == nil {
-            guard let head = try await read("/v1/sync/head", false) as? [String: Any],
+            guard let head = try await read("/v1/sync/head") as? [String: Any],
                 head["snapshot_protocol"] as? String == "watermark-before-uuid-walk-v1", let sequence = head["sequence"] as? Int64 else {
                 throw CoordinatorFailure.message("服务器不支持当前图库快照")
             }
@@ -52,26 +52,20 @@ actor GallerySynchronizer {
             guard let saved = state, let sequence = saved["sequence"] as? Int64 else { throw RemoteLibraryError.invalidCursor }
             if saved["snapshot_complete"] as? Bool != true {
                 let cursor = saved["snapshot_cursor"] as? String
-                guard let page = try await read("/v1/library/snapshot?limit=100" + (cursor.map { "&cursor=\($0)" } ?? ""), false) as? [String: Any],
+                guard let page = try await read("/v1/library/snapshot?limit=100" + (cursor.map { "&cursor=\($0)" } ?? "")) as? [String: Any],
                     let items = page["items"] as? [[String: Any]] else { throw RemoteLibraryError.invalidResponse }
                 try store.gallery(["op": "snapshot_page", "cursor": cursor as Any? ?? NSNull(),
                     "items": items, "next_cursor": page["next_cursor"] ?? NSNull()])
             } else {
-                guard let page = try await read("/v1/sync?after=\(sequence)&limit=1000", false) as? [String: Any],
-                    let events = page["events"] as? [[String: Any]], let next = page["next_sequence"] as? Int64 else { throw RemoteLibraryError.invalidCursor }
-                var applied: [[String: Any]] = []
-                for event in events {
-                    try Task.checkCancellation()
-                    var asset: Any = NSNull()
-                    if event["entity_kind"] as? String == "asset", let id = event["entity_id"] as? String {
-                        asset = try await read("/v1/assets/\(id)", true) ?? NSNull()
-                    }
-                    applied.append(["event": event, "asset": asset])
+                guard let page = try await read("/v1/sync?after=\(sequence)&limit=1000&include_assets=true") as? [String: Any],
+                    let events = page["events"] as? [Any], let hasMore = page["has_more"] as? Bool else {
+                    throw RemoteLibraryError.invalidResponse
                 }
-                try store.gallery(["op": "apply_events", "expected_sequence": sequence, "next_sequence": next, "events": applied])
+                try Task.checkCancellation()
+                try store.gallery(["op": "apply_sync_page", "expected_sequence": sequence, "page": page])
                 if !events.isEmpty { await onChange() }
                 changed = changed || !events.isEmpty
-                if page["has_more"] as? Bool == false { return changed }
+                if !hasMore { return changed }
             }
             state = try store.gallery(["op": "state"]) as? [String: Any]
         }

@@ -92,6 +92,14 @@ class ReleaseCITests(unittest.TestCase):
         self.assertEqual(release.count('ref: ${{ github.sha }}'), 4)
         self.assertNotIn('ref: ${{ env.RELEASE_TAG }}', release)
 
+    def test_ios_release_only_builds_the_device_slice(self):
+        release = (ROOT / '.github/workflows/release.yml').read_text()
+        ios = release.split('\n  ios:', 1)[1].split('\n  publish:', 1)[0]
+        self.assertIn('targets: aarch64-apple-ios\n', ios)
+        self.assertNotIn('aarch64-apple-ios-sim', ios)
+        self.assertIn('run: ./scripts/build-ios-rust.sh device\n', ios)
+        self.assertNotIn('run: ./scripts/build-ios-rust.sh\n', ios)
+
     def test_release_manifest_accepts_the_product_identity(self):
         path = ROOT / 'tools/release-support/scripts/release_manifest.py'
         spec = importlib.util.spec_from_file_location('delivery_manifest', path)

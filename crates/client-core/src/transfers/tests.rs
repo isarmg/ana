@@ -950,8 +950,16 @@ fn receipt_is_atomic_and_thumbnail_failure_does_not_erase_original_success() {
     let mut receipt = json!({"op":"receipt","job_id":id,"asset_id":Uuid::new_v4(),"resource_id":Uuid::new_v4(),"content_blake3":"wrong"});
     assert!(client.transfer(request(receipt.clone())).is_err());
     assert_eq!(client.stats().unwrap().complete, 0);
+    assert!(job
+        .local_parts
+        .iter()
+        .all(|part| Path::new(&part.path).is_file()));
     receipt["content_blake3"] = json!(job.request.content_blake3);
     client.transfer(request(receipt)).unwrap();
+    assert!(job
+        .local_parts
+        .iter()
+        .all(|part| !Path::new(&part.path).exists()));
     client
         .mark_failed(&id, "late transport error", true)
         .unwrap();
@@ -970,6 +978,82 @@ fn receipt_is_atomic_and_thumbnail_failure_does_not_erase_original_success() {
     assert_eq!(items[0]["originals_complete"], 1);
     assert_eq!(client.stats().unwrap().complete, 1);
 }
+
+#[test]
+fn completed_receipt_retries_cleanup_without_replacing_saved_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("client.sqlite");
+    let source = root.path().join("photo");
+    let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
+    fs::write(&source, b"12345678").unwrap();
+    let client = Client::open(&db, config()).unwrap();
+    let id = client.enqueue(resource(&source, None)).unwrap();
+    let job = client.next_prepared(&staging).unwrap().unwrap();
+    client
+        .transfer(request(
+            json!({"op":"bind","server":"https://backup.example",
+        "account_id":Uuid::new_v4(),"device_id":Uuid::new_v4()}),
+        ))
+        .unwrap();
+
+    let generation = staging.join(&id).join(&job.generation_id);
+    let held = generation.with_file_name("held-generation");
+    fs::rename(&generation, &held).unwrap();
+    let unrelated = root.path().join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    let sentinel = unrelated.join("00000000.part");
+    fs::write(&sentinel, b"unrelated bytes").unwrap();
+    std::os::unix::fs::symlink(&unrelated, &generation).unwrap();
+
+    let receipt = json!({"op":"receipt","job_id":id,"asset_id":Uuid::new_v4(),
+        "resource_id":Uuid::new_v4(),"content_blake3":job.request.content_blake3});
+    client.transfer(request(receipt.clone())).unwrap();
+    assert_eq!(client.stats().unwrap().complete, 1);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated bytes");
+    assert!(held.join("00000000.part").exists());
+    {
+        let mut connection = client.lock_connection().unwrap();
+        connection
+            .execute("UPDATE jobs SET updated_at_ms=-1 WHERE id=?1", params![id])
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE backup_receipts SET confirmed_at_ms=-1 WHERE job_id=?1",
+                params![id],
+            )
+            .unwrap();
+    }
+
+    let mut conflicting = receipt.clone();
+    conflicting["resource_id"] = json!(Uuid::new_v4());
+    assert!(client.transfer(request(conflicting)).is_err());
+    client.transfer(request(receipt.clone())).unwrap();
+    client.mark_upload(&id, "late-upload").unwrap();
+    client.mark_complete(&id).unwrap();
+    drop(client);
+
+    fs::remove_file(&generation).unwrap();
+    fs::rename(&held, &generation).unwrap();
+    let reopened = Client::open(&db, config()).unwrap();
+    assert!(!generation.exists());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated bytes");
+    assert_eq!(reopened.stats().unwrap().complete, 1);
+    let saved: (String, i64, i64) = reopened
+        .lock_connection()
+        .unwrap()
+        .query_row(
+            "SELECT r.resource_id,r.confirmed_at_ms,j.updated_at_ms FROM backup_receipts r
+         JOIN jobs j ON j.id=r.job_id WHERE j.id=?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        saved,
+        (receipt["resource_id"].as_str().unwrap().into(), -1, -1)
+    );
+}
+
 #[test]
 fn transfer_contract_rejects_unknown_fields_and_unsupported_identity() {
     assert!(

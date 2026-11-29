@@ -90,12 +90,23 @@ final class TransferPresentationTests: XCTestCase {
     let device = AccountDevice(server: "https://queue-test.invalid", username: "fixture", accountId: UUID(), deviceId: UUID())
     var state = AccountState()
     state.signIn(AccountSession(device: device, bearerToken: "fixture-token"))
-    var coordinator: BackupCoordinator? = BackupCoordinator(accounts: state)
-    coordinator!.running = true
+    let started = expectation(description: "initial backup started")
+    var release: CheckedContinuation<Void, Never>?
+    var runs: [BackupRun] = []
+    var coordinator: BackupCoordinator? = BackupCoordinator(accounts: state, backupWork: { _, run in
+      runs.append(run)
+      if runs.count == 1 {
+        await withCheckedContinuation { continuation in
+          release = continuation
+          started.fulfill()
+        }
+      }
+    })
     let profile = coordinator!.profile
     let support = try FileManager.default.url(
       for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
     defer {
+      release?.resume()
       coordinator = nil
       try? FileManager.default.removeItem(at: support.appendingPathComponent(profile))
     }
@@ -105,6 +116,8 @@ final class TransferPresentationTests: XCTestCase {
           "kind": "photokit", "id": id, "name": id,
         ]), as: UTF8.self)
     }
+    let initial = Task { await coordinator!.runBackup(automatic: true) }
+    await fulfillment(of: [started], timeout: 2)
     await coordinator!.enqueueLocal(try [descriptor("first"), descriptor("second")])
     XCTAssertEqual(coordinator!.uploadPhotos.map(\.name), ["first", "second"])
     await coordinator!.enqueueLocal(try [descriptor("third")])
@@ -113,6 +126,10 @@ final class TransferPresentationTests: XCTestCase {
     XCTAssertEqual(
       try coordinator!.store().nextPendingUpload()?.item,
       coordinator!.batches[0].items[0]["id"] as? String)
+    release?.resume()
+    release = nil
+    await initial.value
+    XCTAssertEqual(runs, [.foregroundAutomatic, .manual])
   }
   @MainActor func testAddingDownloadsAccumulatesPhotosInOrderAndRetainsOldProgress() {
     let coordinator = BackupCoordinator()

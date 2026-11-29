@@ -448,7 +448,7 @@ struct LocalGalleryScreen: View {
                 .disabled(busy).accessibilityIdentifier("gallery.filter")
             Spacer(minLength: 0)
             Button(action: submitBackup) { Text("备份") }
-                .disabled(busy || coordinator.running).accessibilityIdentifier("gallery.backup")
+                .disabled(busy).accessibilityIdentifier("gallery.backup")
             if selection.active {
                 Button { Task { await selectScope() } } label: { Text("全选") }
                     .disabled(busy).accessibilityIdentifier("gallery.select-all")

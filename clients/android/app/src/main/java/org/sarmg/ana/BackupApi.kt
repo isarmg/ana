@@ -102,9 +102,8 @@ class BackupApi(
         return jsonRequest("$serverUrl/v1/timeline$suffix", "GET", null)
     }
 
-    internal fun get(path: String, allowMissing: Boolean = false): JSONObject? {
+    internal fun get(path: String): JSONObject {
         client.newCall(authenticated(Request.Builder().url(resolve(path))).get().build()).execute().use {
-            if (allowMissing && it.code == 404) return null
             check(it.isSuccessful) { "图库请求失败：${it.code}" }
             return JSONObject(it.body.string())
         }
@@ -130,7 +129,7 @@ class BackupApi(
     fun manifest(resourceId: String): JSONObject = jsonRequest("$serverUrl/v1/resources/$resourceId", "GET", null)
 
     fun sync(after: Long): JSONObject =
-        jsonRequest("$serverUrl/v1/sync?after=$after&limit=1000", "GET", null)
+        jsonRequest("$serverUrl/v1/sync?after=$after&limit=1000&include_assets=true", "GET", null)
 
     fun updateAsset(assetId: String, favorite: Boolean? = null, archived: Boolean? = null): JSONObject {
         val body = JSONObject()

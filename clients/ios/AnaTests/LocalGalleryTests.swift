@@ -234,7 +234,7 @@ final class LocalGalleryTests: XCTestCase {
     }
 
     @MainActor
-    func testFirstSyncBatchCommitsThenNextBatchFailsWithoutLosingRefresh() async throws {
+    func testFirstSyncBatchCommitsThenMalformedBatchFailsWithoutLosingRefresh() async throws {
         let profile = "gallery-sync-test-\(UUID().uuidString)"
         let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
             appropriateFor: nil, create: true)
@@ -244,31 +244,37 @@ final class LocalGalleryTests: XCTestCase {
         try store.gallery(["op": "snapshot_page", "cursor": NSNull(), "items": [], "next_cursor": NSNull()])
         let coordinator = BackupCoordinator()
         let identity = coordinator.gallerySyncIdentity
-        let assetId = UUID().uuidString
+        let assetId = UUID().uuidString.lowercased()
+        let missingAssetId = UUID().uuidString.lowercased()
         let synchronizer = GallerySynchronizer()
         do {
-            _ = try await synchronizer.synchronize(store: store, profile: profile, read: { path, _ in
-                if path == "/v1/sync?after=0&limit=1000" {
-                    return ["events": [["sequence": Int64(1), "entity_kind": "asset", "entity_id": assetId,
-                        "operation": "upsert", "changed_at_ms": Int64(1)]],
-                        "next_sequence": Int64(1), "has_more": true] as [String: Any]
+            _ = try await synchronizer.synchronize(store: store, profile: profile, read: { path in
+                if path == "/v1/sync?after=0&limit=1000&include_assets=true" {
+                    let asset: [String: Any] = ["asset_id": assetId, "source_asset_id": "fixture",
+                        "media_kind": "photo", "source_created_at_ms": Int64(1), "favorite": false,
+                        "archived": false, "trashed_at_ms": NSNull(), "tag_names": [], "resources": []]
+                    return ["events": [Self.syncEvent(1, assetId), Self.syncEvent(2, assetId),
+                        Self.syncEvent(3, missingAssetId)], "next_sequence": Int64(3), "has_more": true,
+                        "assets": [assetId: asset, missingAssetId: NSNull()] as [String: Any]] as [String: Any]
                 }
-                if path == "/v1/assets/\(assetId)" {
-                    return ["asset_id": assetId, "source_asset_id": "fixture", "media_kind": "photo",
-                        "source_created_at_ms": Int64(1), "favorite": false, "archived": false,
-                        "trashed_at_ms": NSNull(), "tag_names": [], "resources": []] as [String: Any]
+                if path == "/v1/sync?after=3&limit=1000&include_assets=true" {
+                    return ["events": [Self.syncEvent(4, missingAssetId)], "next_sequence": Int64(4),
+                        "has_more": false, "assets": [:] as [String: Any]] as [String: Any]
                 }
-                throw CloudSyncFixtureFailure.nextPage
+                throw CloudSyncFixtureFailure.unexpectedRequest(path)
             }, onChange: { coordinator.recordGalleryChanges(true, for: identity) })
-            XCTFail("The second page should fail after the first commit")
-        } catch CloudSyncFixtureFailure.nextPage { }
+            XCTFail("A missing asset entry should reject the entire second page")
+        } catch is ClientFailure { }
         let state = try XCTUnwrap(try store.gallery(["op": "state"]) as? [String: Any])
-        XCTAssertEqual(state["sequence"] as? Int64, 1)
+        XCTAssertEqual(state["sequence"] as? Int64, 3)
         XCTAssertTrue(coordinator.galleryRefreshPending)
         // Retrying an empty later page must not erase the already committed notification.
-        let changed = try await synchronizer.synchronize(store: store, profile: profile, read: { path, _ in
-            guard path == "/v1/sync?after=1&limit=1000" else { throw CloudSyncFixtureFailure.nextPage }
-            return ["events": [], "next_sequence": Int64(1), "has_more": false] as [String: Any]
+        let changed = try await synchronizer.synchronize(store: store, profile: profile, read: { path in
+            guard path == "/v1/sync?after=3&limit=1000&include_assets=true" else {
+                throw CloudSyncFixtureFailure.unexpectedRequest(path)
+            }
+            return ["events": [], "next_sequence": Int64(3), "has_more": false,
+                "assets": [:] as [String: Any]] as [String: Any]
         }, onChange: { coordinator.recordGalleryChanges(true, for: identity) })
         XCTAssertFalse(changed)
         XCTAssertTrue(coordinator.galleryRefreshPending)
@@ -304,7 +310,12 @@ final class LocalGalleryTests: XCTestCase {
         XCTAssertEqual(coordinator.libraryError, error, "Explicit retry executes even without a pending sync signal")
     }
 
-    private enum CloudSyncFixtureFailure: Error { case nextPage }
+    private enum CloudSyncFixtureFailure: Error { case unexpectedRequest(String) }
+
+    private static func syncEvent(_ sequence: Int64, _ id: String) -> [String: Any] {
+        ["sequence": sequence, "entity_kind": "asset", "entity_id": id,
+            "operation": "upsert", "changed_at_ms": sequence]
+    }
 
     private func cloudAsset() -> RemoteAsset {
         RemoteAsset(assetId: UUID(), sourceAssetId: "gallery-refresh-fixture", mediaKind: "photo",

@@ -23,8 +23,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             using: nil
         ) { task in
             guard let processing = task as? BGProcessingTask else { return }
-            let work = Task {
-                let succeeded = await BackupCoordinator.shared.runBackup(automatic: BackupCoordinator.shared.backupPreferences.autoBackup)
+            let work = Task { @MainActor in
+                let succeeded = await BackupCoordinator.shared.runScheduledBackup()
                 processing.setTaskCompleted(success: succeeded && !Task.isCancelled)
             }
             processing.expirationHandler = { work.cancel() }

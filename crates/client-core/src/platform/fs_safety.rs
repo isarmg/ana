@@ -3,7 +3,7 @@
 #[cfg(not(target_vendor = "apple"))]
 use rustix::fs::open;
 use rustix::{
-    fs::{fstat, mkdirat, openat, statat, AtFlags, Dir, FileType, Mode, OFlags},
+    fs::{fstat, mkdirat, openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags},
     process::geteuid,
 };
 use std::{
@@ -190,6 +190,61 @@ pub(crate) fn validate_directory_path(path: &Path) -> Result<(), Error> {
 
 pub(crate) fn sync_directory(path: &Path) -> Result<(), Error> {
     open_directory(path)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn remove_staged_parts(
+    root: &Path,
+    job: &str,
+    generation: &str,
+    indices: impl IntoIterator<Item = u32>,
+) -> Result<(), Error> {
+    use rustix::io::Errno;
+
+    let root_fd = match open_directory(root) {
+        Ok(fd) => fd,
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let stat = fstat(&root_fd).map_err(io::Error::from)?;
+    if stat.st_uid != geteuid().as_raw() || stat.st_mode & 0o7777 != 0o700 {
+        return Err(Error::UnsafePermissions(root.to_path_buf()));
+    }
+    let job_fd = match openat(&root_fd, job, DIRECTORY_FLAGS, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(io::Error::from(error).into()),
+    };
+    let directory = match openat(&job_fd, generation, DIRECTORY_FLAGS, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(io::Error::from(error).into()),
+    };
+    for index in indices {
+        let name = format!("{index:08}.part");
+        let stat = match statat(&directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => continue,
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        let path = || root.join(job).join(generation).join(&name);
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(Error::UnsafeFileType(path()));
+        }
+        if stat.st_nlink != 1 {
+            return Err(Error::MultipleLinks(path()));
+        }
+        match unlinkat(&directory, name.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => (),
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+    }
+    directory.sync_all()?;
+    match unlinkat(&job_fd, generation, AtFlags::REMOVEDIR) {
+        Ok(()) => job_fd.sync_all()?,
+        Err(Errno::NOENT | Errno::NOTEMPTY | Errno::EXIST) => (),
+        Err(error) => return Err(io::Error::from(error).into()),
+    }
     Ok(())
 }
 

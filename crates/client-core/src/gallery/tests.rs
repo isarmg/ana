@@ -22,6 +22,10 @@ fn asset(id: Uuid, favorite: bool) -> Value {
 fn event(sequence: i64, id: Uuid) -> Value {
     json!({"sequence":sequence,"entity_kind":"asset","entity_id":id,"operation":"upsert","changed_at_ms":1})
 }
+fn sync_page(start: i64, end: i64, events: Vec<Value>, assets: Value) -> Value {
+    json!({"op":"apply_sync_page","expected_sequence":start,
+        "page":{"next_sequence":end,"has_more":false,"events":events,"assets":assets}})
+}
 
 #[test]
 fn cached_page_returns_saved_order_and_optional_content_hashes() {
@@ -70,7 +74,8 @@ fn snapshot_and_event_application_are_atomic_and_restartable() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("client.sqlite");
     let c = open(&path);
-    let id = Uuid::new_v4();
+    let id = Uuid::from_u128(0xab);
+    let second_id = Uuid::from_u128(0xcd);
     call(&c, json!({"op":"begin_snapshot","sequence":10})).unwrap();
     call(&c,json!({"op":"snapshot_page","cursor":null,"items":[asset(id,false)],"next_cursor":id.to_string()})).unwrap();
     drop(c);
@@ -90,8 +95,17 @@ fn snapshot_and_event_application_are_atomic_and_restartable() {
     )
     .unwrap();
     call(&c,json!({"op":"save_page","query_key":"all","cursor":null,"next_cursor":null,"items":[asset(id,false)]})).unwrap();
-    // A late malformed event rolls back even an earlier valid upsert and retains the cursor.
-    assert!(call(&c,json!({"op":"apply_events","expected_sequence":10,"next_sequence":12,"events":[{"event":event(11,id),"asset":asset(id,true)},{"event":event(12,id),"asset":asset(Uuid::new_v4(),true)}]})).is_err());
+    // A mismatched second summary rolls back the first and retains the cursor.
+    let events = vec![event(11, id), event(12, second_id)];
+    for assets in [
+        json!({(id.to_string()):asset(id,true),(second_id.to_string()):asset(id,true)}),
+        json!({(id.to_string()):asset(id,true)}),
+        json!({(id.to_string()):asset(id,true),(second_id.to_string().to_uppercase()):null}),
+        json!({(id.to_string()):asset(id,true),(second_id.to_string()):null,(Uuid::nil().to_string()):null}),
+        Value::Null,
+    ] {
+        assert!(call(&c, sync_page(10, 12, events.clone(), assets)).is_err());
+    }
     assert_eq!(call(&c, json!({"op":"state"})).unwrap()["sequence"], 10);
     assert_eq!(
         call(
@@ -101,19 +115,30 @@ fn snapshot_and_event_application_are_atomic_and_restartable() {
         .unwrap()["items"][0]["favorite"],
         false
     );
-    assert!(call(
+    assert!(call(&c, sync_page(10, 12, vec![], json!({}))).is_err());
+    let mut tag_event = event(12, second_id);
+    tag_event["entity_kind"] = json!("tag");
+    call(
         &c,
-        json!({"op":"apply_events","expected_sequence":10,"next_sequence":12,"events":[]})
+        sync_page(
+            10,
+            13,
+            vec![event(11, id), tag_event, event(13, id)],
+            json!({(id.to_string()):asset(id,true)}),
+        ),
     )
-    .is_err());
-    call(&c,json!({"op":"apply_events","expected_sequence":10,"next_sequence":11,"events":[{"event":event(11,id),"asset":asset(id,true)}]})).unwrap();
+    .unwrap();
     assert!(call(
         &c,
         json!({"op":"read_page","query_key":"all","cursor":null})
     )
     .unwrap()
     .is_null());
-    call(&c,json!({"op":"apply_events","expected_sequence":11,"next_sequence":12,"events":[{"event":event(12,id),"asset":null}]})).unwrap();
+    call(
+        &c,
+        sync_page(13, 14, vec![event(14, id)], json!({(id.to_string()):null})),
+    )
+    .unwrap();
     let mut conn = c.connection.lock().unwrap();
     assert_eq!(
         conn.query_row("SELECT COUNT(*) FROM gallery_assets", params![], |r| r
@@ -137,11 +162,7 @@ fn no_events_preserves_cached_pages_and_catalog_never_assumes_a_backup() {
         json!({"op":"save_page","query_key":"photos","cursor":null,"next_cursor":null,"items":[]}),
     )
     .unwrap();
-    call(
-        &c,
-        json!({"op":"apply_events","expected_sequence":0,"next_sequence":0,"events":[]}),
-    )
-    .unwrap();
+    call(&c, sync_page(0, 0, vec![], json!({}))).unwrap();
     assert!(call(
         &c,
         json!({"op":"read_page","query_key":"photos","cursor":null})

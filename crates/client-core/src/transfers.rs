@@ -138,11 +138,22 @@ impl Client {
             )?;
             return Ok(Value::Null);
         }
+        if let TransferCommand::Receipt {
+            job_id,
+            asset_id,
+            resource_id,
+            content_blake3,
+        } = request.command
+        {
+            self.save_receipt(&job_id, &asset_id, &resource_id, &content_blake3)?;
+            return Ok(Value::Null);
+        }
         let mut connection = self.lock_connection()?;
         let mut tx = connection.transaction()?;
         let result = match request.command {
             TransferCommand::Gallery { .. } => unreachable!(),
             TransferCommand::FailUpload { .. } => unreachable!(),
+            TransferCommand::Receipt { .. } => unreachable!(),
             TransferCommand::Binding {} => {
                 profile_binding(&mut tx)?.map_or(Value::Null, |(server, account_id, device_id)|
                     json!({"server":server,"account_id":account_id,"device_id":device_id}))
@@ -337,38 +348,6 @@ impl Client {
                 }
                 Value::Null
             }
-            TransferCommand::Receipt {
-                job_id,
-                asset_id,
-                resource_id,
-                content_blake3,
-            } => {
-                if Uuid::parse_str(&asset_id).is_err() || Uuid::parse_str(&resource_id).is_err() {
-                    return Err(ClientError::InvalidContract(
-                        "receipt IDs must be UUIDs".into(),
-                    ));
-                }
-                let prepared: String = tx.query_row(
-                    "SELECT prepared_json FROM jobs WHERE id=?1",
-                    params![job_id],
-                    |r| r.get(0),
-                )?;
-                let prepared: PreparedJob = serde_json::from_str(&prepared)?;
-                if prepared.request.content_blake3 != content_blake3 {
-                    return Err(ClientError::InvalidContract(
-                        "receipt hash does not match prepared content".into(),
-                    ));
-                }
-                tx.execute("INSERT INTO backup_receipts(job_id,asset_id,resource_id,content_blake3,confirmed_at_ms,server,account_id,device_id) VALUES (?1,?2,?3,?4,?5,(SELECT server FROM profile_binding),(SELECT account_id FROM profile_binding),(SELECT device_id FROM profile_binding))
-                    ON CONFLICT(job_id) DO UPDATE SET asset_id=excluded.asset_id,resource_id=excluded.resource_id,confirmed_at_ms=excluded.confirmed_at_ms",
-                    params![job_id,asset_id,resource_id,content_blake3,now_ms()])?;
-                // Save receipt and completion atomically. File cleanup can safely run afterwards.
-                tx.execute(
-                    "UPDATE jobs SET state='complete',error=NULL,updated_at_ms=?2 WHERE id=?1",
-                    params![job_id, now_ms()],
-                )?;
-                Value::Null
-            }
             TransferCommand::LinkResource {
                 batch_id,
                 item_id,
@@ -398,6 +377,58 @@ impl Client {
         };
         tx.commit()?;
         Ok(result)
+    }
+
+    fn save_receipt(
+        &self,
+        job_id: &str,
+        asset_id: &str,
+        resource_id: &str,
+        content_blake3: &str,
+    ) -> Result<(), ClientError> {
+        let (Ok(asset), Ok(resource)) = (Uuid::parse_str(asset_id), Uuid::parse_str(resource_id))
+        else {
+            return Err(ClientError::InvalidContract(
+                "receipt IDs must be UUIDs".into(),
+            ));
+        };
+        let mut connection = self.lock_connection()?;
+        let mut tx = connection.immediate_transaction()?;
+        let prepared = prepared_manifest(&mut tx, job_id)?
+            .ok_or_else(|| ClientError::InvalidContract("receipt has no prepared upload".into()))?;
+        if prepared.request.content_blake3 != content_blake3 {
+            return Err(ClientError::InvalidContract(
+                "receipt hash does not match prepared content".into(),
+            ));
+        }
+        let (server, account, device) = profile_binding(&mut tx)?.ok_or_else(|| {
+            ClientError::InvalidContract("receipt requires a bound backup account".into())
+        })?;
+        let now = now_ms();
+        let inserted = tx.execute(
+            "INSERT INTO backup_receipts(job_id,asset_id,resource_id,content_blake3,confirmed_at_ms,server,account_id,device_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(job_id) DO NOTHING",
+            params![job_id, asset_id, resource_id, content_blake3, now, server, account, device],
+        )?;
+        if inserted == 0 {
+            let (saved_asset, saved_resource): (String, String) = tx.query_row(
+                "SELECT asset_id,resource_id FROM backup_receipts WHERE job_id=?1 AND content_blake3=?2
+                 AND server=?3 AND account_id=?4 AND device_id=?5",
+                params![job_id, content_blake3, server, account, device],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?.ok_or_else(|| ClientError::InvalidContract("receipt conflicts with recorded upload".into()))?;
+            if Uuid::parse_str(&saved_asset).ok() != Some(asset)
+                || Uuid::parse_str(&saved_resource).ok() != Some(resource)
+            {
+                return Err(ClientError::InvalidContract(
+                    "receipt conflicts with recorded upload".into(),
+                ));
+            }
+        }
+        record_completion(&mut tx, job_id, now)?;
+        tx.commit()?;
+        prepared.cleanup_staging();
+        Ok(())
     }
 }
 

@@ -1,7 +1,7 @@
 use super::*;
-use ana_protocol::{AssetSummary, SyncEvent};
+use ana_protocol::{AssetSummary, SyncPage};
 use serde_json::{json, Value};
-use std::sync::LazyLock;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -51,10 +51,9 @@ pub enum GalleryCommand {
         items: Vec<AssetSummary>,
         next_cursor: Option<String>,
     },
-    ApplyEvents {
+    ApplySyncPage {
         expected_sequence: i64,
-        next_sequence: i64,
-        events: Vec<AppliedEvent>,
+        page: SyncPage,
     },
     SavePage {
         query_key: String,
@@ -79,18 +78,72 @@ pub struct LocalAsset {
     pub size: u64,
     pub descriptor: String,
 }
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AppliedEvent {
-    pub event: SyncEvent,
-    pub asset: Option<AssetSummary>,
-}
 fn save_assets(
     tx: &mut database::connection::Transaction<'_>,
     items: &[AssetSummary],
 ) -> Result<(), ClientError> {
     for asset in items {
         tx.execute("INSERT INTO gallery_assets(asset_id,summary) VALUES (?1,?2) ON CONFLICT(asset_id) DO UPDATE SET summary=excluded.summary",params![asset.asset_id.to_string(),serde_json::to_string(asset)?])?;
+    }
+    Ok(())
+}
+
+fn apply_sync_page(
+    tx: &mut database::connection::Transaction<'_>,
+    expected_sequence: i64,
+    page: SyncPage,
+) -> Result<(), ClientError> {
+    let (saved, complete): (i64, bool) = tx.query_row(
+        "SELECT sequence,snapshot_complete FROM gallery_state",
+        params![],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if !complete || saved != expected_sequence || page.next_sequence < saved {
+        return Err(ClientError::InvalidContract(
+            "sync sequence conflict".into(),
+        ));
+    }
+    let assets = page
+        .assets
+        .ok_or_else(|| ClientError::InvalidContract("sync page is missing assets".into()))?;
+    let mut previous = saved;
+    let mut expected_assets = BTreeSet::new();
+    for event in &page.events {
+        if event.sequence <= previous || event.sequence > page.next_sequence {
+            return Err(ClientError::InvalidContract("unordered sync events".into()));
+        }
+        previous = event.sequence;
+        if event.entity_kind == "asset" {
+            expected_assets.insert(event.entity_id.to_string());
+        }
+    }
+    if previous != page.next_sequence || (page.has_more && page.events.is_empty()) {
+        return Err(ClientError::InvalidContract(
+            "unapplied sequence cannot advance".into(),
+        ));
+    }
+    if assets.keys().ne(expected_assets.iter()) {
+        return Err(ClientError::InvalidContract(
+            "sync assets do not match event IDs".into(),
+        ));
+    }
+    for (id, summary) in assets {
+        if let Some(summary) = summary {
+            if summary.asset_id.to_string() != id {
+                return Err(ClientError::InvalidContract("event asset mismatch".into()));
+            }
+            save_assets(tx, std::slice::from_ref(&summary))?;
+        } else {
+            tx.execute("DELETE FROM gallery_assets WHERE asset_id=?1", params![id])?;
+        }
+    }
+    if page.next_sequence > saved {
+        tx.execute(
+            "UPDATE gallery_state SET sequence=?1",
+            params![page.next_sequence],
+        )?;
+        // Query membership may have changed; visible pages are refreshed from the server.
+        tx.execute("DELETE FROM gallery_pages", params![])?;
     }
     Ok(())
 }
@@ -257,24 +310,9 @@ impl Client {
                 save_assets(&mut tx,&items)?;
                 tx.execute("UPDATE gallery_state SET snapshot_cursor=?1,snapshot_complete=?2",params![next_cursor,next_cursor.is_none()])?;Value::Null
             }
-            GalleryCommand::ApplyEvents {expected_sequence,next_sequence,events}=>{
-                let (saved,complete):(i64,bool)=tx.query_row("SELECT sequence,snapshot_complete FROM gallery_state",params![],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                if !complete||saved!=expected_sequence||next_sequence<saved{return Err(ClientError::InvalidContract("sync sequence conflict".into()));}
-                let mut last=saved;
-                for change in events {
-                    let event=change.event;
-                    if event.sequence<=last||event.sequence>next_sequence{return Err(ClientError::InvalidContract("unordered sync events".into()));}last=event.sequence;
-                    if event.entity_kind=="asset" {
-                        if let Some(asset)=change.asset {
-                            if asset.asset_id!=event.entity_id{return Err(ClientError::InvalidContract("event asset mismatch".into()));}
-                            save_assets(&mut tx,&[asset])?;
-                        }else{tx.execute("DELETE FROM gallery_assets WHERE asset_id=?1",params![event.entity_id.to_string()])?;}
-                    }
-                }
-                if last!=next_sequence{return Err(ClientError::InvalidContract("unapplied sequence cannot advance".into()));}
-                tx.execute("UPDATE gallery_state SET sequence=?1",params![next_sequence])?;
-                // Query membership may have changed; visible pages are refreshed from the server.
-                if next_sequence>expected_sequence {tx.execute("DELETE FROM gallery_pages",params![])?;}Value::Null
+            GalleryCommand::ApplySyncPage {expected_sequence,page}=>{
+                apply_sync_page(&mut tx, expected_sequence, page)?;
+                Value::Null
             }
             GalleryCommand::SavePage {query_key,cursor,next_cursor,items}=>{
                 save_assets(&mut tx,&items)?;

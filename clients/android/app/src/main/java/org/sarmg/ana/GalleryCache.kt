@@ -2,7 +2,6 @@ package org.sarmg.ana
 
 import android.content.Context
 import org.json.JSONObject
-import org.json.JSONArray
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -53,7 +52,7 @@ internal object GalleryCache {
     suspend fun synchronize(context: Context, profile: String, api: BackupApi): Boolean {
         val h = TransferStore.open(context, profile).handle
         var state = (TransferStore.gallery(h, "state") as? JSONObject) ?: run {
-            val head = checkNotNull(api.get("/v1/sync/head"))
+            val head = api.get("/v1/sync/head")
             check(head.getString("snapshot_protocol") == "watermark-before-uuid-walk-v1")
             TransferStore.gallery(h, "begin_snapshot", JSONObject().put("sequence", head.getLong("sequence")))
             TransferStore.gallery(h, "state") as JSONObject
@@ -63,24 +62,19 @@ internal object GalleryCache {
             currentCoroutineContext().ensureActive()
             if (!state.getBoolean("snapshot_complete")) {
                 val cursor = state.optString("snapshot_cursor").takeIf { it.isNotEmpty() && it != "null" }
-                val page = checkNotNull(api.get("/v1/library/snapshot?limit=100" + (cursor?.let { "&cursor=$it" } ?: "")))
+                val page = api.get("/v1/library/snapshot?limit=100" + (cursor?.let { "&cursor=$it" } ?: ""))
                 TransferStore.gallery(h, "snapshot_page", JSONObject().put("cursor", cursor ?: JSONObject.NULL)
                     .put("items", page.getJSONArray("items")).put("next_cursor", page.opt("next_cursor") ?: JSONObject.NULL))
             } else {
                 val sequence = state.getLong("sequence")
                 val page = api.sync(sequence)
-                val events = page.getJSONArray("events")
-                val applied = JSONArray()
-                for (i in 0 until events.length()) {
-                    currentCoroutineContext().ensureActive()
-                    val event = events.getJSONObject(i)
-                    val asset = if (event.getString("entity_kind") == "asset") api.get("/v1/assets/${event.getString("entity_id")}", true) else null
-                    applied.put(JSONObject().put("event", event).put("asset", asset ?: JSONObject.NULL))
-                }
-                TransferStore.gallery(h, "apply_events", JSONObject().put("expected_sequence", sequence)
-                    .put("next_sequence", page.getLong("next_sequence")).put("events", applied))
-                changed = changed || events.length() > 0
-                if (!page.getBoolean("has_more")) return changed
+                val hasMore = page.get("has_more") as? Boolean ?: error("服务器返回无效的图库同步分页状态")
+                val hasEvents = page.getJSONArray("events").length() > 0
+                currentCoroutineContext().ensureActive()
+                TransferStore.gallery(h, "apply_sync_page",
+                    JSONObject().put("expected_sequence", sequence).put("page", page))
+                changed = changed || hasEvents
+                if (!hasMore) return changed
             }
             state = TransferStore.gallery(h, "state") as JSONObject
         }

@@ -41,8 +41,21 @@ struct BackupPreferences: Equatable {
     private static func storageKey(profile: String) -> String { "account-backup-settings-v1.\(profile)" }
 }
 
+enum BackupRun: Equatable {
+    case manual, foregroundAutomatic, background
+
+    var scansAutomatically: Bool { self != .manual }
+
+    func checkUploadBudget(_ processed: Int) throws {
+        if self == .background && processed >= 60 { throw CoordinatorFailure.windowComplete }
+    }
+}
+
 @MainActor
 final class BackupCoordinator: ObservableObject {
+    typealias BackupWork = @MainActor (BackupCoordinator, BackupRun) async throws -> Void
+    typealias BackgroundRequest = @MainActor (BackupPreferences?) -> Void
+
     static let shared = BackupCoordinator()
     @Published private var accounts: AccountState
     var serverURL: String { accounts.lastServer }
@@ -51,7 +64,7 @@ final class BackupCoordinator: ObservableObject {
     var profile: String { accounts.profile }
 
     @Published var status = "请配置备份账户，或选择要备份的媒体"
-    @Published var running = false
+    @Published private(set) var running = false
     @Published private(set) var backupPreferences: BackupPreferences
     @Published var albums: [PhotoAlbum] = []
     @Published var remoteAssets: [RemoteAsset] = []
@@ -87,14 +100,22 @@ final class BackupCoordinator: ObservableObject {
     private var credentialGeneration = 0
     private var activeUploadJobID: String?
     private var activeDownloadID: UUID?
+    private var pendingForegroundRun: BackupRun?
+    private let backupWork: BackupWork
+    private let replaceBackgroundRequest: BackgroundRequest
+    private var credentialIdentity: (profile: String, generation: Int) { (profile, credentialGeneration) }
 
-    init(accounts: AccountState = .load()) {
+    init(accounts: AccountState = .load(), backupWork: BackupWork? = nil,
+        replaceBackgroundRequest: BackgroundRequest? = nil) {
         self.accounts = accounts
         self.backupPreferences = BackupPreferences.load(profile: accounts.profile)
+        self.backupWork = backupWork ?? { coordinator, run in try await coordinator.executeBackup(run) }
+        self.replaceBackgroundRequest = replaceBackgroundRequest ?? Self.replaceSystemBackgroundRequest
     }
 
     private func credentialsChanged() {
         credentialGeneration += 1
+        pendingForegroundRun = nil
         galleryRefreshPending = false
         libraryGeneration += 1
         uploader?.cancel(); uploader = nil
@@ -267,7 +288,7 @@ final class BackupCoordinator: ObservableObject {
             libraryError = error.localizedDescription; status = error.localizedDescription
         } }
     }
-    var gallerySyncIdentity: (profile: String, generation: Int) { (profile, credentialGeneration) }
+    var gallerySyncIdentity: (profile: String, generation: Int) { credentialIdentity }
     func recordGalleryChanges(_ changed: Bool, for identity: (profile: String, generation: Int)) {
         guard identity == gallerySyncIdentity else { return }
         // This invalidates the account's current query, not the query active when sync began.
@@ -437,9 +458,6 @@ final class BackupCoordinator: ObservableObject {
             else { try await connection.trash(asset: asset) }
         }
     }
-    static func checkUploadBudget(_ processed: Int) throws {
-        guard processed < 60 else { throw CoordinatorFailure.windowComplete }
-    }
     static func preparePendingUploads(store: TransferStore, checkCurrent: () throws -> Void,
         drain: () async throws -> Void) async throws {
         // Re-read after each photo so additions during an upload join this same FIFO queue.
@@ -460,130 +478,170 @@ final class BackupCoordinator: ObservableObject {
             }
         }
     }
+    func runBackup(automatic: Bool = false) async {
+        pendingForegroundRun = automatic ? .foregroundAutomatic : (pendingForegroundRun ?? .manual)
+        await startPendingForegroundRun()?.value
+    }
+
     @discardableResult
-    func runBackup(automatic: Bool = false) async -> Bool {
-        guard !running else { return false }
+    private func startPendingForegroundRun() -> Task<Void, Never>? {
+        guard !running, pendingForegroundRun != nil else { return nil }
         running = true
+        return Task {
+            defer { finishBackupRun() }
+            while let run = pendingForegroundRun {
+                pendingForegroundRun = nil
+                _ = await performBackupRun(run)
+            }
+        }
+    }
+
+    func runScheduledBackup() async -> Bool {
+        // The delivered request has been consumed. Arm its successor before work can expire or overlap.
+        let eligible = scheduleBackgroundRun()
+        guard !Task.isCancelled else { return false }
+        guard eligible, !running else { return true }
+        running = true
+        defer { finishBackupRun() }
+        return await performBackupRun(.background)
+    }
+
+    private func finishBackupRun() {
+        running = false
+        startPendingForegroundRun()
+    }
+
+    private func performBackupRun(_ run: BackupRun) async -> Bool {
         uploadRate.start()
-        let identity = profile
-        let generation = credentialGeneration
+        let identity = credentialIdentity
         defer {
-            running = false
-            if profile == identity && credentialGeneration == generation {
+            if identity == credentialIdentity {
                 activeUploadJobID = nil; uploadProgress = [:]; uploadRate.reset(); refreshTransfers()
             }
         }
         do {
-            let store = try store()
-            let connection = try remoteLibrary()
+            try await backupWork(self, run)
+            try Task.checkCancellation()
+            guard identity == credentialIdentity else { return false }
+            status = ""
+            return true
+        } catch CoordinatorFailure.windowComplete {
+            // Hitting the background window is a successful checkpoint, even if the final job used it up exactly.
+            guard !Task.isCancelled, identity == credentialIdentity else { return false }
+            status = ""
+            return true
+        } catch is CancellationError {
+            if identity == credentialIdentity { status = "传输已中断，批次仍保留" }
+        } catch {
+            if identity == credentialIdentity { status = "等待处理：\(error.localizedDescription)" }
+        }
+        return false
+    }
+
+    private func executeBackup(_ run: BackupRun) async throws {
+        let identity = profile
+        let generation = credentialGeneration
+        let store = try store()
+        let connection = try remoteLibrary()
+        guard identity == profile, generation == credentialGeneration else { throw CancellationError() }
+        let upload = uploader ?? BackgroundUploader(client: store.client, serverURL: connection.serverURL, token: connection.token,
+            wifiOnly: backupPreferences.wifiOnly)
+        uploader = upload
+        var processed = 0
+        func checkCurrent() throws {
+            try Task.checkCancellation()
             guard identity == profile, generation == credentialGeneration else { throw CancellationError() }
-            let upload = uploader ?? BackgroundUploader(client: store.client, serverURL: connection.serverURL, token: connection.token,
-                wifiOnly: backupPreferences.wifiOnly)
-            uploader = upload
-            var processed = 0
-            func checkCurrent() throws {
-                try Task.checkCancellation()
-                guard identity == profile, generation == credentialGeneration else { throw CancellationError() }
-            }
-            func drain() async throws {
-                while true {
+        }
+        func drain() async throws {
+            while true {
+                try checkCurrent()
+                try run.checkUploadBudget(processed)
+                let next = try await Task.detached(priority: .utility) {
+                    try store.client.next(stagingRoot: store.staging.path)
+                }.value
+                guard let job = next else { break }
+                do {
                     try checkCurrent()
-                    try Self.checkUploadBudget(processed)
-                    let next = try await Task.detached(priority: .utility) {
-                        try store.client.next(stagingRoot: store.staging.path)
-                    }.value
-                    guard let job = next else { break }
-                    do {
-                        try checkCurrent()
-                        status = "正在上传：\(job.request.filename)"
-                        activeUploadJobID = job.jobId; uploadProgress = [:]
-                        refreshTransfers()
-                        try await upload.submit(job, transferredBytes: { [weak self] bytes in
-                            Task { @MainActor in
-                                guard let self, self.profile == identity, self.credentialGeneration == generation,
-                                    self.activeUploadJobID == job.jobId else { return }
-                                self.uploadRate.record(bytes: bytes)
-                            }
-                        }) { [weak self] progress in
-                            Task { @MainActor in
-                                guard let self, self.profile == identity, self.credentialGeneration == generation,
-                                    self.activeUploadJobID == job.jobId else { return }
-                                self.uploadProgress[job.request.sourceAssetId] = progress
-                            }
+                    status = "正在上传：\(job.request.filename)"
+                    activeUploadJobID = job.jobId; uploadProgress = [:]
+                    refreshTransfers()
+                    try await upload.submit(job, transferredBytes: { [weak self] bytes in
+                        Task { @MainActor in
+                            guard let self, self.profile == identity, self.credentialGeneration == generation,
+                                self.activeUploadJobID == job.jobId else { return }
+                            self.uploadRate.record(bytes: bytes)
+                        }
+                    }) { [weak self] progress in
+                        Task { @MainActor in
+                            guard let self, self.profile == identity, self.credentialGeneration == generation,
+                                self.activeUploadJobID == job.jobId else { return }
+                            self.uploadProgress[job.request.sourceAssetId] = progress
                         }
                     }
-                    catch {
-                        // Cancellation must also release uploading state in the cached queue.
-                        let superseded: Bool
-                        if let uploadError = error as? UploadFailure, case .superseded = uploadError {
-                            superseded = true
-                        } else { superseded = false }
-                        if superseded {
-                            try store.client.transfer(["op": "supersede", "job_id": job.jobId])
-                            processed += 1
-                            refreshTransfers()
-                            continue
-                        }
-                        let policy = UploadHTTPFailure.policy(for: error)
-                        try store.client.transfer(["op": "fail_upload", "job_id": job.jobId,
-                            "error": error.localizedDescription, "retryable": policy.retryable,
-                            "retry_after_ms": policy.retryAfterMs as Any? ?? NSNull()])
-                        if policy.retryable { throw error }
-                        // A permanent rejection stays visible; later resources can continue.
-                        activeUploadJobID = nil; uploadProgress = [:]
+                }
+                catch {
+                    // Cancellation must also release uploading state in the cached queue.
+                    let superseded: Bool
+                    if let uploadError = error as? UploadFailure, case .superseded = uploadError {
+                        superseded = true
+                    } else { superseded = false }
+                    if superseded {
+                        try store.client.transfer(["op": "supersede", "job_id": job.jobId])
                         processed += 1
                         refreshTransfers()
                         continue
                     }
-                    processed += 1
+                    let policy = UploadHTTPFailure.policy(for: error)
+                    try store.client.transfer(["op": "fail_upload", "job_id": job.jobId,
+                        "error": error.localizedDescription, "retryable": policy.retryable,
+                        "retry_after_ms": policy.retryAfterMs as Any? ?? NSNull()])
+                    if policy.retryable { throw error }
+                    // A permanent rejection stays visible; later resources can continue.
                     activeUploadJobID = nil; uploadProgress = [:]
+                    processed += 1
                     refreshTransfers()
+                    continue
                 }
-            }
-            try await drain()
-            try await Self.preparePendingUploads(store: store, checkCurrent: checkCurrent, drain: drain)
-            let preferences = backupPreferences
-            if automatic && preferences.autoBackup {
-                try checkCurrent()
-                let access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-                guard access == .authorized || access == .limited else { throw CoordinatorFailure.message("自动扫描需要重新授权访问") }
-                let selected = preferences.selectedAlbumIds
-                guard !selected.isEmpty else { throw CoordinatorFailure.message("请在设置中选择自动备份相册") }
-                guard preferences.hasMediaTypes else { throw CoordinatorFailure.message("请在设置中选择自动备份媒体类型") }
-                let scan = try await PhotoScanner().scan(store: store, selectedAlbumIds: selected,
-                    includePhotos: preferences.backupPhotos, includeVideos: preferences.backupVideos, drain: drain)
-                for (id, album) in scan.albums {
-                    try checkCurrent()
-                    try await upload.syncAlbum(id: id, name: album.name, assetIds: album.assetIds,
-                        replaceMembers: access == .authorized)
-                }
-            }
-            try await drain()
-            try checkCurrent()
-            status = ""
-            scheduleBackgroundRun()
-            return true
-        } catch CoordinatorFailure.windowComplete {
-            if identity == profile && generation == credentialGeneration {
-                status = "本轮处理完成，等待系统继续调度"
-                scheduleBackgroundRun()
-            }
-        } catch is CancellationError {
-            if identity == profile && generation == credentialGeneration { status = "传输已中断，批次仍保留" }
-        } catch {
-            if identity == profile && generation == credentialGeneration {
-                status = "等待处理：\(error.localizedDescription)"
-                if UploadHTTPFailure.policy(for: error).retryable { scheduleBackgroundRun() }
+                processed += 1
+                activeUploadJobID = nil; uploadProgress = [:]
+                refreshTransfers()
             }
         }
-        return false
+        try await drain()
+        try await Self.preparePendingUploads(store: store, checkCurrent: checkCurrent, drain: drain)
+        let preferences = backupPreferences
+        if run.scansAutomatically && preferences.autoBackup {
+            try checkCurrent()
+            let access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            guard access == .authorized || access == .limited else { throw CoordinatorFailure.message("自动扫描需要重新授权访问") }
+            let selected = preferences.selectedAlbumIds
+            guard !selected.isEmpty else { throw CoordinatorFailure.message("请在设置中选择自动备份相册") }
+            guard preferences.hasMediaTypes else { throw CoordinatorFailure.message("请在设置中选择自动备份媒体类型") }
+            let scan = try await PhotoScanner().scan(store: store, selectedAlbumIds: selected,
+                includePhotos: preferences.backupPhotos, includeVideos: preferences.backupVideos, drain: drain)
+            for (id, album) in scan.albums {
+                try checkCurrent()
+                try await upload.syncAlbum(id: id, name: album.name, assetIds: album.assetIds,
+                    replaceMembers: access == .authorized)
+            }
+        }
+        try await drain()
+        try checkCurrent()
     }
-    private func scheduleBackgroundRun() {
+
+    @discardableResult
+    private func scheduleBackgroundRun() -> Bool {
+        let preferences = backupPreferences
+        let eligible = preferences.autoBackup && isLoggedIn && !preferences.selectedAlbumIds.isEmpty && preferences.hasMediaTypes
+        replaceBackgroundRequest(eligible ? preferences : nil)
+        return eligible
+    }
+
+    private static func replaceSystemBackgroundRequest(_ preferences: BackupPreferences?) {
         let scheduler = BGTaskScheduler.shared
         let identifier = MobileContractV1.processingTask
         scheduler.cancel(taskRequestWithIdentifier: identifier)
-        let preferences = backupPreferences
-        guard preferences.autoBackup, isLoggedIn, !preferences.selectedAlbumIds.isEmpty, preferences.hasMediaTypes else { return }
+        guard let preferences else { return }
         let request = BGProcessingTaskRequest(identifier: identifier)
         request.requiresNetworkConnectivity = true
         request.requiresExternalPower = preferences.chargingOnly
@@ -610,7 +668,7 @@ enum CoordinatorFailure: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .message(let value): value
-        case .windowComplete: "本轮处理完成，等待系统继续调度"
+        case .windowComplete: "本轮后台处理已完成"
         }
     }
 }
