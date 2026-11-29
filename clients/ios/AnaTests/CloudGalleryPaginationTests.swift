@@ -156,23 +156,26 @@ final class CloudGalleryPaginationTests: XCTestCase {
     }
 
     @MainActor private func fixture(_ route: @escaping (TimelineURLProtocol) -> Void) throws
-        -> (BackupCoordinator, AccountState, () -> Void) {
-        let base = try XCTUnwrap(URL(string: "https://timeline.example.test"))
+        -> (BackupCoordinator, AccountState, @MainActor () -> Void) {
+        let host = "\(UUID().uuidString.lowercased()).timeline.example.test"
+        let base = try XCTUnwrap(URL(string: "https://\(host)"))
         let device = AccountDevice(server: base.absoluteString, username: "fixture",
             accountId: UUID(), deviceId: UUID())
         var accounts = AccountState()
         accounts.signIn(AccountSession(device: device, bearerToken: "fixture"))
         let directory = try FileManager.default.url(for: .applicationSupportDirectory,
             in: .userDomainMask, appropriateFor: nil, create: true).appendingPathComponent(accounts.profile)
-        TimelineURLProtocol.setRoute(route)
+        TimelineURLProtocol.setRoute(route, for: host)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [TimelineURLProtocol.self]
         let session = URLSession(configuration: config)
         let connection = RemoteLibrary(serverURL: base, token: "fixture", session: session)
         let coordinator = BackupCoordinator(accounts: accounts, replaceBackgroundRequest: { _ in }, library: connection)
         return (coordinator, accounts, {
-            session.invalidateAndCancel()
-            TimelineURLProtocol.setRoute(nil)
+            // Optional album/tag reads can still start after the timeline finishes.
+            // Cancel the coordinator's page, leaving those reads' session usable.
+            coordinator.applyAccountState(AccountState())
+            TimelineURLProtocol.setRoute(nil, for: host)
             try? FileManager.default.removeItem(at: directory)
         })
     }
@@ -218,13 +221,13 @@ private final class TimelineRequests {
 
 private final class TimelineURLProtocol: URLProtocol {
     private static let lock = NSLock()
-    private static var route: ((TimelineURLProtocol) -> Void)?
-    static func setRoute(_ action: ((TimelineURLProtocol) -> Void)?) {
+    private static var routes: [String: (TimelineURLProtocol) -> Void] = [:]
+    static func setRoute(_ action: ((TimelineURLProtocol) -> Void)?, for host: String) {
         lock.lock(); defer { lock.unlock() }
-        route = action
+        routes[host] = action
     }
 
-    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "timeline.example.test" }
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host?.hasSuffix(".timeline.example.test") == true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     var cursor: String? { queryValue("cursor") }
@@ -238,8 +241,9 @@ private final class TimelineURLProtocol: URLProtocol {
             sendJSON(Data("[]".utf8))
             return
         }
+        let host = request.url?.host
         Self.lock.lock()
-        let action = Self.route
+        let action = host.flatMap { Self.routes[$0] }
         Self.lock.unlock()
         if let action { action(self) }
         else { client?.urlProtocol(self, didFailWithError: URLError(.cancelled)) }
