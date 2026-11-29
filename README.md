@@ -63,4 +63,4 @@ open clients/ios/Ana.xcodeproj
 
 [详细文档](docs/README.md)
 
-客户端通过 [仓库内 XCSC 基础库](crates/client-foundation/ORIGIN.md) 使用队列、凭据和 FFI 支持。Android 应用 ID 与 iOS bundle ID 均为 `org.sarmg.ana`。
+客户端核心负责备份队列、私有存储和 SQLite。`crates/mobile-ffi` 提供 Kotlin 与 Swift 使用的原生接口。Android 应用 ID 与 iOS bundle ID 均为 `org.sarmg.ana`。 [客户端支撑模块](docs/common-support.md)

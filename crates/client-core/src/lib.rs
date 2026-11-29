@@ -1,3 +1,6 @@
+#[cfg(not(unix))]
+compile_error!("Ana client core requires a Unix target (Android or iOS for the app)");
+
 use std::{
     fs,
     path::Path,
@@ -7,21 +10,23 @@ use std::{
 
 mod database;
 mod gallery;
+mod platform;
 mod transfers;
 pub use gallery::GalleryCommand;
+pub use platform::fs_safety::Error as StagingError;
 pub use transfers::{TransferCommand, TransferRequest};
 
 use ana_crypto::prepare_file;
 pub use ana_protocol::UPLOAD_OPERATION_HEADER;
 use ana_protocol::{parse_upload_operation, CreateUploadRequest, MediaKind, StorageEncoding};
 use database::connection::{params, Connection, OptionalExtension, Transaction};
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use uuid::Uuid;
-use xcsc::fs_safety::{
+use platform::fs_safety::{
     bounded_directory_inventory, sync_directory, sync_file_and_parent, InventoryLimits,
     PrivateDirectory, RelativePath,
 };
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -44,7 +49,7 @@ pub enum ClientError {
     #[error("invalid current mobile contract: {0}")]
     InvalidContract(String),
     #[error("unsafe staging state: {0}")]
-    Staging(#[from] xcsc::fs_safety::Error),
+    Staging(#[from] StagingError),
 }
 
 impl ClientError {

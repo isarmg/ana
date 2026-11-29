@@ -13,20 +13,20 @@ crate-type = ["staticlib", "cdylib"]
 ana-core = { path = "../client-core" }
 ana-crypto = { path = "../crypto" }
 serde_json.workspace = true
-xcsc = { workspace = true, features = ["mobile-ffi"] }
 jni = { workspace = true, optional = true }
 
 [features]
-jni-host-tests = ["dep:jni", "xcsc/jni"]
+jni-host-tests = ["dep:jni"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true
-xcsc = { workspace = true, features = ["jni", "mobile-ffi"] }
 
 [dev-dependencies]
 jni.workspace = true
-xcsc = { workspace = true, features = ["jni", "mobile-ffi"] }
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+jni = { workspace = true, features = ["invocation"] }
 
 [lints]
 workspace = true

@@ -2,11 +2,6 @@ format = 1
 product_id = "ana"
 source_roots = ["crates/client-core","crates/mobile-ffi","crates/crypto","clients/android","clients/ios"]
 
-# Foundation generation and exact version of the in-repository crate.
-[foundation]
-platform_generation = 1
-version = "1.0.0"
-
 [[components]]
 id = "mobile-core"
 profile = "mobile-client"

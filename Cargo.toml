@@ -2,7 +2,6 @@
 members = [
     "crates/crypto",
     "crates/client-core",
-    "crates/client-foundation",
     "crates/mobile-ffi",
     "crates/protocol",
 ]
@@ -24,7 +23,6 @@ license = "Apache-2.0"
 [workspace.dependencies]
 anyhow = "1"
 blake3 = "1"
-xcsc = { path = "crates/client-foundation", version = "=1.0.0" }
 jni = "=0.22.4"
 libc = "0.2"
 futures-util = "0.3"

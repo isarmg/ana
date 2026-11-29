@@ -540,20 +540,7 @@ fn require_real_parent(path: &Path) -> anyhow::Result<()> {
     let parent = path
         .parent()
         .context("client SQLite path must have a parent")?;
-    #[cfg(unix)]
-    xcsc::fs_safety::validate_directory_path(parent)?;
-    #[cfg(not(unix))]
-    {
-        let mut current = PathBuf::new();
-        for component in parent.components() {
-            current.push(component);
-            let metadata = fs::symlink_metadata(&current)?;
-            ensure!(
-                metadata.is_dir() && !metadata.file_type().is_symlink(),
-                "client SQLite path must not traverse symbolic links or special files"
-            );
-        }
-    }
+    crate::platform::fs_safety::validate_directory_path(parent)?;
     Ok(())
 }
 

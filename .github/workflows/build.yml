@@ -15,8 +15,6 @@ jobs:
     name: Rust workspace
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    env:
-      CARGO_NET_OFFLINE: "true"
     permissions:
       contents: read
     steps:
@@ -27,9 +25,6 @@ jobs:
         with:
           toolchain: 1.99.0
           components: rustfmt,clippy
-      - name: Verify locked client support boundary
-        run: python scripts/check-xcsc-source.py
-      - run: python3 tools/sync_vendor.py --check
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: ./scripts/check-mobile-contract.sh
       - name: Verify independent gallery source guards
@@ -103,7 +98,7 @@ jobs:
         run: |
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
           export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-          cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked --offline
+          cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
       - run: gradle -p clients/android --build-cache -PanaCiCompilationCache=true testDebugUnitTest assembleDebug assembleDebugAndroidTest
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -116,7 +111,7 @@ jobs:
           sudo chown "$(id -un)" /dev/kvm
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
           export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-          cargo ndk --platform 30 -t x86_64 -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked --offline
+          cargo ndk --platform 30 -t x86_64 -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
       - name: Test actual JNI backup on the minimum, Android 16 and Android 17
         timeout-minutes: 48
         run: |

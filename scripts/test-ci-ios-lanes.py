@@ -301,7 +301,6 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn('python3 scripts/check-ios-test-results.py clients/ios/' + bundle,
                           simulator)
         self.assertIn('python3 scripts/test-ci-ios-lanes.py', job('rust'))
-        self.assertIn('python scripts/check-xcsc-source.py', job('rust'))
         self.assertIn('components: rustfmt,clippy', job('rust'))
         self.assertIn('cargo fmt --all -- --check', job('rust'))
         self.assertIn('cargo clippy --workspace --all-targets --all-features --locked -- -D warnings', job('rust'))

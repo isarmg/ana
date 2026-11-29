@@ -1,4 +1,4 @@
-//! Current product ABI: xcsc revision 1, length-delimited inputs and owned results.
+//! Ana mobile ABI revision 1, with length-delimited inputs and owned results.
 use ana_core::{
     Client, ClientConfig, EnqueueResource, MOBILE_APPLICATION_VERSION, MOBILE_DATABASE_FILENAME,
     MOBILE_PRODUCT, MOBILE_REVISION, MOBILE_STAGING_DIRECTORY, MOBILE_STATE_EPOCH,
@@ -9,7 +9,9 @@ use std::{
     path::{Component, Path},
     sync::{Arc, OnceLock},
 };
-use xcsc::mobile_ffi::{self as ffi, FfiError, Handle, HandleRegistry, Payload, XcscFfiResultV1};
+use support::{self as ffi, FfiError, Handle, HandleRegistry, Payload, XcscFfiResultV1};
+
+mod support;
 
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_IDENTIFIER_BYTES: usize = 4096;
@@ -89,7 +91,6 @@ pub unsafe extern "C" fn ana_transfer_v1(
     output: *mut XcscFfiResultV1,
 ) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe {
         ffi::guard(output, || {
             json_payload(transfer_impl(
@@ -157,7 +158,6 @@ pub unsafe extern "C" fn ana_open_v1(
     output: *mut XcscFfiResultV1,
 ) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe {
         ffi::guard(output, || {
             let path = ffi::checked_utf8(path, path_len, MAX_PATH_BYTES)?;
@@ -173,7 +173,6 @@ pub unsafe extern "C" fn ana_open_v1(
 #[no_mangle]
 pub unsafe extern "C" fn ana_close_v1(handle: u64, output: *mut XcscFfiResultV1) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe {
         ffi::guard(output, || {
             close_impl(handle)?;
@@ -196,7 +195,6 @@ pub unsafe extern "C" fn ana_needs_v1(
     output: *mut XcscFfiResultV1,
 ) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe {
         ffi::guard(output, || {
             let asset = ffi::checked_utf8(asset, asset_len, MAX_IDENTIFIER_BYTES)?;
@@ -223,7 +221,6 @@ pub unsafe extern "C" fn ana_verify_file_blake3_v1(
     output: *mut XcscFfiResultV1,
 ) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe {
         ffi::guard(output, || {
             let path = ffi::checked_utf8(path, path_len, MAX_PATH_BYTES)?;
@@ -245,7 +242,6 @@ pub unsafe extern "C" fn ana_enqueue_v1(
     output: *mut XcscFfiResultV1,
 ) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe {
         ffi::guard(output, || {
             json_payload(enqueue_impl(
@@ -267,7 +263,6 @@ pub unsafe extern "C" fn ana_next_v1(
     output: *mut XcscFfiResultV1,
 ) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe {
         ffi::guard(output, || {
             json_payload(next_impl(
@@ -291,7 +286,6 @@ pub unsafe extern "C" fn ana_mark_upload_v1(
     output: *mut XcscFfiResultV1,
 ) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe {
         ffi::guard(output, || {
             let job = ffi::checked_utf8(job, job_len, MAX_IDENTIFIER_BYTES)?;
@@ -314,7 +308,6 @@ pub unsafe extern "C" fn ana_mark_part_v1(
     output: *mut XcscFfiResultV1,
 ) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe {
         ffi::guard(output, || {
             let job = ffi::checked_utf8(job, job_len, MAX_IDENTIFIER_BYTES)?;
@@ -337,7 +330,6 @@ pub unsafe extern "C" fn ana_mark_complete_v1(
     output: *mut XcscFfiResultV1,
 ) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe {
         ffi::guard(output, || {
             let job = ffi::checked_utf8(job, job_len, MAX_IDENTIFIER_BYTES)?;
@@ -361,7 +353,6 @@ pub unsafe extern "C" fn ana_mark_failed_v1(
     output: *mut XcscFfiResultV1,
 ) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe {
         ffi::guard(output, || {
             if retryable > 1 {
@@ -384,7 +375,6 @@ pub unsafe extern "C" fn ana_mark_failed_v1(
 #[no_mangle]
 pub unsafe extern "C" fn ana_stats_v1(handle: u64, output: *mut XcscFfiResultV1) -> i32 {
     // SAFETY: The caller supplies valid ABI buffers as documented above.
-    // Shared xcsc validates lengths and owns panic/result handling.
     unsafe { ffi::guard(output, || json_payload(stats_impl(handle)?)) }
 }
 
