@@ -41,7 +41,7 @@ adb shell pm path org.sarmg.ana
 
 ## 从源码构建
 
-准备 Rust `1.99.0`，先在仓库根目录运行[公共检查](../development.md#rust-和公共检查)，再执行以下命令。
+准备 Rust `1.99.0`，从仓库根目录执行以下命令。Linux/macOS 开发机可先运行[公共检查](../development.md#rust-和公共检查)。
 
 准备 JDK 17、Gradle `9.5.0`、Android SDK 37、Build Tools `37.0.0`、NDK `28.2.13676358` 和 platform-tools。SDK 平台包名为 `platforms;android-37.0`，模拟器镜像使用 `system-images;android-37.0;google_apis;x86_64`。设置 `ANDROID_HOME` 后，在 Linux/macOS shell 构建 arm64 Debug 应用：
 
@@ -50,7 +50,7 @@ rustup target add aarch64-linux-android
 cargo install cargo-ndk --version 4.1.2 --locked
 export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
 export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs   build -p ana-mobile --release --locked
+cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
 gradle -p clients/android testDebugUnitTest assembleDebug
 adb install -r clients/android/app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n org.sarmg.ana/.MainActivity
@@ -70,7 +70,11 @@ cargo install cargo-ndk --version 4.1.2 --locked
 gradle -p clients/android testDebugUnitTest assembleDebug
 ```
 
-真实 JVM/JNI 检查运行 `./scripts/tests/test-mobile-ffi-jni.sh`。准备 Android 模拟器后执行 `./scripts/android/test-android-emulator.sh`，覆盖权限、图库、上传和重开等原生路径。正式 APK 仅打包 arm64，签名配置见[Android 正式签名](../android-signing.md)。
+宿主 JVM/JNI 检查：在 Linux 或 macOS 的 Bash 中运行 `bash scripts/tests/test-mobile-ffi-jni.sh`，需要 `java` 和 `javac`。
+
+权限、图库、上传和重开的原生验证由 [Android APK 构建任务](../../.github/workflows/build.yml)执行。该任务先构建 x86_64 Rust 库，再用 `bash scripts/android/test-android-emulator.sh 37` 等命令创建测试模拟器。只在专用 Linux CI 环境中运行该脚本，需要可访问的 `/dev/kvm`、空闲的 `5554` 端口及 CI 提供的 `RUNNER_TEMP` 和 `GITHUB_RUN_ID`。
+
+正式 APK 仅打包 arm64，签名配置见[Android 正式签名](../android-signing.md)。
 
 ## 平台排障
 

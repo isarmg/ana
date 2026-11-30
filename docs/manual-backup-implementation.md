@@ -75,18 +75,14 @@ C ABI 为 v1。登录取得设备令牌、账户 ID 和设备 ID。
 
 ## 自动化验证入口
 
-- Rust：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`。
-- Android：`gradle -p clients/android testDebugUnitTest assembleDebug`；系统集成验证使用 `scripts/android/test-android-emulator.sh`。
-- C/JNI：`scripts/tests/test-mobile-ffi-c.sh`、`scripts/tests/test-mobile-ffi-jni.sh`。
-- 移动契约与打包：`scripts/checks/check-mobile-contract.sh`、`scripts/checks/check-workflow-supply-chain.sh`、`python3 scripts/tests/test-package-ios-ipa.py`。
-- iOS：按[构建指南](development.md#ios)使用 Xcode 构建和运行单元/UI 测试；语法检查不能替代 Apple SDK 类型检查。
+Rust、C ABI 和移动契约的命令见[公共检查](development.md#rust-和公共检查)。宿主 JVM/JNI 和 Android 模拟器检查见 [Android 构建指南](platforms/android.md#从源码构建)；Xcode 测试和 IPA 打包检查见 [iOS 构建指南](platforms/ios.md#从源码构建)。语法检查不能替代 SDK 类型检查或原生验收。
 
 核心回归覆盖：重复选择保留分块、进程重开恢复、共享批次取消、自动引用保留、
 私有副本删除后的重试、回执哈希拒绝、多资源未完成不误报、自动排除允许手动覆盖、
 账户 ID 不匹配拒绝、事件中途失败不推进序号、快照游标重开和冲突、空事件保留分页。
 
 视频 UI 验收使用合成的 12 秒 H.264 素材，覆盖全屏尺寸、默认暂停、进度定位、播放推进、倍速切换、备份选择和后台暂停。
-iOS 通过 `scripts/seed-ios-ui.sh` 导入与 Android 相同的视频素材，再运行 `NavigationTests`；Android 用例位于 `GalleryNavigationInstrumentedTest`。
+iOS 的 `NavigationTests` 和 Android 的 `GalleryNavigationInstrumentedTest` 使用同一段视频；iOS 测试素材及权限准备见 [iOS 构建指南](platforms/ios.md#从源码构建)。
 
 本地目录回归使用 10,003 项元数据验证全量索引、日期分组、类型/相册/备份筛选、跨原分页边界的详情查询，以及增量删除后保留备份排除规则。Android/iOS UI 用例使用超过 150 个系统照片资产，检查连续滚动、回到前台后位置保留及跨屏全选的最终数量；Android 同时验证新增照片自动刷新。真实 Kotlin/Swift 选择状态测试控制延迟详情读取，检查批量完成后保留全部结果，以及取消、重新进入、单选、筛选变化和任务取消后的旧结果不会回写。
 

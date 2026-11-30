@@ -32,33 +32,36 @@ shasum -a 256 ./ana-ios-1.0.6-unsigned.ipa
 
 准备 Rust `1.99.0`，先在仓库根目录运行[公共检查](../development.md#rust-和公共检查)，再执行以下命令。
 
-在 Mac 上准备稳定版 Xcode 27.0、iOS 27.0 SDK、iOS 27.0 模拟器运行时和 XcodeGen `2.46.0`。CI 使用官方 `xcode-27` 镜像，明确选择 `/Applications/Xcode_27.app/Contents/Developer`，排除镜像中同时安装的 beta Xcode：
+在 Mac 上准备稳定版 Xcode 27.0（build `27A266a`）、iOS 27.0 SDK、iOS 27.0 模拟器运行时和 XcodeGen `2.46.0`。下列步骤生成 arm64 实机和模拟器原生库。CI 使用 `xcode-27` 镜像并明确选择 `/Applications/Xcode_27.app/Contents/Developer`，避免使用同时安装的 beta Xcode：
 
 ```sh
-./scripts/ios/verify-ios-toolchain.sh
+bash scripts/ios/verify-ios-toolchain.sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 ./scripts/build-ios-rust.sh
 (cd clients/ios && xcodegen generate)
 xcrun simctl list devices available
 ```
 
-脚本生成实机和模拟器 Rust 库、`AnaRust.xcframework`，并从仓库根目录的 `VERSION` 生成 Xcode 版本设置。从列表选择已安装 iOS 27.0 的模拟器 UUID，将占位值替换后运行：
+脚本生成 `AnaRust.xcframework`，并从仓库根目录的 `VERSION` 生成 Xcode 版本设置。从列表选择 iOS 27.0 arm64 模拟器的 UUID，将占位值替换后运行 `AnaTests`：
 
 ```sh
 simulator_udid="REPLACE_WITH_AVAILABLE_IOS27_SIMULATOR_UUID"
-xcodebuild -project clients/ios/Ana.xcodeproj -scheme Ana   -sdk iphonesimulator -destination "platform=iOS Simulator,id=$simulator_udid" test
+xcodebuild -project clients/ios/Ana.xcodeproj -scheme Ana -sdk iphonesimulator \
+  -destination "id=$simulator_udid" -only-testing:AnaTests -parallel-testing-enabled NO test
 ```
 
 模拟器使用工程配置的本地临时签名，无需 Apple Developer 证书。保留签名以验证登录与 Keychain；禁用签名可能造成凭据保存失败。
 
+图库与首次启动的 `AnaUITests` 还需要合成素材和单独的照片权限准备，完整步骤见 [iOS 模拟器构建任务](../../.github/workflows/build.yml)。
+
 专项检查：
 
 ```sh
-./scripts/tests/test-ios-system-directory.sh
+bash scripts/tests/test-ios-system-directory.sh
 python3 scripts/tests/test-package-ios-ipa.py
 ```
 
-真机安装时在 Xcode 选择自己的 Team 和设备，见[实机安装步骤](#从源码安装到设备)。工程配置来自 `clients/ios/project.yml`。
+真机安装时用 `open clients/ios/Ana.xcodeproj` 打开工程，在 Xcode 选择自己的 Team 和设备，见[实机安装步骤](#从源码安装到设备)。工程配置来自 `clients/ios/project.yml`。
 
 ## 平台排障
 

@@ -1,17 +1,19 @@
 # 构建与测试
 
-在仓库根目录执行下列命令。Rust 固定 `1.99.0`；按目标选择 [Android](platforms/android.md#从源码构建)或 [iOS](platforms/ios.md#从源码构建)工具链。三个 Rust crate 分别负责内容校验、移动业务核心与 FFI。
+在仓库根目录执行下列命令。Rust 固定 `1.99.0`；按目标选择 [Android](platforms/android.md#从源码构建)或 [iOS](platforms/ios.md#从源码构建)工具链。Rust 工作区包含协议类型（`ana-protocol`）、媒体分块与校验（`ana-crypto`）、移动业务核心（`ana-core`）和原生接口（`ana-mobile`）。
 
 ## Rust 和公共检查
+
+在 Linux 或 macOS 的 Bash 中运行，需要 Python 3 和 C 编译器。Rust 核心不支持 Windows 宿主目标；Windows 构建 Android 时按平台指南交叉编译。
 
 ```sh
 ./scripts/checks/check-mobile-contract.sh
 ./scripts/checks/check-workflow-supply-chain.sh
 cargo fmt --all -- --check
 cargo check --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
-./scripts/tests/test-mobile-ffi-c.sh
+bash scripts/tests/test-mobile-ffi-c.sh
 ```
 
 合同检查覆盖 Rust/Kotlin/Swift、生成的 C 头、状态身份与 DTO。C 测试实际加载宿主动态库；原生设备测试按后续章节执行。

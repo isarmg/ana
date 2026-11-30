@@ -32,34 +32,11 @@ adb shell am start -n org.sarmg.ana/.MainActivity
 
 ## 编译部署
 
-先克隆本仓库并进入根目录，准备 Rust `1.99.0`。
+克隆本仓库后进入仓库根目录，按目标平台的指南安装工具链并构建：
 
-Android：准备 JDK 17、Gradle `9.5.0`、Android SDK 37 / Build Tools `37.0.0`、NDK `28.2.13676358` 和 platform-tools。SDK 平台包名为 `platforms;android-37.0`。设置 `ANDROID_HOME` 后在 Linux/macOS shell 执行：
-
-```sh
-rustup target add aarch64-linux-android
-cargo install cargo-ndk --version 4.1.2 --locked
-export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
-export ANDROID_NDK_HOME="$ANDROID_NDK_ROOT"
-cargo ndk --platform 30 -t arm64-v8a -o clients/android/app/src/main/jniLibs build -p ana-mobile --release --locked
-gradle -p clients/android testDebugUnitTest assembleDebug
-adb install -r clients/android/app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n org.sarmg.ana/.MainActivity
-```
-
-这是开发用 Debug APK；正式包需要配置自己的发行签名并完成平台验收。
-
-iOS：在装有稳定版 Xcode 27.0、iOS 27.0 SDK 和 XcodeGen `2.46.0` 的 Mac 上执行：
-
-```sh
-./scripts/ios/verify-ios-toolchain.sh
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-./scripts/build-ios-rust.sh
-(cd clients/ios && xcodegen generate)
-open clients/ios/Ana.xcodeproj
-```
-
-在 Xcode 选择 `Ana` scheme、自己的签名团队和已连接设备，运行安装。模拟器调试需安装 iOS 27.0 运行时；登录测试保留本地签名，避免 Keychain 无法保存凭据。
+- [Android：构建 Debug APK](docs/platforms/android.md#从源码构建)（Linux、macOS 或 Windows）
+- [iOS：生成 Xcode 工程并运行测试](docs/platforms/ios.md#从源码构建)（macOS）
+- [公共检查与发布验证](docs/development.md)
 
 [详细文档](docs/README.md)
 
