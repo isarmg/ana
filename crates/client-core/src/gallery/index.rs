@@ -20,13 +20,13 @@ const MAX_SINGLE_ROW_BYTES: usize = 16 * 1024 * 1024 - 192;
 const MAX_REVISION_BYTES: usize = 128;
 
 fn row(row: &Row) -> Result<Value, sqlx::Error> {
-    Ok(json!({
-        "source_id": row.get::<_, String>(0)?,
-        "name": row.get::<_, String>(1)?,
-        "media_kind": row.get::<_, String>(2)?,
-        "created_ms": row.get::<_, i64>(3)?,
-        "modified_ms": row.get::<_, i64>(4)?,
-    }))
+    let mut fields = Map::new();
+    fields.insert("source_id".into(), Value::String(row.get(0)?));
+    fields.insert("name".into(), Value::String(row.get(1)?));
+    fields.insert("media_kind".into(), Value::String(row.get(2)?));
+    fields.insert("created_ms".into(), Value::from(row.get::<_, i64>(3)?));
+    fields.insert("modified_ms".into(), Value::from(row.get::<_, i64>(4)?));
+    Ok(Value::Object(fields))
 }
 
 pub(super) struct Queries {
