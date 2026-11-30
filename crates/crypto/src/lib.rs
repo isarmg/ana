@@ -73,19 +73,27 @@ pub fn prepare_file(
     if part_size == 0 || part_size > MAX_PART_BYTES {
         return Err(ContentError::InvalidPartSize);
     }
-    let mut reader = File::open(source)?;
-    if reader.metadata()?.len().div_ceil(part_size as u64).max(1) > MAX_CONTENT_PARTS as u64 {
+    let reader = File::open(source)?;
+    let source_size = reader.metadata()?.len();
+    prepare_reader(reader, source_size, output_dir, part_size)
+}
+
+fn prepare_reader(
+    mut reader: impl Read,
+    source_size: u64,
+    output_dir: &Path,
+    part_size: usize,
+) -> Result<PreparedContent, ContentError> {
+    if source_size.div_ceil(part_size as u64).max(1) > MAX_CONTENT_PARTS as u64 {
         return Err(ContentError::TooManyParts);
     }
+    // Leave space to observe EOF without growing the buffer for a small file.
+    let initial_len = source_size.saturating_add(1).min(part_size as u64) as usize;
     fs::create_dir_all(output_dir)?;
     let mut content_hasher = blake3::Hasher::new();
     let mut content_size = 0_u64;
     let mut parts = Vec::new();
     let mut buffer = Vec::new();
-    buffer
-        .try_reserve_exact(part_size)
-        .map_err(|_| io::Error::other("part allocation refused"))?;
-    buffer.resize(part_size, 0_u8);
 
     for index in 0.. {
         if parts.len() == MAX_CONTENT_PARTS {
@@ -97,6 +105,18 @@ pub fn prepare_file(
         }
         let mut filled = 0_usize;
         while filled < part_size {
+            if filled == buffer.len() {
+                // Metadata is only a sizing hint; observed bytes define part boundaries.
+                let len = if buffer.is_empty() {
+                    initial_len
+                } else {
+                    part_size
+                };
+                buffer
+                    .try_reserve_exact(len - buffer.len())
+                    .map_err(|_| io::Error::other("part allocation refused"))?;
+                buffer.resize(len, 0_u8);
+            }
             let read = reader.read(&mut buffer[filled..])?;
             if read == 0 {
                 break;
@@ -211,6 +231,34 @@ mod tests {
         let _ = fs::remove_file(source);
         let _ = fs::remove_file(downloaded);
         let _ = fs::remove_dir_all(parts_dir);
+    }
+
+    #[test]
+    fn inexact_source_size_preserves_part_boundaries() {
+        let root = temporary("prepare-inexact-size");
+        let bytes = b"first!!!second!!end";
+        let part_size = 8;
+        for hint in [0, 3, 64] {
+            let prepared = prepare_reader(
+                io::Cursor::new(bytes),
+                hint,
+                &root.join(hint.to_string()),
+                part_size,
+            )
+            .unwrap();
+            assert_eq!(prepared.content_size, bytes.len() as u64);
+            assert_eq!(
+                prepared.content_blake3,
+                blake3::hash(bytes).to_hex().as_str()
+            );
+            assert_eq!(prepared.parts.len(), 3);
+            for (part, expected) in prepared.parts.iter().zip(bytes.chunks(part_size)) {
+                assert_eq!(part.spec.size, expected.len() as u64);
+                assert_eq!(part.spec.blake3, blake3::hash(expected).to_hex().as_str());
+                assert_eq!(fs::read(&part.path).unwrap(), expected);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
