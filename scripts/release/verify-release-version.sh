@@ -38,7 +38,7 @@ if ! [[ "$release_version" == "$distribution_version" && "$release_version" == "
 fi
 
 # Check the state identity and native ABI independently of the software version.
-if ! [[ "$state_version" == "1.0.0" && "$abi_revision" == "2" ]]; then
+if ! [[ "$state_version" == "1.0.0" && "$abi_revision" == "3" ]]; then
   echo "The exact current mobile state/ABI contract changed; review and publish its new current identity explicitly. Nonmatching data must be preserved and rejected." >&2
   exit 1
 fi

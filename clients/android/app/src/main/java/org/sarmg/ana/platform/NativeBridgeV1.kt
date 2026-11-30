@@ -28,8 +28,7 @@ object NativeBridgeV1 {
     external fun transfer(handle: Long, input: String): String
     external fun enqueue(handle: Long, inputJson: String): String
     external fun next(handle: Long, stagingRoot: String): String
-    external fun markUpload(handle: Long, jobId: String, uploadId: String): String
     external fun stats(handle: Long): String
 
-    private const val EXPECTED_ABI_REVISION = 2
+    private const val EXPECTED_ABI_REVISION = 3
 }

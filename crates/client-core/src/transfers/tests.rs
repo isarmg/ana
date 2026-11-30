@@ -40,6 +40,9 @@ fn accept_receipt(client: &Client, job: &PreparedJob) {
             "content_blake3":job.request.content_blake3})))
         .unwrap();
 }
+fn mark_uploading(client: &Client, id: &str) -> Result<Value, ClientError> {
+    client.transfer(request(json!({"op":"mark_uploading","job_id":id})))
+}
 fn fail_upload(client: &Client, id: &str, error: &str, retryable: bool) {
     client
         .transfer(request(json!({"op":"fail_upload","job_id":id,
@@ -687,7 +690,7 @@ fn clearing_incomplete_batch_is_rejected_without_removing_any_work() {
     assert!(clear().is_err());
     let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
     let prepared = client.next_prepared(&staging).unwrap().unwrap();
-    client.mark_upload(&job, "upload-1").unwrap();
+    mark_uploading(&client, &job).unwrap();
     assert!(clear().is_err());
     fail_upload(&client, &job, "network failure", true);
     assert!(clear().is_err());
@@ -715,7 +718,7 @@ fn clearing_incomplete_batch_is_rejected_without_removing_any_work() {
     assert_eq!(snapshot["batches"].as_array().unwrap().len(), 1);
 }
 #[test]
-fn repeat_selection_preserves_upload_and_parts_across_restart() {
+fn repeat_selection_preserves_upload_and_parts_without_a_stored_upload_id() {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("client.sqlite");
     let source = root.path().join("photo.jpg");
@@ -726,7 +729,7 @@ fn repeat_selection_preserves_upload_and_parts_across_restart() {
     let input = resource(&source, Some(&first));
     let id = client.enqueue(input.clone()).unwrap();
     let prepared = client.next_prepared(&staging).unwrap().unwrap();
-    client.mark_upload(&id, "upload-1").unwrap();
+    assert_eq!(mark_uploading(&client, &id).unwrap(), Value::Null);
     assert!(!client.needs_resource("asset", "original", 1).unwrap());
     assert_eq!(client.enqueue(input).unwrap(), id);
     let second = batch(&client);
@@ -735,16 +738,17 @@ fn repeat_selection_preserves_upload_and_parts_across_restart() {
         id
     );
     let mut c = client.connection.lock().unwrap();
-    let row: (String, String) = c
+    let row: (String, Option<String>) = c
         .query_row("SELECT state,upload_id FROM jobs WHERE id=?1", [&id], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .unwrap();
-    assert_eq!(row, ("uploading".into(), "upload-1".into()));
+    assert_eq!(row, ("uploading".into(), None));
     drop(c);
     drop(client);
     let client = Client::open(&db, config()).unwrap();
     let recovered = client.next_prepared(&staging).unwrap().unwrap();
+    assert_eq!(recovered.job_id, prepared.job_id);
     assert_eq!(recovered.generation_id, prepared.generation_id);
     assert_eq!(recovered.request, prepared.request);
     let recovered_bytes: Vec<_> = recovered
@@ -1330,7 +1334,7 @@ fn completed_receipt_retries_cleanup_without_replacing_saved_identity() {
     conflicting["resource_id"] = json!(Uuid::new_v4());
     assert!(client.transfer(request(conflicting)).is_err());
     client.transfer(request(receipt.clone())).unwrap();
-    client.mark_upload(&id, "late-upload").unwrap();
+    assert_eq!(mark_uploading(&client, &id).unwrap(), Value::Null);
     drop(client);
 
     fs::remove_file(&generation).unwrap();
@@ -1361,8 +1365,16 @@ fn transfer_contract_rejects_unknown_fields_and_unsupported_identity() {
         "op":"presentation_snapshot_if_changed","unknown":true
     }))
     .is_err());
+    assert!(serde_json::from_value::<TransferCommand>(json!({
+        "op":"mark_uploading","job_id":Uuid::new_v4(),"upload_id":"unexpected"
+    }))
+    .is_err());
     let root = tempfile::tempdir().unwrap();
     let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    assert!(matches!(
+        mark_uploading(&client, &Uuid::new_v4().to_string()),
+        Err(ClientError::NotFound)
+    ));
     let mut unsupported = request(json!({"op":"presentation_snapshot_if_changed"}));
     unsupported.state_epoch = "fixture-state-epoch".into();
     assert!(client.transfer(unsupported).is_err());
@@ -1468,9 +1480,7 @@ fn audit_interrupted_upload_requires_failure_transition_on_same_client() {
         .unwrap();
     let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
     let prepared = client.next_prepared(&staging).unwrap().unwrap();
-    client
-        .mark_upload(&id, &Uuid::new_v4().to_string())
-        .unwrap();
+    mark_uploading(&client, &id).unwrap();
     // An interrupted owner that skips fail_upload leaves this retained Client stuck.
     assert!(client.next_prepared(&staging).unwrap().is_none());
     client
@@ -1761,9 +1771,7 @@ fn newer_version_completion_preserves_original_generation_for_delayed_retry() {
     let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
     let old = client.enqueue(resource(&source, None)).unwrap();
     let old_prepared = client.next_prepared(&staging).unwrap().unwrap();
-    client
-        .mark_upload(&old, &old_prepared.generation_id)
-        .unwrap();
+    mark_uploading(&client, &old).unwrap();
     fail_upload(&client, &old, "completion response lost", true);
     fs::write(&source, b"newbytes").unwrap();
     let mut input = resource(&source, None);

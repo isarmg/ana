@@ -44,6 +44,16 @@ fn current_resource() -> EnqueueResource {
     }
 }
 
+fn mark_uploading(client: &Client, id: &str) -> Result<serde_json::Value, ClientError> {
+    client.transfer(TransferRequest {
+        product: MOBILE_PRODUCT.to_owned(),
+        application_version: MOBILE_APPLICATION_VERSION.to_owned(),
+        revision: MOBILE_REVISION,
+        state_epoch: MOBILE_STATE_EPOCH.to_owned(),
+        command: TransferCommand::MarkUploading { job_id: id.into() },
+    })
+}
+
 #[test]
 fn interrupted_database_operation_requires_reopen_without_further_writes() {
     let root = tempfile::tempdir().unwrap();
@@ -64,7 +74,7 @@ fn interrupted_database_operation_requires_reopen_without_further_writes() {
         Err(ClientError::StateLockPoisoned)
     ));
     assert!(matches!(
-        client.mark_upload(&id, "uncommitted-upload"),
+        mark_uploading(&client, &id),
         Err(ClientError::StateLockPoisoned)
     ));
     assert!(matches!(
@@ -74,14 +84,12 @@ fn interrupted_database_operation_requires_reopen_without_further_writes() {
     drop(client);
     let reopened = Client::open(&path, current_config(16)).unwrap();
     let mut connection = reopened.lock_connection().unwrap();
-    let persisted: (String, Option<String>) = connection
-        .query_row(
-            "SELECT state,upload_id FROM jobs WHERE id=?1",
-            [&id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+    let state: String = connection
+        .query_row("SELECT state FROM jobs WHERE id=?1", [&id], |row| {
+            row.get(0)
+        })
         .unwrap();
-    assert_eq!(persisted, ("discovered".into(), None));
+    assert_eq!(state, "discovered");
 }
 
 #[test]
@@ -175,7 +183,7 @@ fn changed_source_keeps_inflight_generation_and_creates_an_independent_job() {
             .generation_id,
         first.generation_id
     );
-    client.mark_upload(&first.job_id, "upload-one").unwrap();
+    mark_uploading(&client, &first.job_id).unwrap();
     let second = client.next_prepared(&staging).unwrap().unwrap();
     let second_directory = Path::new(&second.local_parts[0].path).parent().unwrap();
 
@@ -541,9 +549,7 @@ fn current_crash_recovery_does_not_use_persisted_json_heuristics() {
         .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
         .unwrap()
         .unwrap();
-    client
-        .mark_upload(&job_id, &Uuid::new_v4().to_string())
-        .unwrap();
+    mark_uploading(&client, &job_id).unwrap();
     drop(client);
 
     let client = Client::open(&database_path, current_config(16)).unwrap();

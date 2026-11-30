@@ -39,7 +39,10 @@ int main(int argc, char **argv) {
     release(&out);
     assert(ana_next_v1(0, raw, sizeof(raw), &out) == XCSC_FFI_INVALID_ARGUMENT);
     release(&out);
-    assert(ana_mark_upload_v1(0, raw, 1, raw, 1, &out) == XCSC_FFI_INVALID_HANDLE);
+    const char uploading[] = "{\"op\":\"mark_uploading\",\"job_id\":\"job\"}";
+    assert(run_transfer(0, uploading, &out) == XCSC_FFI_INVALID_HANDLE);
+    release(&out);
+    assert(run_transfer(0, "{\"op\":\"mark_uploading\"}", &out) == XCSC_FFI_INVALID_ARGUMENT);
     release(&out);
     const char receipt[] = "{\"op\":\"receipt\",\"job_id\":\"job\","
         "\"asset_id\":\"00000000-0000-4000-8000-000000000001\","
@@ -72,6 +75,8 @@ int main(int argc, char **argv) {
     assert(open_status == XCSC_FFI_OK);
     uint64_t first = out.value;
     assert(first != 0);
+    release(&out);
+    assert(run_transfer(first, uploading, &out) == XCSC_FFI_INTERNAL_ERROR);
     release(&out);
     assert(ana_needs_v1(first, raw, 1, raw, 1, 1, &out) == XCSC_FFI_OK && out.value == 1);
     release(&out);

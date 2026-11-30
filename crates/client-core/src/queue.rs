@@ -127,7 +127,7 @@ impl Client {
             tx.execute(
                 "UPDATE jobs SET file_path=?2,filename=?3,mime_type=?4,
                     source_created_at_ms=?5,metadata_json=?6,
-                    remove_source_after_prepare=?7,prepared_json=NULL,upload_id=NULL,
+                    remove_source_after_prepare=?7,prepared_json=NULL,
                     state='discovered',retry_count=0,next_retry_ms=0,retry_blocked=0,error=NULL,updated_at_ms=?8
                     WHERE id=?1",
                 params![
@@ -229,7 +229,7 @@ impl Client {
                 return Ok(Some(prepared));
             }
             connection.execute(
-                "UPDATE jobs SET state='failed',upload_id=NULL,
+                "UPDATE jobs SET state='failed',
                     error='prepared parts unavailable',updated_at_ms=?3
                  WHERE id=?1 AND prepared_json=?2 AND state IN ('ready','retry_wait')",
                 params![job_id, json, now_ms()],
@@ -316,25 +316,6 @@ impl Client {
                 Err(error)
             }
         }
-    }
-
-    pub fn mark_upload(&self, job_id: &str, upload_id: &str) -> Result<(), ClientError> {
-        let mut connection = self.lock_connection()?;
-        let changed = connection.execute(
-            "UPDATE jobs SET state='uploading',upload_id=?2,updated_at_ms=?3
-             WHERE id=?1 AND state!='complete'",
-            params![job_id, upload_id, now_ms()],
-        )?;
-        if changed == 0
-            && !connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1)",
-                params![job_id],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
-            return Err(ClientError::NotFound);
-        }
-        Ok(())
     }
 
     pub(super) fn record_job_failure(

@@ -118,8 +118,6 @@ private struct Envelope<T: Decodable>: Decodable {
     let error: String?
 }
 
-private struct EmptyValue: Decodable {}
-
 private struct IgnoredValue: Decodable {
     init(from _: Decoder) throws {}
 }
@@ -218,14 +216,6 @@ final class RustClient: @unchecked Sendable {
                                                  revision: job.revision, stateEpoch: job.stateEpoch)
         }
         return job
-    }
-
-    func markUpload(job: String, upload: String) throws {
-        let _: EmptyValue? = try call { output in
-            withUTF8(job) { jobPointer, jobLength in
-                withUTF8(upload) { ana_mark_upload_v1(handle, jobPointer, jobLength, $0, $1, output) }
-            }
-        }
     }
 
     private func call<T: Decodable>(_ operation: (UnsafeMutablePointer<XcscFfiResultV1>) -> Int32) throws -> T? {

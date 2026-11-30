@@ -116,23 +116,28 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
         }
         guard created.disposition == "upload" else { throw UploadFailure.invalidResponse }
         guard let uploadId = created.uploadId else { throw UploadFailure.invalidResponse }
-        try client.markUpload(job: job.jobId, upload: uploadId)
-        let localParts = Dictionary(uniqueKeysWithValues: job.localParts.map { ($0.index, $0.path) })
+        try client.transfer(["op": "mark_uploading", "job_id": job.jobId])
         if created.missingParts.isEmpty {
             try await finish(job: job, uploadId: uploadId)
             progress(1)
             return
         }
+        let parts = job.request.parts
         let missing = Set(created.missingParts)
-        var confirmedBytes = job.request.parts.filter { !missing.contains($0.index) }.reduce(0.0) { $0 + Double($1.size) }
+        var confirmedBytes = parts.reduce(0.0) { bytes, part in
+            missing.contains(part.index) ? bytes : bytes + Double(part.size)
+        }
         let total = max(1, Double(job.request.contentSize))
         progress(min(0.99, confirmedBytes / total))
         for index in created.missingParts {
-            guard let path = localParts[index] else { throw UploadFailure.missingPart(index) }
+            guard let position = Int(exactly: index), parts.indices.contains(position),
+                job.localParts.indices.contains(position), parts[position].index == index,
+                job.localParts[position].index == index else { throw UploadFailure.missingPart(index) }
             try ensureActive(jobId: job.jobId)
             var partRequest = authorized(path: "/v1/uploads/\(uploadId)/parts/\(index)", method: "PUT")
             partRequest.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             let baseline = confirmedBytes
+            let path = job.localParts[position].path
             var lastSent: Int64 = 0
             try await uploadPart(partRequest, file: URL(fileURLWithPath: path)) { sent in
                 let current = max(0, sent)
@@ -142,7 +147,7 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
                 progress(min(0.99, (baseline + Double(current)) / total))
             }
             try ensureActive(jobId: job.jobId)
-            confirmedBytes += Double(job.request.parts.first(where: { $0.index == index })?.size ?? 0)
+            confirmedBytes += Double(parts[position].size)
         }
         try await finish(job: job, uploadId: uploadId)
         progress(1)

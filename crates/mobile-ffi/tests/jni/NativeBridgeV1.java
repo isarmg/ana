@@ -14,7 +14,6 @@ public final class NativeBridgeV1 {
     private static native String transfer(long handle, String input);
     private static native String enqueue(long handle, String input);
     private static native String next(long handle, String staging);
-    private static native String markUpload(long handle, String job, String upload);
     private static native String stats(long handle);
 
     private static void expect(Class<? extends Throwable> type, Runnable operation) {
@@ -29,7 +28,7 @@ public final class NativeBridgeV1 {
     }
 
     public static void main(String[] args) throws Exception {
-        if (abiRevision() != 2) throw new AssertionError("native ABI mismatch");
+        if (abiRevision() != 3) throw new AssertionError("native ABI mismatch");
         try {
             panicProbe();
             throw new AssertionError("Rust panic returned a success value");
@@ -43,7 +42,6 @@ public final class NativeBridgeV1 {
         expect(IllegalArgumentException.class, () -> needs(0, null, "resource", 1));
         expect(IllegalArgumentException.class, () -> needs(0, "\uD800", "resource", 1));
         expect(IllegalArgumentException.class, () -> needs(0, "x".repeat(4097), "resource", 1));
-        expect(IllegalStateException.class, () -> markUpload(0, "job", "upload"));
         expect(IllegalArgumentException.class, () -> enqueue(0, "private-secret"));
         expect(IllegalArgumentException.class, () -> next(0, "private-secret"));
         Path absent = Path.of(args[0], "absent", "client-v1.sqlite");
@@ -55,6 +53,9 @@ public final class NativeBridgeV1 {
         if (first == 0 || !needs(first, "中文😀", "resource", 1)) throw new AssertionError("valid Unicode query failed");
         if (!stats(first).contains("\"ok\":true")) throw new AssertionError("invalid success envelope");
         String command = config.substring(0, config.lastIndexOf(",\"part_size\"")) + ",\"command\":{\"op\":\"";
+        String uploading = command + "mark_uploading\",\"job_id\":\"job\"}}";
+        expect(IllegalStateException.class, () -> transfer(0, uploading));
+        expect(IllegalArgumentException.class, () -> transfer(0, command + "mark_uploading\"}}"));
         String receipt = command + "receipt\",\"job_id\":\"job\","
             + "\"asset_id\":\"00000000-0000-4000-8000-000000000001\","
             + "\"resource_id\":\"00000000-0000-4000-8000-000000000002\","

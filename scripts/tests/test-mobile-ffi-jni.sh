@@ -12,7 +12,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
 else
   symbols="$(nm -D --defined-only "$target_dir/debug/libana_mobile.so")"
 fi
-if grep -E '[[:space:]]_?Java_org_sarmg_ana_NativeBridgeV1_mark(Part|Complete|Failed)$' <<< "$symbols"; then
+if grep -E '[[:space:]]_?Java_org_sarmg_ana_NativeBridgeV1_mark(Upload|Part|Complete|Failed)$' <<< "$symbols"; then
   echo "removed JNI symbols remain" >&2
   exit 1
 fi

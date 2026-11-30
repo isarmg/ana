@@ -124,23 +124,6 @@ pub extern "system" fn Java_org_sarmg_ana_NativeBridgeV1_next(
     })
 }
 #[no_mangle]
-pub extern "system" fn Java_org_sarmg_ana_NativeBridgeV1_markUpload(
-    mut env: EnvUnowned,
-    _class: JClass,
-    handle: jlong,
-    job: JString,
-    upload: JString,
-) -> jstring {
-    guard(&mut env, std::ptr::null_mut(), |env| {
-        let job = read_string(env, job, MAX_IDENTIFIER_BYTES)?;
-        let upload = read_string(env, upload, MAX_IDENTIFIER_BYTES)?;
-        with_client(handle as u64, |a| {
-            a.mark_upload(&job, &upload).map_err(internal)
-        })?;
-        new_string(env, envelope(Value::Null)?)
-    })
-}
-#[no_mangle]
 pub extern "system" fn Java_org_sarmg_ana_NativeBridgeV1_stats(
     mut env: EnvUnowned,
     _class: JClass,

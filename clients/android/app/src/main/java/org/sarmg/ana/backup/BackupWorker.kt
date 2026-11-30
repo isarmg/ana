@@ -178,7 +178,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
             }
             check(disposition == "upload") { "服务器返回无效的上传状态" }
             val uploadId = create.getString("upload_id")
-            MobileContractV1.requireEnvelope(NativeBridgeV1.markUpload(handle, jobId, uploadId))
+            TransferStore.command(handle, "mark_uploading", JSONObject().put("job_id", jobId))
             val files = mutableMapOf<Int, File>()
             val localParts = job.getJSONArray("local_parts")
             for (position in 0 until localParts.length()) {

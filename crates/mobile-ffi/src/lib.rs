@@ -1,4 +1,4 @@
-//! Ana mobile ABI revision 2, with length-delimited inputs and owned results.
+//! Ana mobile ABI revision 3, with length-delimited inputs and owned results.
 use ana_core::{
     Client, ClientConfig, EnqueueResource, MOBILE_APPLICATION_VERSION, MOBILE_DATABASE_FILENAME,
     MOBILE_PRODUCT, MOBILE_REVISION, MOBILE_STAGING_DIRECTORY, MOBILE_STATE_EPOCH,
@@ -15,8 +15,8 @@ mod c_api;
 mod support;
 
 pub use c_api::{
-    ana_close_v1, ana_enqueue_v1, ana_ffi_abi_revision, ana_mark_upload_v1, ana_needs_v1,
-    ana_next_v1, ana_open_v1, ana_stats_v1, ana_transfer_v1, ana_verify_file_blake3_v1,
+    ana_close_v1, ana_enqueue_v1, ana_ffi_abi_revision, ana_needs_v1, ana_next_v1, ana_open_v1,
+    ana_stats_v1, ana_transfer_v1, ana_verify_file_blake3_v1,
 };
 
 const MAX_PATH_BYTES: usize = 4096;

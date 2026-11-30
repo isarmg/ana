@@ -27,6 +27,24 @@ fn profile_binding(tx: &mut Transaction<'_>) -> Result<Option<ProfileBinding>, s
     .optional()
 }
 
+fn update_incomplete_job(
+    tx: &mut Transaction<'_>,
+    sql: &'static str,
+    job_id: &str,
+) -> Result<Value, ClientError> {
+    let changed = tx.execute(sql, params![job_id, now_ms()])?;
+    if changed == 0
+        && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1)",
+            params![job_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(ClientError::NotFound);
+    }
+    Ok(Value::Null)
+}
+
 fn is_server_origin(server: &str) -> bool {
     let Some((scheme, authority)) = server.split_once("://") else {
         return false;
@@ -89,6 +107,9 @@ pub enum TransferCommand {
     },
     ClearCompletedBatch {
         batch_id: String,
+    },
+    MarkUploading {
+        job_id: String,
     },
     FailUpload {
         job_id: String,
@@ -301,23 +322,17 @@ impl Client {
                 tx.execute("DELETE FROM backup_batches WHERE id=?1", params![batch_id])?;
                 Value::Null
             }
-            TransferCommand::Supersede { job_id } => {
-                let changed = tx.execute(
-                    "UPDATE jobs SET state='failed',error='upload_superseded',
+            TransferCommand::MarkUploading { job_id } => update_incomplete_job(
+                &mut tx,
+                "UPDATE jobs SET state='uploading',updated_at_ms=?2 WHERE id=?1 AND state!='complete'",
+                &job_id,
+            )?,
+            TransferCommand::Supersede { job_id } => update_incomplete_job(
+                &mut tx,
+                "UPDATE jobs SET state='failed',error='upload_superseded',
                     next_retry_ms=0,updated_at_ms=?2 WHERE id=?1 AND state!='complete'",
-                    params![job_id, now_ms()],
-                )?;
-                if changed == 0
-                    && !tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1)",
-                        params![job_id],
-                        |row| row.get::<_, bool>(0),
-                    )?
-                {
-                    return Err(ClientError::NotFound);
-                }
-                Value::Null
-            }
+                &job_id,
+            )?,
             TransferCommand::LinkResource {
                 batch_id,
                 item_id,
