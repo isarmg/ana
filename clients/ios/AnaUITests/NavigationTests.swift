@@ -82,13 +82,13 @@ final class NavigationTests: XCTestCase {
         play.tap()
         let paused = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "播放"), object: play)
         XCTAssertEqual(XCTWaiter.wait(for: [paused], timeout: 5), .completed)
-        // Read advancement while paused, after the controls have been revealed.
-        // The progress control intentionally disappears during automatic hiding.
-        // XCTest's polling can skip a particular second. Require
-        // actual advancement instead of catching one transient timestamp.
+        // Read advancement while paused using one accessibility query per poll.
+        // Separate existence and value queries can exhaust the simulator's wait.
+        let nonzeroTime = "00:(0[1-9]|[1-5][0-9])"
         let advanced = XCTNSPredicateExpectation(predicate: NSPredicate(
-            format: "exists == true AND NOT (value BEGINSWITH %@)", "00:00"), object: progress)
-        XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 5), .completed)
+            format: "value MATCHES %@", "\(nonzeroTime) / \(nonzeroTime)"), object: progress)
+        XCTAssertEqual(XCTWaiter.wait(for: [advanced], timeout: 10), .completed,
+            "Expected nonzero video progress after pausing")
         app.buttons["video.backup"].tap()
         XCTAssertEqual(app.buttons["video.backup"].label, "取消选择备份")
         play.tap()

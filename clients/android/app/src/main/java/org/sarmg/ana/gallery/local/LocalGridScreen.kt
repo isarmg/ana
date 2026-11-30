@@ -168,16 +168,24 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                     notice = "图库正在更新，请稍后刷新"
                     return true
                 }
-                // Render the committed directory while the system catalog is being reconciled.
+                // Keep the current directory during a scan when this authorized query is already visible.
+                val deferDirectory = scan && fullAccess && loadedQuery == query && displayedAccess == access
                 if (fullAccess) {
-                    if (!readDirectory()) return@launch
+                    if (!deferDirectory && !readDirectory()) return@launch
                 } else {
                     directory = LocalGalleryDirectory(); details.clear(); LocalThumbnailCache.invalidate()
                     entryGeneration++
                 }
                 if (changingFilter) gridState.requestScrollToItem(0)
                 if (scan || !fullAccess) {
-                    val catalog = withContext(Dispatchers.IO) { LocalCatalog.refresh(context, h, profile) }
+                    val catalog = try {
+                        withContext(Dispatchers.IO) { LocalCatalog.refresh(context, h, profile) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (!stillAuthorized()) return@launch
+                        throw e
+                    }
                     if (!stillAuthorized()) return@launch
                     if (catalog != null) {
                         albums = catalog.albums
@@ -185,7 +193,10 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                         val previewId = preview?.getString("source_id")
                         if (previewId != null && previewId !in catalog.sources) setPreview(null)
                         LocalThumbnailCache.invalidate(catalog.changes)
-                        readDirectory(if (fullAccess) null else catalog.sources)
+                    }
+                    // A native receipt can change the unbacked filter even when MediaStore did not change.
+                    if (deferDirectory || catalog != null) {
+                        readDirectory(if (fullAccess) null else checkNotNull(catalog).sources)
                     }
                 }
             } catch (e: CancellationException) { throw e
