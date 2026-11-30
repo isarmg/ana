@@ -70,6 +70,9 @@ class LocalGalleryRefreshInstrumentedTest {
 
             val scenario = compose.activityRule.scenario
             scenario.moveToState(Lifecycle.State.CREATED)
+            val versionColumns = arrayOf(MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.GENERATION_MODIFIED)
+            val version = requireNotNull(resolver.query(inserted, versionColumns, null, null, null))
+                .use { MediaSourceVersion.read(it) }
             val media = LocalCatalog.items(handle, listOf(sourceId)).single()
             val modified = media.getLong("modified_ms")
             TransferStore.gallery(handle, "declare_resources", JSONObject().put("source_id", sourceId)
@@ -80,12 +83,16 @@ class LocalGalleryRefreshInstrumentedTest {
             val receipt = JSONObject(job.getJSONObject("request").toString())
                 .put("asset_id", UUID.randomUUID().toString()).put("resource_id", UUID.randomUUID().toString())
             TransferStore.receipt(handle, job, receipt)
+            // Other provider activity can advance the volume watermark without changing this photo.
+            val reconciled = LocalCatalog.refresh(context, handle, profile)
+            assertTrue(reconciled == null || sourceId in reconciled.sources)
             assertEquals("complete", LocalCatalog.items(handle, listOf(sourceId)).single().getString("backup_state"))
-            assertNull(LocalCatalog.refresh(context, handle, profile))
 
             scenario.moveToState(Lifecycle.State.RESUMED)
             compose.waitUntil(30_000) { ready() && !showsPhoto() }
             compose.onAllNodesWithText("清除筛选").onFirst().assertIsDisplayed()
+            assertTrue(LocalCatalog.hasFullAccess(context))
+            version.requireUnchanged(context, inserted)
         } finally {
             compose.activityRule.scenario.close()
             NativeBridgeV1.close(handle)
