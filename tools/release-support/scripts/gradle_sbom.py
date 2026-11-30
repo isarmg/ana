@@ -126,6 +126,13 @@ def upstream_artifact(item,artifact,repositories,download):
         try:remote=download(url,MAX_ARTIFACT)
         except urllib.error.HTTPError as error:
             if error.code==404:continue
+            if error.code==429:
+                try: host=urllib.parse.urlsplit(error.geturl()).hostname
+                except ValueError: host=None
+                if host not in ('dl.google.com','repo.maven.apache.org'):
+                    host='unlisted HTTPS host'
+                error.close()
+                raise RuntimeError(f'HTTP 429: Maven artifact source rate limited after retries ({host})') from None
             raise
         if checksum(remote)==artifact['sha256']:
             return remote,url,repository

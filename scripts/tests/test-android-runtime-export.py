@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import traceback
 import unittest
 import urllib.error
 import zipfile
@@ -152,6 +153,32 @@ class AndroidRuntimeExportTests(unittest.TestCase):
                 self.assertIs(failed.exception, error)
                 opener.return_value.open.assert_called_once_with(url, timeout=30)
                 sleep.assert_not_called()
+
+    def test_maven_artifact_429_reports_only_safe_host_after_existing_retries(self):
+        item = {"group": "org.ana.fixture", "name": "runtime-kmp", "version": "1.0.0"}
+        filename = "runtime-kmp-1.0.0.aar"
+        artifact = {"path": "unused", "filename": filename, "sha256": hashlib.sha256(b"local").hexdigest()}
+        requested = self.repository + "org/ana/fixture/runtime-kmp/1.0.0/" + filename
+        marker = "sensitive-fixture-detail"
+        for url, host in ((f"https://dl.google.com/{marker}", "dl.google.com"),
+                          (f"https://repo.maven.apache.org/{marker}", "repo.maven.apache.org"),
+                          (f"https://{marker}.example.invalid/", "unlisted HTTPS host")):
+            with self.subTest(host=host), patch.object(self.producer, 'bytes_regular', return_value=b'local'), \
+                 patch.object(self.producer.urllib.request, 'build_opener') as opener, \
+                 patch.object(self.producer.time, 'sleep') as sleep:
+                errors = [urllib.error.HTTPError(url, 429, marker, None, io.BytesIO(marker.encode()))
+                          for _ in range(3)]
+                open_url = opener.return_value.open
+                open_url.side_effect = errors
+                with self.assertRaises(RuntimeError) as failed:
+                    self.producer.upstream_artifact(
+                        item, artifact, [self.repository, "https://repo.maven.apache.org/maven2"], self.producer.fetch)
+                self.assertEqual(str(failed.exception),
+                                 f"HTTP 429: Maven artifact source rate limited after retries ({host})")
+                self.assertNotIn(marker, "".join(traceback.format_exception(failed.exception)))
+                self.assertEqual(open_url.call_args_list, [call(requested, timeout=30)] * 3)
+                self.assertEqual(sleep.call_args_list, [call(2), call(4)])
+                self.assertTrue(all(error.fp.closed for error in errors))
 
     def test_real_metadata_aliases_and_classifier_bind_exact_published_bytes(self):
         self.assertEqual(self.export["configuration"], "releaseRuntimeClasspath")
