@@ -550,7 +550,7 @@ impl Client {
                 save_assets(&mut tx, &items)?;
                 let ids = items
                     .iter()
-                    .map(|a| a.asset_id.to_string())
+                    .map(|a| a.asset_id.hyphenated())
                     .collect::<Vec<_>>();
                 tx.execute(
                     "INSERT INTO gallery_pages(query_key,cursor,next_cursor,asset_ids) VALUES (?1,?2,?3,?4)

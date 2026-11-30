@@ -234,8 +234,10 @@ fn invalid_resource_digest_leaves_cached_pages_and_sync_progress_unchanged() {
 fn identical_cached_page_saves_keep_pinned_directory_and_transfer_reads_valid() {
     let root = tempfile::tempdir().unwrap();
     let client = open(&root.path().join("client.sqlite"));
-    let a = asset(Uuid::from_u128(1), false);
-    let b = asset(Uuid::from_u128(2), false);
+    let a_id = Uuid::from_u128(1);
+    let b_id = Uuid::from_u128(0xab);
+    let a = asset(a_id, false);
+    let b = asset(b_id, false);
     let saved = [a.clone(), b.clone(), a.clone()];
     let save = |items: &[Value], next_cursor: Option<&str>| {
         assert_eq!(
@@ -264,6 +266,17 @@ fn identical_cached_page_saves_keep_pinned_directory_and_transfer_reads_valid() 
     };
 
     save(&saved, None);
+    let stored_ids: String = client
+        .lock_connection()
+        .unwrap()
+        .query_row(
+            "SELECT asset_ids FROM gallery_pages WHERE query_key='photos' AND cursor=''",
+            params![],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let legacy_ids = [a_id, b_id, a_id].map(|id| id.to_string());
+    assert_eq!(stored_ids, serde_json::to_string(&legacy_ids).unwrap());
     let initial = page(None);
     let revision = initial["revision"].as_str().unwrap();
     assert_eq!(read(), json!({"items":saved,"next_cursor":null}));
@@ -275,7 +288,7 @@ fn identical_cached_page_saves_keep_pinned_directory_and_transfer_reads_valid() 
         json!({"revision":revision})
     );
 
-    let favorite = asset(Uuid::from_u128(1), true);
+    let favorite = asset(a_id, true);
     for (items, next_cursor) in [
         (saved, Some("next")),
         ([a.clone(), a, b.clone()], Some("next")),
