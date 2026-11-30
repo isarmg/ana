@@ -81,14 +81,13 @@ pub fn prepare_file(
     let mut content_hasher = blake3::Hasher::new();
     let mut content_size = 0_u64;
     let mut parts = Vec::new();
-    let mut index = 0_u32;
     let mut buffer = Vec::new();
     buffer
         .try_reserve_exact(part_size)
         .map_err(|_| io::Error::other("part allocation refused"))?;
     buffer.resize(part_size, 0_u8);
 
-    loop {
+    for index in 0.. {
         if parts.len() == MAX_CONTENT_PARTS {
             let mut probe = [0];
             if reader.read(&mut probe)? != 0 {
@@ -117,15 +116,20 @@ pub fn prepare_file(
         let mut output = File::create(&path)?;
         output.write_all(bytes)?;
         output.sync_all()?;
+        // At the first boundary the whole-content hasher also describes this part.
+        let part_hash = if index == 0 {
+            content_hasher.finalize()
+        } else {
+            blake3::hash(bytes)
+        };
         parts.push(PreparedPart {
             spec: UploadPartSpec {
                 index,
                 size: filled as u64,
-                blake3: blake3::hash(bytes).to_hex().to_string(),
+                blake3: part_hash.to_hex().to_string(),
             },
             path,
         });
-        index += 1;
         if filled < part_size {
             break;
         }
@@ -180,19 +184,30 @@ mod tests {
         let source = temporary("source");
         let parts_dir = temporary("parts");
         let downloaded = temporary("downloaded");
-        let bytes = b"original media remains plaintext on the server";
-        fs::write(&source, bytes).unwrap();
-        let prepared = prepare_file(&source, &parts_dir, 7).unwrap();
-        let mut object = File::create(&downloaded).unwrap();
-        for part in &prepared.parts {
-            object.write_all(&fs::read(&part.path).unwrap()).unwrap();
+        let part_size = 2048;
+        let fixture: Vec<_> = (0_u8..=250).cycle().take(2 * part_size + 1).collect();
+        for size in [0, 1, part_size - 1, part_size, part_size + 1, fixture.len()] {
+            let bytes = &fixture[..size];
+            fs::write(&source, bytes).unwrap();
+            let prepared = prepare_file(&source, &parts_dir, part_size).unwrap();
+            assert_eq!(prepared.parts.len(), size.div_ceil(part_size).max(1));
+            let mut object = File::create(&downloaded).unwrap();
+            for (index, part) in prepared.parts.iter().enumerate() {
+                let payload = fs::read(&part.path).unwrap();
+                assert_eq!(part.spec.index as usize, index);
+                assert_eq!(part.spec.size, payload.len() as u64);
+                assert_eq!(part.spec.blake3, blake3::hash(&payload).to_hex().as_str());
+                object.write_all(&payload).unwrap();
+            }
+            drop(object);
+            assert!(verify_file_blake3(
+                &downloaded,
+                prepared.content_size,
+                &prepared.content_blake3
+            )
+            .unwrap());
+            assert_eq!(fs::read(&downloaded).unwrap(), bytes);
         }
-        drop(object);
-        assert!(
-            verify_file_blake3(&downloaded, prepared.content_size, &prepared.content_blake3,)
-                .unwrap()
-        );
-        assert_eq!(fs::read(&downloaded).unwrap(), bytes);
         let _ = fs::remove_file(source);
         let _ = fs::remove_file(downloaded);
         let _ = fs::remove_dir_all(parts_dir);
