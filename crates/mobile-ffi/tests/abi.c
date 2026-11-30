@@ -11,6 +11,15 @@ static void release(XcscFfiResultV1 *out) {
     assert(xcsc_ffi_result_free_v1(out) == XCSC_FFI_OK);
 }
 
+static int run_transfer(uint64_t handle, const char *command, XcscFfiResultV1 *out) {
+    char payload[512];
+    int length = snprintf(payload, sizeof(payload),
+        "{\"product\":\"ana\",\"application_version\":\"1.0.0\",\"revision\":1,\"state_epoch\":\"ana-mobile-v1\","
+        "\"command\":%s}", command);
+    assert(length > 0 && (size_t)length < sizeof(payload));
+    return ana_transfer_v1(handle, (const uint8_t *)payload, (size_t)length, out);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     assert(ana_ffi_abi_revision() == XCSC_FFI_ABI_REVISION);
@@ -32,13 +41,17 @@ int main(int argc, char **argv) {
     release(&out);
     assert(ana_mark_upload_v1(0, raw, 1, raw, 1, &out) == XCSC_FFI_INVALID_HANDLE);
     release(&out);
-    assert(ana_mark_part_v1(0, raw, 1, UINT32_MAX, &out) == XCSC_FFI_INVALID_HANDLE);
+    const char receipt[] = "{\"op\":\"receipt\",\"job_id\":\"job\","
+        "\"asset_id\":\"00000000-0000-4000-8000-000000000001\","
+        "\"resource_id\":\"00000000-0000-4000-8000-000000000002\","
+        "\"content_blake3\":\"0000000000000000000000000000000000000000000000000000000000000000\"}";
+    assert(run_transfer(0, receipt, &out) == XCSC_FFI_INVALID_HANDLE);
     release(&out);
-    assert(ana_mark_complete_v1(0, raw, 1, &out) == XCSC_FFI_INVALID_HANDLE);
+    assert(run_transfer(0, "{\"op\":\"fail_upload\",\"job_id\":\"job\",\"error\":\"private-secret\",\"retryable\":2}", &out)
+        == XCSC_FFI_INVALID_ARGUMENT);
     release(&out);
-    assert(ana_mark_failed_v1(0, raw, 1, raw, 1, 2, &out) == XCSC_FFI_INVALID_ARGUMENT);
-    release(&out);
-    assert(ana_mark_failed_v1(0, raw, 1, raw, 1, 1, &out) == XCSC_FFI_INVALID_HANDLE);
+    assert(run_transfer(0, "{\"op\":\"fail_upload\",\"job_id\":\"job\",\"error\":\"private-secret\",\"retryable\":true}", &out)
+        == XCSC_FFI_INVALID_HANDLE);
     release(&out);
     assert(ana_open_v1(NULL, 1, NULL, 0, &out) == XCSC_FFI_INVALID_ARGUMENT);
     release(&out);
@@ -78,12 +91,7 @@ int main(int argc, char **argv) {
         "{\"op\":\"automatic_uploads\"}",
     };
     for (size_t i = 0; i < sizeof(retired_commands) / sizeof(retired_commands[0]); i++) {
-        char payload[512];
-        int nr = snprintf(payload, sizeof(payload),
-            "{\"product\":\"ana\",\"application_version\":\"1.0.0\",\"revision\":1,\"state_epoch\":\"ana-mobile-v1\","
-            "\"command\":%s}", retired_commands[i]);
-        assert(nr > 0 && (size_t)nr < sizeof(payload));
-        assert(ana_transfer_v1(first, (const uint8_t *)payload, (size_t)nr, &out) == XCSC_FFI_INVALID_ARGUMENT);
+        assert(run_transfer(first, retired_commands[i], &out) == XCSC_FFI_INVALID_ARGUMENT);
         release(&out);
     }
     assert(ana_transfer_v1(first, NULL, 1, &out) == XCSC_FFI_INVALID_ARGUMENT);

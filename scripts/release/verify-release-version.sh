@@ -37,8 +37,8 @@ if ! [[ "$release_version" == "$distribution_version" && "$release_version" == "
   exit 1
 fi
 
-# Software releases do not rename persistent data or the ABI contract.
-if ! [[ "$state_version" == "1.0.0" && "$abi_revision" == "1" ]]; then
+# Check the state identity and native ABI independently of the software version.
+if ! [[ "$state_version" == "1.0.0" && "$abi_revision" == "2" ]]; then
   echo "The exact current mobile state/ABI contract changed; review and publish its new current identity explicitly. Nonmatching data must be preserved and rejected." >&2
   exit 1
 fi

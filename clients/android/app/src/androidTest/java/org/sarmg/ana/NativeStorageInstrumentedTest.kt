@@ -279,8 +279,13 @@ class NativeStorageInstrumentedTest {
             .put("remove_source_after_prepare", false)
         // Model shared Android ancestors: traversal is allowed but listing is not.
         Os.chmod(root.path, 0x49) // 0111
+        val server = "https://backup.example.com"
+        val account = UUID.randomUUID().toString()
+        val device = UUID.randomUUID().toString()
         val handle = open(paths)
-        try {
+        val (prepared, receipt) = try {
+            TransferStore.command(handle, "bind", JSONObject().put("server", server)
+                .put("account_id", account).put("device_id", device))
             MobileContractV1.requireEnvelope(NativeBridgeV1.enqueue(handle, input.toString()))
             val job = MobileContractV1.requireEnvelope(NativeBridgeV1.next(handle, paths.staging.path))
                 .getJSONObject("value")
@@ -292,16 +297,21 @@ class NativeStorageInstrumentedTest {
             }.toByteArray()
             assertArrayEquals(bytes, reconstructed)
             MobileContractV1.requireEnvelope(NativeBridgeV1.markUpload(handle, jobId, UUID.randomUUID().toString()))
-            for (index in 0 until parts.length()) {
-                MobileContractV1.requireEnvelope(NativeBridgeV1.markPart(handle, jobId, index))
-            }
-            MobileContractV1.requireEnvelope(NativeBridgeV1.markComplete(handle, jobId))
+            val manifest = JSONObject(job.getJSONObject("request").toString())
+                .put("asset_id", UUID.randomUUID().toString()).put("resource_id", UUID.randomUUID().toString())
+            TransferStore.receipt(handle, job, manifest)
+            job to manifest
         } finally {
             NativeBridgeV1.close(handle)
         }
         val reopened = open(storage())
         try {
             assertFalse(NativeBridgeV1.needs(reopened, "fixture-asset", "fixture-resource", 1))
+            val binding = TransferStore.command(reopened, "binding") as JSONObject
+            assertEquals(server, binding.getString("server"))
+            assertEquals(account, binding.getString("account_id"))
+            assertEquals(device, binding.getString("device_id"))
+            TransferStore.receipt(reopened, prepared, receipt)
             MobileContractV1.requireEnvelope(NativeBridgeV1.stats(reopened))
             assertTrue(MobileContractV1.requireEnvelope(NativeBridgeV1.next(reopened, paths.staging.path)).isNull("value"))
         } finally {

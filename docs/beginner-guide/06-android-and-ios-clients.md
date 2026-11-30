@@ -76,12 +76,13 @@ size/BLAKE3；校验通过后才交给 PhotoKit `performChanges`。Android 在�
 
 ## FFI 规则
 
-当前 C ABI 为 revision 1。`ana_*_v1` 接收显式指针、长度和 `XcscFfiResultV1` 输出，返回状态码。
+当前移动 ABI 为 revision 2。保留的 `ana_*_v1` 接收显式指针、长度和 `XcscFfiResultV1` 输出，返回状态码。
 生成 Header 只有 `ana_ffi_v1.h`；结果中的字节和错误消息均有明确长度，必须通过
 `xcsc_ffi_result_free_v1` 释放整个结果，不能复制后重复释放。
 Swift 通过 XCFramework 的 `AnaRust` C module 导入 Header；
 Kotlin 使用 `NativeBridgeV1`，JNI 失败抛出对应的异常。两个宿主都先验证
-ABI revision；业务配置仍严格验证当前 product/version/revision/state_epoch，ABI revision 不等于状态 epoch。
+ABI revision。业务配置独立验证 product、version、revision 和 state_epoch。
+上传端按服务端返回的 `missing_parts` 补传分块，再提交包含预处理摘要的 `receipt` 完成任务。
 Rust panic 经共享边界转成 255，panic 内容不写入宿主日志；`panic=abort` 构建会被拒绝。
 移动 `part_size` 限制为 1 字节至 64 MiB，单文件最多 4096 个分块；超限配置在创建数据库前拒绝，
 已知超限文件在创建分块目录前拒绝。分块缓冲区使用可失败的分配，避免配置触发无界分配。

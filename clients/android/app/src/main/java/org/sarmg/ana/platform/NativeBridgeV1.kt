@@ -29,15 +29,7 @@ object NativeBridgeV1 {
     external fun enqueue(handle: Long, inputJson: String): String
     external fun next(handle: Long, stagingRoot: String): String
     external fun markUpload(handle: Long, jobId: String, uploadId: String): String
-    external fun markPart(handle: Long, jobId: String, index: Int): String
-    external fun markComplete(handle: Long, jobId: String): String
-    external fun markFailed(
-        handle: Long,
-        jobId: String,
-        message: String,
-        retryable: Boolean,
-    ): String
     external fun stats(handle: Long): String
 
-    private const val EXPECTED_ABI_REVISION = 1
+    private const val EXPECTED_ABI_REVISION = 2
 }

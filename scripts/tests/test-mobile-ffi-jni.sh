@@ -7,6 +7,15 @@ command -v javac >/dev/null
 command -v java >/dev/null
 CARGO_INCREMENTAL=0 cargo build --locked -p ana-mobile --features jni-host-tests
 target_dir="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+if [[ "$(uname -s)" == Darwin ]]; then
+  symbols="$(nm -gU "$target_dir/debug/libana_mobile.dylib")"
+else
+  symbols="$(nm -D --defined-only "$target_dir/debug/libana_mobile.so")"
+fi
+if grep -E '[[:space:]]_?Java_org_sarmg_ana_NativeBridgeV1_mark(Part|Complete|Failed)$' <<< "$symbols"; then
+  echo "removed JNI symbols remain" >&2
+  exit 1
+fi
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 javac -encoding UTF-8 -d "$scratch" crates/mobile-ffi/tests/jni/NativeBridgeV1.java

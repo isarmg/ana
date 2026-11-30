@@ -227,12 +227,7 @@ final class RustClient: @unchecked Sendable {
             }
         }
     }
-    func markPart(job: String, index: UInt32) throws {
-        let _: EmptyValue? = try call { output in withUTF8(job) { ana_mark_part_v1(handle, $0, $1, index, output) } }
-    }
-    func markComplete(job: String) throws {
-        let _: EmptyValue? = try call { output in withUTF8(job) { ana_mark_complete_v1(handle, $0, $1, output) } }
-    }
+
     private func call<T: Decodable>(_ operation: (UnsafeMutablePointer<XcscFfiResultV1>) -> Int32) throws -> T? {
         try decodeResponse(T.self, operation).decoded
     }

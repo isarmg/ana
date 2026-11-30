@@ -12,7 +12,7 @@ use std::{
 #[cfg(any(target_os = "android", test, feature = "jni-host-tests"))]
 pub mod jni;
 
-pub const ABI_REVISION: u32 = 1;
+pub const ABI_REVISION: u32 = 2;
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HANDLES: usize = 4096;

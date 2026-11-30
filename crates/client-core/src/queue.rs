@@ -124,7 +124,6 @@ impl Client {
                 });
         if refresh_thumbnail {
             tx.execute("DELETE FROM backup_receipts WHERE job_id=?1", params![id])?;
-            tx.execute("DELETE FROM job_parts WHERE job_id=?1", params![id])?;
             tx.execute(
                 "UPDATE jobs SET file_path=?2,filename=?3,mime_type=?4,
                     source_created_at_ms=?5,metadata_json=?6,
@@ -229,17 +228,12 @@ impl Client {
             if prepared_parts_available(&prepared, staging_root) {
                 return Ok(Some(prepared));
             }
-            let mut tx = connection.transaction()?;
-            let changed = tx.execute(
+            connection.execute(
                 "UPDATE jobs SET state='failed',upload_id=NULL,
                     error='prepared parts unavailable',updated_at_ms=?3
                  WHERE id=?1 AND prepared_json=?2 AND state IN ('ready','retry_wait')",
                 params![job_id, json, now_ms()],
             )?;
-            if changed != 0 {
-                tx.execute("DELETE FROM job_parts WHERE job_id=?1", params![job_id])?;
-            }
-            tx.commit()?;
         }
 
         let now = now_ms();
@@ -318,7 +312,7 @@ impl Client {
                 } else {
                     error.to_string()
                 };
-                self.mark_failed(&job_id, &message, true)?;
+                self.record_job_failure(&job_id, &message, true, None)?;
                 Err(error)
             }
         }
@@ -343,43 +337,12 @@ impl Client {
         Ok(())
     }
 
-    pub fn mark_part_uploaded(&self, job_id: &str, index: u32) -> Result<(), ClientError> {
-        let mut connection = self.lock_connection()?;
-        connection.execute(
-            "INSERT INTO job_parts(job_id, part_index, uploaded) VALUES (?1, ?2, 1) ON CONFLICT(job_id, part_index) DO UPDATE SET uploaded = 1",
-            params![job_id, index],
-        )?;
-        Ok(())
-    }
-
-    pub fn mark_complete(&self, job_id: &str) -> Result<(), ClientError> {
-        let mut connection = self.lock_connection()?;
-        let mut tx = connection.immediate_transaction()?;
-        let prepared = prepared_manifest(&mut tx, job_id)?;
-        record_completion(&mut tx, job_id, now_ms())?;
-        tx.commit()?;
-        if let Some(job) = prepared {
-            job.cleanup_staging();
-        }
-        Ok(())
-    }
-
-    pub fn mark_failed(
-        &self,
-        job_id: &str,
-        error: &str,
-        retryable: bool,
-    ) -> Result<(), ClientError> {
-        self.mark_failed_with_retry_after(job_id, error, retryable, None, false)
-    }
-
-    pub(crate) fn mark_failed_with_retry_after(
+    pub(super) fn record_job_failure(
         &self,
         job_id: &str,
         error: &str,
         retryable: bool,
         retry_after_ms: Option<u64>,
-        block_automatic_retry: bool,
     ) -> Result<(), ClientError> {
         let mut connection = self.lock_connection()?;
         let (retries, state): (u32, String) = connection
@@ -408,7 +371,7 @@ impl Client {
         };
         connection.execute(
             "UPDATE jobs SET state = ?2, retry_count = retry_count + 1, next_retry_ms = ?3, error = ?4, updated_at_ms = ?5, retry_blocked=?6 WHERE id = ?1 AND state!='complete'",
-            params![job_id, state, deadline, error, now_ms(), block_automatic_retry],
+            params![job_id, state, deadline, error, now_ms(), !retryable],
         )?;
         Ok(())
     }
@@ -459,18 +422,6 @@ pub(crate) fn prepared_manifest(
         .as_deref()
         .map(|manifest| PreparedJob::from_queue_row(job_id, manifest))
         .transpose()
-}
-
-pub(crate) fn record_completion(
-    tx: &mut Transaction<'_>,
-    job_id: &str,
-    now: i64,
-) -> Result<(), ClientError> {
-    tx.execute(
-        "UPDATE jobs SET state='complete',error=NULL,updated_at_ms=?2 WHERE id=?1 AND state!='complete'",
-        params![job_id, now],
-    )?;
-    Ok(())
 }
 
 fn recover_completed_staging(connection: &mut Connection) -> Result<(), ClientError> {

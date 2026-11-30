@@ -5,14 +5,14 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
 fail() {
-    echo "mobile ABI v1 contract gate: $*" >&2
+    echo "mobile ABI contract gate: $*" >&2
     exit 1
 }
 
 test ! -e crates/mobile-ffi/include/ana.h \
     || fail "the unversioned C header still exists"
 test -f crates/mobile-ffi/include/ana_ffi_v1.h \
-    || fail "the current ABI 1 C header is missing"
+    || fail "the current C ABI header is missing"
 test ! -e crates/mobile-ffi/include/ana_v0_2_r1.h \
     || fail "the removed NUL-string C ABI header remains"
 if grep -R -I -n -E 'ana_v0_2_r1|NativeBridgeV02|withCString|@_silgen_name' crates/mobile-ffi/src clients/ios/Ana/Native/RustClient.swift clients/android/app/src/main; then
@@ -47,7 +47,7 @@ for required in \
     # All platform clients live below clients/; keeping this gate on the
     # canonical paths makes directory drift fail visibly in CI.
     grep -R -I -q -F "$required" crates/mobile-ffi crates/client-core clients/android clients/ios \
-        || fail "required mobile ABI v1 contract marker is missing: $required"
+        || fail "required mobile contract marker is missing: $required"
 done
 
 for workflow in .github/workflows/build.yml .github/workflows/release.yml; do
@@ -116,4 +116,4 @@ for kind in ("albums", "devices", "tags"):
 print("Android filter metadata refresh source contract passed (native UI not executed)")
 PYMETADATA
 
-echo "mobile ABI v1 and state-epoch static gate passed"
+echo "mobile ABI and state-epoch static gate passed"

@@ -1,7 +1,7 @@
 use crate::{
     contract::validate_contract,
     database::connection::{params, OptionalExtension, Transaction},
-    queue::{now_ms, prepared_manifest, record_completion},
+    queue::{now_ms, prepared_manifest},
     Client, ClientError,
 };
 use serde::Deserialize;
@@ -144,13 +144,7 @@ impl Client {
             retry_after_ms,
         } = request.command
         {
-            self.mark_failed_with_retry_after(
-                &job_id,
-                &error,
-                retryable,
-                retry_after_ms,
-                !retryable,
-            )?;
+            self.record_job_failure(&job_id, &error, retryable, retry_after_ms)?;
             return Ok(Value::Null);
         }
         if let TransferCommand::Receipt {
@@ -401,7 +395,10 @@ impl Client {
                 ));
             }
         }
-        record_completion(&mut tx, job_id, now)?;
+        tx.execute(
+            "UPDATE jobs SET state='complete',error=NULL,updated_at_ms=?2 WHERE id=?1 AND state!='complete'",
+            params![job_id, now],
+        )?;
         tx.commit()?;
         prepared.cleanup_staging();
         Ok(())

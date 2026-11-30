@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define XCSC_FFI_ABI_REVISION 1u
+#define XCSC_FFI_ABI_REVISION 2u
 #define XCSC_FFI_MAX_INPUT_BYTES 16777216u
 #define XCSC_FFI_MAX_OUTPUT_BYTES 16777216u
 #define XCSC_FFI_MAX_HANDLES 4096u
@@ -43,9 +43,6 @@ int32_t ana_verify_file_blake3_v1(const uint8_t * path, size_t path_len, uint64_
 int32_t ana_enqueue_v1(uint64_t handle, const uint8_t * input, size_t input_len, XcscFfiResultV1 * output);
 int32_t ana_next_v1(uint64_t handle, const uint8_t * staging, size_t staging_len, XcscFfiResultV1 * output);
 int32_t ana_mark_upload_v1(uint64_t handle, const uint8_t * job, size_t job_len, const uint8_t * upload, size_t upload_len, XcscFfiResultV1 * output);
-int32_t ana_mark_part_v1(uint64_t handle, const uint8_t * job, size_t job_len, uint32_t index, XcscFfiResultV1 * output);
-int32_t ana_mark_complete_v1(uint64_t handle, const uint8_t * job, size_t job_len, XcscFfiResultV1 * output);
-int32_t ana_mark_failed_v1(uint64_t handle, const uint8_t * job, size_t job_len, const uint8_t * message, size_t message_len, uint8_t retryable, XcscFfiResultV1 * output);
 int32_t ana_stats_v1(uint64_t handle, XcscFfiResultV1 * output);
 
 #ifdef __cplusplus

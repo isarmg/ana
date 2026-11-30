@@ -141,54 +141,6 @@ pub extern "system" fn Java_org_sarmg_ana_NativeBridgeV1_markUpload(
     })
 }
 #[no_mangle]
-pub extern "system" fn Java_org_sarmg_ana_NativeBridgeV1_markPart(
-    mut env: EnvUnowned,
-    _class: JClass,
-    handle: jlong,
-    job: JString,
-    index: jint,
-) -> jstring {
-    guard(&mut env, std::ptr::null_mut(), |env| {
-        let index = u32::try_from(index).map_err(|_| FfiError::invalid_argument())?;
-        let job = read_string(env, job, MAX_IDENTIFIER_BYTES)?;
-        with_client(handle as u64, |a| {
-            a.mark_part_uploaded(&job, index).map_err(internal)
-        })?;
-        new_string(env, envelope(Value::Null)?)
-    })
-}
-#[no_mangle]
-pub extern "system" fn Java_org_sarmg_ana_NativeBridgeV1_markComplete(
-    mut env: EnvUnowned,
-    _class: JClass,
-    handle: jlong,
-    job: JString,
-) -> jstring {
-    guard(&mut env, std::ptr::null_mut(), |env| {
-        let job = read_string(env, job, MAX_IDENTIFIER_BYTES)?;
-        with_client(handle as u64, |a| a.mark_complete(&job).map_err(internal))?;
-        new_string(env, envelope(Value::Null)?)
-    })
-}
-#[no_mangle]
-pub extern "system" fn Java_org_sarmg_ana_NativeBridgeV1_markFailed(
-    mut env: EnvUnowned,
-    _class: JClass,
-    handle: jlong,
-    job: JString,
-    message: JString,
-    retryable: jboolean,
-) -> jstring {
-    guard(&mut env, std::ptr::null_mut(), |env| {
-        let job = read_string(env, job, MAX_IDENTIFIER_BYTES)?;
-        let message = read_string(env, message, ffi::MAX_INPUT_BYTES)?;
-        with_client(handle as u64, |a| {
-            a.mark_failed(&job, &message, retryable).map_err(internal)
-        })?;
-        new_string(env, envelope(Value::Null)?)
-    })
-}
-#[no_mangle]
 pub extern "system" fn Java_org_sarmg_ana_NativeBridgeV1_stats(
     mut env: EnvUnowned,
     _class: JClass,

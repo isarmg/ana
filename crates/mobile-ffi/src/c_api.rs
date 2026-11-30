@@ -4,7 +4,7 @@ use super::{
     close_impl, enqueue_impl, internal, json_payload, next_impl, open_impl, stats_impl,
     transfer_impl, verify_file_impl, with_client, MAX_IDENTIFIER_BYTES, MAX_PATH_BYTES,
 };
-use crate::support::{self as ffi, FfiError, Payload, XcscFfiResultV1};
+use crate::support::{self as ffi, Payload, XcscFfiResultV1};
 use serde_json::Value;
 
 /// # Safety
@@ -179,79 +179,6 @@ pub unsafe extern "C" fn ana_mark_upload_v1(
             let job = ffi::checked_utf8(job, job_len, MAX_IDENTIFIER_BYTES)?;
             let upload = ffi::checked_utf8(upload, upload_len, MAX_IDENTIFIER_BYTES)?;
             with_client(handle, |a| a.mark_upload(job, upload).map_err(internal))?;
-            json_payload(Value::Null)
-        })
-    }
-}
-/// # Safety
-/// Every non-null input pointer must remain valid for its supplied byte length
-/// for this call. `output` must point to an aligned, initialized, exclusively
-/// writable result; free any prior owned result before reusing it.
-#[no_mangle]
-pub unsafe extern "C" fn ana_mark_part_v1(
-    handle: u64,
-    job: *const u8,
-    job_len: usize,
-    index: u32,
-    output: *mut XcscFfiResultV1,
-) -> i32 {
-    // SAFETY: The caller supplies valid ABI buffers as documented above.
-    unsafe {
-        ffi::guard(output, || {
-            let job = ffi::checked_utf8(job, job_len, MAX_IDENTIFIER_BYTES)?;
-            with_client(handle, |a| {
-                a.mark_part_uploaded(job, index).map_err(internal)
-            })?;
-            json_payload(Value::Null)
-        })
-    }
-}
-/// # Safety
-/// Every non-null input pointer must remain valid for its supplied byte length
-/// for this call. `output` must point to an aligned, initialized, exclusively
-/// writable result; free any prior owned result before reusing it.
-#[no_mangle]
-pub unsafe extern "C" fn ana_mark_complete_v1(
-    handle: u64,
-    job: *const u8,
-    job_len: usize,
-    output: *mut XcscFfiResultV1,
-) -> i32 {
-    // SAFETY: The caller supplies valid ABI buffers as documented above.
-    unsafe {
-        ffi::guard(output, || {
-            let job = ffi::checked_utf8(job, job_len, MAX_IDENTIFIER_BYTES)?;
-            with_client(handle, |a| a.mark_complete(job).map_err(internal))?;
-            json_payload(Value::Null)
-        })
-    }
-}
-/// # Safety
-/// Every non-null input pointer must remain valid for its supplied byte length
-/// for this call. `output` must point to an aligned, initialized, exclusively
-/// writable result; free any prior owned result before reusing it.
-#[no_mangle]
-pub unsafe extern "C" fn ana_mark_failed_v1(
-    handle: u64,
-    job: *const u8,
-    job_len: usize,
-    message: *const u8,
-    message_len: usize,
-    retryable: u8,
-    output: *mut XcscFfiResultV1,
-) -> i32 {
-    // SAFETY: The caller supplies valid ABI buffers as documented above.
-    unsafe {
-        ffi::guard(output, || {
-            if retryable > 1 {
-                return Err(FfiError::invalid_argument());
-            }
-            let job = ffi::checked_utf8(job, job_len, MAX_IDENTIFIER_BYTES)?;
-            let message = ffi::checked_utf8(message, message_len, ffi::MAX_INPUT_BYTES)?;
-            with_client(handle, |a| {
-                a.mark_failed(job, message, retryable == 1)
-                    .map_err(internal)
-            })?;
             json_payload(Value::Null)
         })
     }

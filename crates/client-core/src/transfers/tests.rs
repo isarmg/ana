@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    platform::fs_safety::PrivateDirectory, ClientConfig, EnqueueResource,
+    platform::fs_safety::PrivateDirectory, ClientConfig, EnqueueResource, PreparedJob,
     MOBILE_APPLICATION_VERSION, MOBILE_PRODUCT, MOBILE_REVISION, MOBILE_STAGING_DIRECTORY,
     MOBILE_STATE_EPOCH,
 };
@@ -24,6 +24,27 @@ fn batch(client: &Client) -> String {
     let id = Uuid::new_v4().to_string();
     client.transfer(request(json!({"op":"create_batch","id":id,"items":[{"id":"selected","source":"content://picked/1"}]}))).unwrap();
     id
+}
+fn bind_for_receipts(client: &Client) {
+    client
+        .transfer(request(
+            json!({"op":"bind","server":"https://backup.example",
+            "account_id":Uuid::new_v4(),"device_id":Uuid::new_v4()}),
+        ))
+        .unwrap();
+}
+fn accept_receipt(client: &Client, job: &PreparedJob) {
+    client
+        .transfer(request(json!({"op":"receipt","job_id":job.job_id,
+            "asset_id":Uuid::new_v4(),"resource_id":Uuid::new_v4(),
+            "content_blake3":job.request.content_blake3})))
+        .unwrap();
+}
+fn fail_upload(client: &Client, id: &str, error: &str, retryable: bool) {
+    client
+        .transfer(request(json!({"op":"fail_upload","job_id":id,
+            "error":error,"retryable":retryable})))
+        .unwrap();
 }
 fn current_presentation(client: &Client) -> Value {
     let mut response = client
@@ -287,21 +308,16 @@ fn automatic_uploads_group_resources_keep_completed_photos_and_exclude_manual_du
         .unwrap();
     assert_eq!(list().as_array().unwrap().len(), 1);
     let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
-    assert_eq!(
-        client.next_prepared(&staging).unwrap().unwrap().job_id,
-        original
-    );
-    client.mark_complete(&original).unwrap();
-    assert_eq!(
-        client.next_prepared(&staging).unwrap().unwrap().job_id,
-        thumb
-    );
-    client
-        .mark_failed(&thumb, "thumbnail failure", false)
-        .unwrap();
+    bind_for_receipts(&client);
+    let original_job = client.next_prepared(&staging).unwrap().unwrap();
+    assert_eq!(original_job.job_id, original);
+    accept_receipt(&client, &original_job);
+    let thumbnail_job = client.next_prepared(&staging).unwrap().unwrap();
+    assert_eq!(thumbnail_job.job_id, thumb);
+    fail_upload(&client, &thumb, "thumbnail failure", true);
     assert_eq!(list()[0]["complete"], 1);
     assert_eq!(list()[0]["upload_error"], "thumbnail failure");
-    client.mark_complete(&thumb).unwrap();
+    accept_receipt(&client, &thumbnail_job);
     let snapshot = current_presentation(&client);
     let completed = &snapshot["automatic_uploads"];
     assert_eq!(completed.as_array().unwrap().len(), 1);
@@ -670,19 +686,20 @@ fn clearing_incomplete_batch_is_rejected_without_removing_any_work() {
     let job = client.enqueue(input.clone()).unwrap();
     assert!(clear().is_err());
     let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
-    client.next_prepared(&staging).unwrap().unwrap();
+    let prepared = client.next_prepared(&staging).unwrap().unwrap();
     client.mark_upload(&job, "upload-1").unwrap();
     assert!(clear().is_err());
-    client.mark_failed(&job, "network failure", true).unwrap();
+    fail_upload(&client, &job, "network failure", true);
     assert!(clear().is_err());
-    client.mark_complete(&job).unwrap();
+    bind_for_receipts(&client);
+    accept_receipt(&client, &prepared);
     let mut thumbnail = input;
     thumbnail.source_resource_id = "thumbnail".into();
     thumbnail.role = "thumbnail".into();
-    let thumb = client.enqueue(thumbnail).unwrap();
+    client.enqueue(thumbnail).unwrap();
     assert!(clear().is_err()); // One completed original does not complete the batch.
-    client.next_prepared(&staging).unwrap().unwrap();
-    client.mark_complete(&thumb).unwrap();
+    let thumbnail_job = client.next_prepared(&staging).unwrap().unwrap();
+    accept_receipt(&client, &thumbnail_job);
     client
         .transfer(request(
             json!({"op":"set_item","batch_id":id,"item_id":"selected",
@@ -710,7 +727,6 @@ fn repeat_selection_preserves_upload_and_parts_across_restart() {
     let id = client.enqueue(input.clone()).unwrap();
     let prepared = client.next_prepared(&staging).unwrap().unwrap();
     client.mark_upload(&id, "upload-1").unwrap();
-    client.mark_part_uploaded(&id, 0).unwrap();
     assert!(!client.needs_resource("asset", "original", 1).unwrap());
     assert_eq!(client.enqueue(input).unwrap(), id);
     let second = batch(&client);
@@ -719,23 +735,24 @@ fn repeat_selection_preserves_upload_and_parts_across_restart() {
         id
     );
     let mut c = client.connection.lock().unwrap();
-    let row: (String, String, i64) = c
-        .query_row(
-            "SELECT state,upload_id,(SELECT COUNT(*) FROM job_parts) FROM jobs WHERE id=?1",
-            [&id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+    let row: (String, String) = c
+        .query_row("SELECT state,upload_id FROM jobs WHERE id=?1", [&id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .unwrap();
-    assert_eq!(row, ("uploading".into(), "upload-1".into(), 1));
+    assert_eq!(row, ("uploading".into(), "upload-1".into()));
     drop(c);
     drop(client);
     let client = Client::open(&db, config()).unwrap();
     let recovered = client.next_prepared(&staging).unwrap().unwrap();
     assert_eq!(recovered.generation_id, prepared.generation_id);
-    assert!(recovered
+    assert_eq!(recovered.request, prepared.request);
+    let recovered_bytes: Vec<_> = recovered
         .local_parts
         .iter()
-        .all(|p| Path::new(&p.path).exists()));
+        .flat_map(|part| fs::read(&part.path).unwrap())
+        .collect();
+    assert_eq!(recovered_bytes, b"12345678");
     assert_eq!(
         current_presentation(&client)["batches"]
             .as_array()
@@ -768,7 +785,6 @@ fn resource_size_distinguishes_same_timestamp_replacements() {
             "asset_id":Uuid::new_v4(),"resource_id":Uuid::new_v4(),
             "content_blake3":prepared.request.content_blake3})))
         .unwrap();
-    client.mark_complete(&old_id).unwrap();
     assert!(!client
         .needs_resource_with_size("asset", "original", 1, 8)
         .unwrap());
@@ -817,9 +833,7 @@ fn resource_size_distinguishes_same_timestamp_replacements() {
     old_thumbnail.role = "thumbnail".into();
     old_thumbnail.metadata_json = Some("{\"source_size\":8}".into());
     let old_thumbnail_id = client.enqueue(old_thumbnail).unwrap();
-    client
-        .mark_failed(&old_thumbnail_id, "old thumbnail", false)
-        .unwrap();
+    fail_upload(&client, &old_thumbnail_id, "old thumbnail", false);
     assert_eq!(details(false)[0]["backup_state"], "unknown");
     let mut new_thumbnail = resource(&new_source, None);
     new_thumbnail.source_resource_id = "thumbnail".into();
@@ -827,9 +841,7 @@ fn resource_size_distinguishes_same_timestamp_replacements() {
     new_thumbnail.source_size = 9;
     new_thumbnail.metadata_json = Some("{\"source_size\":9}".into());
     let new_thumbnail_id = client.enqueue(new_thumbnail).unwrap();
-    client
-        .mark_failed(&new_thumbnail_id, "current thumbnail", false)
-        .unwrap();
+    fail_upload(&client, &new_thumbnail_id, "current thumbnail", false);
     assert_eq!(details(false)[0]["backup_state"], "failed");
 
     let selection = batch(&client);
@@ -880,7 +892,6 @@ fn same_length_thumbnail_is_refreshed_when_its_original_size_changes() {
             "asset_id":Uuid::new_v4(),"resource_id":Uuid::new_v4(),
             "content_blake3":prepared.request.content_blake3})))
         .unwrap();
-    client.mark_complete(&id).unwrap();
     assert!(!old_source.exists());
 
     let mut changed = resource(&new_source, None);
@@ -1007,17 +1018,10 @@ fn queue_selection_preserves_active_batch_retry_and_automatic_ownership() {
     let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
     let first = client.next_prepared(&staging).unwrap().unwrap();
     assert_eq!(first.job_id, id);
+    // Use the server's retry delay to keep the deadline independent of CI scheduling.
     client
-        .mark_failed(&id, "network interrupted", true)
-        .unwrap();
-    // Fix the fixture deadline far ahead, independent of slow CI scheduling.
-    client
-        .lock_connection()
-        .unwrap()
-        .execute(
-            "UPDATE jobs SET next_retry_ms=?2 WHERE id=?1",
-            params![id, now_ms() + 3_600_000],
-        )
+        .transfer(request(json!({"op":"fail_upload","job_id":id,
+            "error":"network interrupted","retryable":true,"retry_after_ms":3_600_000})))
         .unwrap();
     assert!(client.next_prepared(&staging).unwrap().is_none());
     client
@@ -1052,9 +1056,7 @@ fn retry_reuses_prepared_parts_even_after_private_source_is_removed() {
     let id = client.enqueue(input).unwrap();
     let first = client.next_prepared(&staging).unwrap().unwrap();
     assert!(!source.exists());
-    client
-        .mark_failed(&id, "network interrupted", true)
-        .unwrap();
+    fail_upload(&client, &id, "network interrupted", true);
     client
         .transfer(request(json!({"op":"retry_batch","batch_id":b})))
         .unwrap();
@@ -1161,10 +1163,9 @@ fn reselecting_failed_unprepared_work_uses_the_new_source_copy() {
     let id = client
         .enqueue(resource(&first_source, Some(&first_batch)))
         .unwrap();
-    client
-        .mark_failed(&id, "source disappeared", false)
-        .unwrap();
     fs::remove_file(&first_source).unwrap();
+    let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
+    assert!(client.next_prepared(&staging).is_err());
     let second_batch = batch(&client);
     assert_eq!(
         client
@@ -1181,10 +1182,7 @@ fn reselecting_failed_unprepared_work_uses_the_new_source_copy() {
             .unwrap(),
         id
     );
-    let prepared = client
-        .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
-        .unwrap()
-        .unwrap();
+    let prepared = client.next_prepared(&staging).unwrap().unwrap();
     assert_eq!(
         prepared.request.content_blake3,
         blake3::hash(b"87654321").to_hex().to_string()
@@ -1199,14 +1197,12 @@ fn automatic_retry_without_prepared_parts_can_refresh_its_source() {
     fs::write(&fresh_source, b"87654321").unwrap();
     let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
     let id = client.enqueue(resource(&first_source, None)).unwrap();
-    client.mark_failed(&id, "source disappeared", true).unwrap();
     fs::remove_file(&first_source).unwrap();
+    let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
+    assert!(client.next_prepared(&staging).is_err());
     assert!(client.needs_resource("asset", "original", 1).unwrap());
     assert_eq!(client.enqueue(resource(&fresh_source, None)).unwrap(), id);
-    let prepared = client
-        .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
-        .unwrap()
-        .unwrap();
+    let prepared = client.next_prepared(&staging).unwrap().unwrap();
     assert_eq!(
         prepared.request.content_blake3,
         blake3::hash(b"87654321").to_hex().to_string()
@@ -1224,7 +1220,7 @@ fn linking_failed_prepared_work_retries_its_existing_parts() {
         .unwrap();
     let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
     let first = client.next_prepared(&staging).unwrap().unwrap();
-    client.mark_failed(&id, "upload rejected", false).unwrap();
+    fail_upload(&client, &id, "upload rejected", false);
     let second_batch = batch(&client);
     assert_eq!(
         client
@@ -1247,12 +1243,18 @@ fn receipt_is_atomic_and_thumbnail_failure_does_not_erase_original_success() {
     let b = batch(&client);
     let input = resource(&source, Some(&b));
     let id = client.enqueue(input.clone()).unwrap();
+    bind_for_receipts(&client);
+    let mut receipt = json!({"op":"receipt","job_id":id,"asset_id":Uuid::new_v4(),
+        "resource_id":Uuid::new_v4(),"content_blake3":blake3::hash(b"12345678").to_hex().to_string()});
+    assert!(matches!(
+        client.transfer(request(receipt.clone())),
+        Err(ClientError::InvalidContract(message)) if message == "receipt has no prepared upload"
+    ));
     let job = client
         .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
         .unwrap()
         .unwrap();
-    client.transfer(request(json!({"op":"bind","server":"https://backup.example","account_id":Uuid::new_v4(),"device_id":Uuid::new_v4()}))).unwrap();
-    let mut receipt = json!({"op":"receipt","job_id":id,"asset_id":Uuid::new_v4(),"resource_id":Uuid::new_v4(),"content_blake3":"wrong"});
+    receipt["content_blake3"] = json!("wrong");
     assert!(client.transfer(request(receipt.clone())).is_err());
     assert_eq!(client.stats().unwrap().complete, 0);
     assert!(job
@@ -1265,16 +1267,12 @@ fn receipt_is_atomic_and_thumbnail_failure_does_not_erase_original_success() {
         .local_parts
         .iter()
         .all(|part| !Path::new(&part.path).exists()));
-    client
-        .mark_failed(&id, "late transport error", true)
-        .unwrap();
+    fail_upload(&client, &id, "late transport error", true);
     let mut thumbnail = input;
     thumbnail.source_resource_id = "thumbnail".into();
     thumbnail.role = "thumbnail".into();
     let thumb = client.enqueue(thumbnail).unwrap();
-    client
-        .mark_failed(&thumb, "thumbnail failed", true)
-        .unwrap();
+    fail_upload(&client, &thumb, "thumbnail failed", true);
     let snapshot = current_presentation(&client);
     let items = &snapshot["items"];
     assert_eq!(items[0]["resources"], 2);
@@ -1333,7 +1331,6 @@ fn completed_receipt_retries_cleanup_without_replacing_saved_identity() {
     assert!(client.transfer(request(conflicting)).is_err());
     client.transfer(request(receipt.clone())).unwrap();
     client.mark_upload(&id, "late-upload").unwrap();
-    client.mark_complete(&id).unwrap();
     drop(client);
 
     fs::remove_file(&generation).unwrap();
@@ -1432,9 +1429,7 @@ fn declared_multiresource_completeness_and_manual_override_are_precise() {
     motion.source_resource_id = "motion".into();
     motion.role = "resource-9".into();
     let motion_id = client.enqueue(motion).unwrap();
-    client
-        .mark_failed(&motion_id, "resource missing", false)
-        .unwrap();
+    fail_upload(&client, &motion_id, "resource missing", false);
     assert_eq!(details()[0]["backup_state"], "failed");
     assert_unbacked_asset();
     client
@@ -1476,7 +1471,7 @@ fn audit_interrupted_upload_requires_failure_transition_on_same_client() {
     client
         .mark_upload(&id, &Uuid::new_v4().to_string())
         .unwrap();
-    // An interrupted owner that skips mark_failed leaves this retained Client stuck.
+    // An interrupted owner that skips fail_upload leaves this retained Client stuck.
     assert!(client.next_prepared(&staging).unwrap().is_none());
     client
         .transfer(request(json!({"op":"retry_batch", "batch_id":b})))
@@ -1491,9 +1486,7 @@ fn audit_interrupted_upload_requires_failure_transition_on_same_client() {
     client
         .transfer(request(json!({"op":"cancel_batch", "batch_id":b})))
         .unwrap();
-    client
-        .mark_failed(&id, "transfer interrupted", true)
-        .unwrap();
+    fail_upload(&client, &id, "transfer interrupted", true);
     assert_eq!(
         client
             .transfer(request(json!({"op":"active", "job_id":id})))
@@ -1509,7 +1502,7 @@ fn audit_interrupted_upload_requires_failure_transition_on_same_client() {
     assert_eq!(resumed.job_id, id);
     assert_eq!(resumed.generation_id, prepared.generation_id);
     assert_eq!(fs::read(&source).unwrap(), b"12345678");
-    println!("AUDIT_IOS_CANCEL_CACHED_CLIENT: uploading skipped after retry; mark_failed restores identical generation");
+    println!("AUDIT_IOS_CANCEL_CACHED_CLIENT: uploading skipped after retry; fail_upload restores identical generation");
 }
 
 #[test]
@@ -1709,7 +1702,6 @@ fn excluded_completed_thumbnail_refresh_cannot_restore_automatic_ownership() {
         "asset_id":Uuid::new_v4(),"resource_id":Uuid::new_v4(),
         "content_blake3":prepared.request.content_blake3})))
         .unwrap();
-    client.mark_complete(&id).unwrap();
     client
         .transfer(request(json!({"op":"gallery","command":{
         "op":"exclude","source_id":"asset","excluded":true}})))
@@ -1772,9 +1764,7 @@ fn newer_version_completion_preserves_original_generation_for_delayed_retry() {
     client
         .mark_upload(&old, &old_prepared.generation_id)
         .unwrap();
-    client
-        .mark_failed(&old, "completion response lost", true)
-        .unwrap();
+    fail_upload(&client, &old, "completion response lost", true);
     fs::write(&source, b"newbytes").unwrap();
     let mut input = resource(&source, None);
     input.modified_ms = 2;
@@ -1782,7 +1772,6 @@ fn newer_version_completion_preserves_original_generation_for_delayed_retry() {
     let new_prepared = client.next_prepared(&staging).unwrap().unwrap();
     assert_eq!(new_prepared.job_id, new);
     client.transfer(request(json!({"op":"receipt","job_id":new,"asset_id":Uuid::new_v4(),"resource_id":Uuid::new_v4(),"content_blake3":new_prepared.request.content_blake3}))).unwrap();
-    client.mark_complete(&new).unwrap();
     // Reopen through the public API to exercise a restart during the retry delay.
     drop(client);
     let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();

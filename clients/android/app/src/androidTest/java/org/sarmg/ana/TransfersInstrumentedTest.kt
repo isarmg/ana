@@ -27,7 +27,9 @@ import java.util.UUID
 class TransfersInstrumentedTest {
     @get:Rule val compose = createComposeRule()
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
-    private val profile = deviceProfileKey("https://fixture.example.com", UUID.randomUUID().toString())
+    private val server = "https://fixture.example.com"
+    private val device = UUID.randomUUID().toString()
+    private val profile = deviceProfileKey(server, device)
     private var media: Uri? = null
     private var source: File? = null
     private var session: TransferStore.Session? = null
@@ -47,7 +49,8 @@ class TransfersInstrumentedTest {
     @Test fun nativeProgressHeadersShowActivePhotosAndRetainCompletedHistory() {
         val config = isolatedConfig(context)
         val connection = config.connection().copy(profile = profile)
-        val storage = TransferStore.open(context, profile).also { session = it }; val handle = storage.handle
+        val storage = TransferStore.bindAccount(context, server, UUID.randomUUID().toString(), device).also { session = it }
+        val handle = storage.handle
         fun presentation() = runBlocking { checkNotNull(TransferStore.presentationUpdate(handle, null)).presentation }
         val bitmap = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.rgb(30, 130, 190)) }
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -69,7 +72,9 @@ class TransfersInstrumentedTest {
         create(finished, 1)
         MediaScanner(context).enqueue(handle, uri.toString(), "primary", "photo", "primary", file, "fixture.png", "image/png", 1, 1, JSONObject(), false, finished, "selected")
         val job = MobileContractV1.requireEnvelope(NativeBridgeV1.next(handle, storage.paths.staging.path)).getJSONObject("value")
-        MobileContractV1.requireEnvelope(NativeBridgeV1.markComplete(handle, job.getString("job_id")))
+        val manifest = JSONObject(job.getJSONObject("request").toString())
+            .put("asset_id", UUID.randomUUID().toString()).put("resource_id", UUID.randomUUID().toString())
+        TransferStore.receipt(handle, job, manifest)
         TransferStore.setItem(handle, finished, "selected", "queued"); create(pending, 6)
         val done = DownloadTransfers.start(profile, "finished.png", 100, asset = cloudFixture(0))
         DownloadTransfers.update(done, 100, "已保存到手机")
