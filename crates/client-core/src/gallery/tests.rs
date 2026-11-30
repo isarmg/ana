@@ -24,8 +24,7 @@ fn transfer(client: &Client, command: Value) -> Result<Value, ClientError> {
     let request = serde_json::from_value(json!({
         "product": MOBILE_PRODUCT, "application_version": MOBILE_APPLICATION_VERSION,
         "revision": MOBILE_REVISION, "state_epoch": MOBILE_STATE_EPOCH, "command": command,
-    }))
-    .unwrap();
+    }))?;
     client.transfer(request)
 }
 fn transfer_snapshot(client: &Client, known_revision: Option<&str>) -> Value {
@@ -38,6 +37,16 @@ fn transfer_snapshot(client: &Client, known_revision: Option<&str>) -> Value {
 
 fn asset(id: Uuid, favorite: bool) -> Value {
     json!({"asset_id":id,"source_asset_id":"local","media_kind":"photo","source_created_at_ms":1,"favorite":favorite,"archived":false,"trashed_at_ms":null,"tag_names":[],"resources":[]})
+}
+fn resource_asset(id: Uuid, favorite: bool, digest: String) -> Value {
+    let mut summary = asset(id, favorite);
+    summary["resources"] = json!([{
+        "resource_id":Uuid::from_u128(4),"role":"primary","filename":"photo.jpg",
+        "mime_type":"image/jpeg","content_size":5,"content_blake3":digest,
+        "storage_encoding":"plain-v1","metadata":null,
+        "manifest_path":"/v1/resources/fixture/manifest","content_path":"/v1/resources/fixture/content"
+    }]);
+    summary
 }
 fn event(sequence: i64, id: Uuid) -> Value {
     json!({"sequence":sequence,"entity_kind":"asset","entity_id":id,"operation":"upsert","changed_at_ms":1})
@@ -89,25 +98,18 @@ fn identical_resource_declarations_keep_transfer_revision() {
 }
 
 #[test]
-fn cached_page_returns_saved_order_and_optional_content_hashes() {
+fn cached_page_returns_saved_order_and_rejects_digestless_rows_without_writing() {
     let root = tempfile::tempdir().unwrap();
     let client = open(&root.path().join("client.sqlite"));
     let first = Uuid::from_u128(3);
     let missing = Uuid::from_u128(2);
     let last = Uuid::from_u128(1);
-    let resource = json!({"resource_id":Uuid::from_u128(4),"role":"primary","filename":"photo.jpg",
-        "mime_type":"image/jpeg","content_size":5,"storage_encoding":"plain-v1","metadata":null,
-        "manifest_path":"/v1/resources/fixture/manifest","content_path":"/v1/resources/fixture/content"});
-    let mut before_hash = asset(first, false);
-    before_hash["resources"] = json!([resource]);
-    let mut with_hash = asset(last, false);
-    let mut resource_with_hash = resource;
-    resource_with_hash["content_blake3"] = json!("a".repeat(64));
-    with_hash["resources"] = json!([resource_with_hash]);
+    let first_summary = resource_asset(first, false, "a".repeat(64));
+    let last_summary = resource_asset(last, false, "b".repeat(64));
     call(
         &client,
         json!({"op":"save_page","query_key":"photos","cursor":null,"next_cursor":"next",
-        "items":[before_hash,asset(missing,false),with_hash,before_hash]}),
+        "items":[first_summary,asset(missing,false),last_summary,first_summary]}),
     )
     .unwrap();
     client
@@ -119,15 +121,113 @@ fn cached_page_returns_saved_order_and_optional_content_hashes() {
         )
         .unwrap();
 
-    let page = call(
+    let read = || {
+        call(
+            &client,
+            json!({"op":"read_page","query_key":"photos","cursor":null}),
+        )
+    };
+    assert_eq!(
+        read().unwrap(),
+        json!({"items":[first_summary,last_summary,first_summary],"next_cursor":"next"})
+    );
+
+    let mut digestless = first_summary.clone();
+    digestless["resources"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("content_blake3");
+    let old_bytes = digestless.to_string();
+    client
+        .lock_connection()
+        .unwrap()
+        .execute(
+            "UPDATE gallery_assets SET summary=?1 WHERE asset_id=?2",
+            params![old_bytes, first.to_string()],
+        )
+        .unwrap();
+    assert!(matches!(read(), Err(ClientError::Serialization(_))));
+    let mut connection = client.lock_connection().unwrap();
+    let (cached_summary, next_cursor) = connection.query_row(
+        "SELECT summary,next_cursor FROM gallery_assets,gallery_pages WHERE asset_id=?1 AND query_key='photos'",
+        params![first.to_string()],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    ).unwrap();
+    assert_eq!(cached_summary, old_bytes);
+    assert_eq!(next_cursor, "next");
+    drop(connection);
+
+    call(
         &client,
-        json!({"op":"read_page","query_key":"photos","cursor":null}),
+        json!({"op":"save_page","query_key":"photos","items":[first_summary,last_summary],
+            "next_cursor":"refreshed"}),
     )
     .unwrap();
     assert_eq!(
-        page,
-        json!({"items":[before_hash,with_hash,before_hash],"next_cursor":"next"})
+        read().unwrap(),
+        json!({"items":[first_summary,last_summary],"next_cursor":"refreshed"})
     );
+}
+
+#[test]
+fn invalid_resource_digest_leaves_cached_pages_and_sync_progress_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let client = open(&root.path().join("client.sqlite"));
+    let first = Uuid::from_u128(1);
+    let second = Uuid::from_u128(2);
+    let original = resource_asset(first, false, "a".repeat(64));
+    let update = resource_asset(first, true, "b".repeat(64));
+    let invalid = resource_asset(second, true, "A".repeat(64));
+    let read = || call(&client, json!({"op":"read_page","query_key":"photos"})).unwrap();
+    let state = || call(&client, json!({"op":"state"})).unwrap();
+    let invalid_digest = |result: Result<Value, ClientError>| {
+        assert!(matches!(result, Err(ClientError::Serialization(error))
+            if error.to_string().contains("invalid resource digest")));
+    };
+
+    call(&client, json!({"op":"begin_snapshot","sequence":10})).unwrap();
+    let started = state();
+    invalid_digest(call(
+        &client,
+        json!({"op":"snapshot_page",
+        "items":[update,invalid],"next_cursor":"uncommitted"}),
+    ));
+    assert_eq!(state(), started);
+    assert_eq!(
+        client
+            .lock_connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM gallery_assets", params![], |row| row
+                .get::<_, i64>(
+                0
+            ),)
+            .unwrap(),
+        0
+    );
+
+    call(&client, json!({"op":"snapshot_page","items":[original]})).unwrap();
+    call(
+        &client,
+        json!({"op":"save_page","query_key":"photos","items":[original]}),
+    )
+    .unwrap();
+    let complete = state();
+    invalid_digest(call(
+        &client,
+        json!({"op":"save_page","query_key":"photos",
+        "items":[update,invalid],"next_cursor":"uncommitted"}),
+    ));
+    invalid_digest(call(
+        &client,
+        sync_page(
+            10,
+            12,
+            vec![event(11, first), event(12, second)],
+            json!({(first.to_string()):update,(second.to_string()):invalid}),
+        ),
+    ));
+    assert_eq!(state(), complete);
+    assert_eq!(read(), json!({"items":[original],"next_cursor":null}));
 }
 
 #[test]

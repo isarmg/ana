@@ -2,7 +2,7 @@ use crate::{
     database::connection::{params, Connection, OptionalExtension, Row, Transaction},
     Client, ClientError,
 };
-use ana_protocol::{AssetSummary, SyncPage};
+use ana_protocol::{AssetSummary, SyncPage, TimelinePage};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::LazyLock};
@@ -571,17 +571,15 @@ impl Client {
                         "SELECT asset.summary FROM json_each(?1) AS item
                          JOIN gallery_assets AS asset ON asset.asset_id = item.value ORDER BY item.key",
                     )?;
+                    // Validate saved resources with the same DTO used for incoming pages.
                     let items = query
                         .query_map(params![ids], |row| row.get::<_, String>(0))?
-                        .map(|summary| Ok(serde_json::from_str::<Value>(&summary?)?))
-                        .collect::<Result<Vec<_>, ClientError>>()?;
-                    Value::Object(serde_json::Map::from_iter([
-                        ("items".into(), Value::Array(items)),
-                        (
-                            "next_cursor".into(),
-                            next.map_or(Value::Null, Value::String),
-                        ),
-                    ]))
+                        .map(|summary| serde_json::from_str(&summary?).map_err(ClientError::from))
+                        .collect::<Result<_, ClientError>>()?;
+                    serde_json::to_value(TimelinePage {
+                        items,
+                        next_cursor: next,
+                    })?
                 } else {
                     Value::Null
                 }

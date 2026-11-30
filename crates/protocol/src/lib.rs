@@ -126,12 +126,25 @@ pub struct ResourceSummary {
     pub filename: String,
     pub mime_type: String,
     pub content_size: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub content_blake3: Option<String>,
+    #[serde(deserialize_with = "resource_digest")]
+    pub content_blake3: String,
     pub storage_encoding: StorageEncoding,
     pub metadata: Option<serde_json::Value>,
     pub manifest_path: String,
     pub content_path: String,
+}
+
+fn resource_digest<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let digest = String::deserialize(deserializer)?;
+    if digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(digest)
+    } else {
+        Err(serde::de::Error::custom("invalid resource digest"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,6 +329,42 @@ mod tests {
         assert!(serde_json::from_str::<EmptyRequest>("{}").is_ok());
         assert!(serde_json::from_str::<EmptyRequest>(r#"{"unknown_field":true}"#).is_err());
         assert!(serde_json::from_str::<EmptyRequest>("").is_err());
+    }
+
+    #[test]
+    fn resource_summary_requires_a_lowercase_blake3_digest() {
+        use serde_json::{from_value, json, to_value, Value};
+
+        let digest = "0123456789abcdef".repeat(4);
+        let mut summary = json!({
+            "resource_id": Uuid::from_u128(1), "role": "primary", "filename": "photo.jpg",
+            "mime_type": "image/jpeg", "content_size": 3, "content_blake3": digest,
+            "storage_encoding": "plain-v1", "metadata": null, "manifest_path": "/manifest",
+            "content_path": "/content"
+        });
+        let resource = from_value::<ResourceSummary>(summary.clone()).unwrap();
+        assert_eq!(resource.content_blake3, digest);
+        assert_eq!(to_value(resource).unwrap(), summary);
+
+        for invalid in [
+            "a".repeat(63),
+            "a".repeat(65),
+            digest.to_ascii_uppercase(),
+            "g".repeat(64),
+            "é".repeat(32),
+        ] {
+            summary["content_blake3"] = json!(invalid);
+            assert_eq!(
+                from_value::<ResourceSummary>(summary.clone())
+                    .unwrap_err()
+                    .to_string(),
+                "invalid resource digest"
+            );
+        }
+        summary["content_blake3"] = Value::Null;
+        assert!(from_value::<ResourceSummary>(summary.clone()).is_err());
+        summary.as_object_mut().unwrap().remove("content_blake3");
+        assert!(from_value::<ResourceSummary>(summary).is_err());
     }
 
     #[test]

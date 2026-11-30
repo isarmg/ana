@@ -79,7 +79,7 @@ private final class VideoByteStream: NoRedirectDelegate, URLSessionDataDelegate,
         var outgoing = URLRequest(url: url)
         outgoing.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         outgoing.setValue("bytes=\(offset)-\(offset + remaining - 1)", forHTTPHeaderField: "Range")
-        if let digest = resource.contentDigest { outgoing.setValue("\"\(digest)\"", forHTTPHeaderField: "If-Range") }
+        outgoing.setValue(resource.contentETag, forHTTPHeaderField: "If-Range")
         outgoing.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         session.dataTask(with: outgoing).resume()
     }

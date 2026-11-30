@@ -51,14 +51,15 @@ class DownloadRestoreInstrumentedTest {
             MediaScanner(context).enqueue(handle, filename, "primary", "photo", "primary", file, filename, "image/png", 1, 1, JSONObject(), false)
             MobileContractV1.requireEnvelope(NativeBridgeV1.next(handle, paths.staging.path)).getJSONObject("value").getJSONObject("request").getString("content_blake3")
         } finally { NativeBridgeV1.close(handle); file.delete(); paths.database.parentFile!!.deleteRecursively(); paths.staging.parentFile!!.deleteRecursively() }
-        val resource = RemoteResource(UUID.randomUUID().toString(), "primary", filename, "image/png", "/fixture-original", bytes.size.toLong(), null)
+        val resource = RemoteResource(UUID.randomUUID().toString(), "primary", filename, "image/png", "/fixture-original", bytes.size.toLong(), null, hash)
         val asset = cloudFixture(0).copy(id = UUID.randomUUID().toString(), resources = listOf(resource))
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val body = if (chain.request().url.encodedPath.startsWith("/v1/resources/")) {
                 JSONObject().put("resource_id", resource.id).put("content_size", if (invalidManifest) resource.contentSize + 1 else resource.contentSize)
                     .put("content_path", resource.contentPath).put("storage_encoding", "plain-v1").put("content_blake3", hash).toString().toResponseBody()
             } else bytes.toResponseBody()
-            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK").body(body).build()
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .header("ETag", resource.originalETag).body(body).build()
         }.build()
         return BackupApi("https://fixture.example.com", "fixture-token", client) to asset
     }

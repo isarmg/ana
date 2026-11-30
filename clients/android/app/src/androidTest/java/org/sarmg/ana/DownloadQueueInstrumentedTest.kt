@@ -16,7 +16,7 @@ class DownloadQueueInstrumentedTest {
     @Test fun reselectingFailedDownloadReplacesItsPendingTileAndCompletesProgress() = runBlocking {
         val profile = "queue-${UUID.randomUUID()}"
         val asset = cloudFixture(0).copy(resources = listOf(
-            RemoteResource("original", "primary", "photo.jpg", "image/jpeg", "/content", 100, null)))
+            RemoteResource("original", "primary", "photo.jpg", "image/jpeg", "/content", 100, null, "a".repeat(64))))
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val entered = listOf(CompletableDeferred<Unit>(), CompletableDeferred<Unit>())
         val release = listOf(CompletableDeferred<Unit>(), CompletableDeferred<Unit>())

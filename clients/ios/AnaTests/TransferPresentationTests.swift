@@ -4,20 +4,46 @@ import XCTest
 @testable import Ana
 
 final class TransferPresentationTests: XCTestCase {
-  func testResourceVersionDistinguishesSameSizeEditsAndValidatesMediaResponse() {
+  func testResourceVersionDistinguishesSameSizeEditsAndValidatesMediaResponse() throws {
     let id = UUID()
     let before = String(repeating: "a", count: 64)
     let after = String(repeating: "b", count: 64)
-    func resource(_ digest: String?) -> RemoteResource {
-      RemoteResource(resourceId: id, role: "primary", filename: "one.jpg", mimeType: "image/jpeg",
-        contentSize: 42, storageEncoding: .plainV1, contentPath: "/content", metadata: nil, contentBlake3: digest)
-    }
-    XCTAssertNotEqual(resource(before).cacheIdentity, resource(after).cacheIdentity)
-    XCTAssertTrue(resource(after).acceptsETag("\"\(after)\"", preview: false))
-    XCTAssertTrue(resource(after).acceptsETag("\"account:\(after):preview1600-v1\"", preview: true))
-    XCTAssertFalse(resource(after).acceptsETag("\"account:\(before):preview1600-v1\"", preview: true))
-    XCTAssertFalse(resource(after).acceptsETag(nil, preview: false))
-    XCTAssertTrue(resource(nil).acceptsETag(nil, preview: false))
+    let previous = try resource(id: id, digest: before)
+    let current = try resource(id: id, digest: after)
+    let account = UUID().uuidString.lowercased()
+    let content = "\"\(after)\""
+    let preview = "\"\(account):\(after):preview1600-v1\""
+    XCTAssertNotEqual(previous.cacheIdentity, current.cacheIdentity)
+    XCTAssertEqual(current.contentETag, content)
+    XCTAssertTrue(current.acceptsETag(content, preview: false))
+    XCTAssertTrue(current.acceptsETag(preview, preview: true))
+    XCTAssertFalse(current.acceptsETag(previous.contentETag, preview: false))
+    XCTAssertFalse(current.acceptsETag(preview, preview: false))
+    XCTAssertFalse(current.acceptsETag(content, preview: true))
+    XCTAssertFalse(current.acceptsETag("\"\(account):\(before):preview1600-v1\"", preview: true))
+    XCTAssertFalse(current.acceptsETag(nil, preview: false))
+    XCTAssertFalse(current.acceptsETag(nil, preview: true))
+  }
+
+  func testResourceDecodeRejectsMissingAndInvalidDigests() {
+    XCTAssertThrowsError(try resource(digest: nil))
+    let malformed: [Any] = [
+      NSNull(), 42, "", String(repeating: "a", count: 63), String(repeating: "a", count: 65),
+      String(repeating: "A", count: 64), String(repeating: "a", count: 63) + "/", String(repeating: "ａ", count: 64),
+    ]
+    for digest in malformed { XCTAssertThrowsError(try resource(digest: digest)) }
+  }
+
+  private func resource(id: UUID = UUID(), size: UInt64 = 42, digest: Any?) throws -> RemoteResource {
+    var payload: [String: Any] = [
+      "resource_id": id.uuidString, "role": "primary", "filename": "one.jpg", "mime_type": "image/jpeg",
+      "content_size": size, "storage_encoding": "plain-v1", "manifest_path": "/v1/resources/\(id)",
+      "content_path": "/v1/resources/\(id)/content", "metadata": NSNull(),
+    ]
+    payload["content_blake3"] = digest
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    return try decoder.decode(RemoteResource.self, from: JSONSerialization.data(withJSONObject: payload))
   }
 
   func testRateUsesRecentBytesAndDecaysWhenTransferStalls() {
@@ -159,14 +185,12 @@ final class TransferPresentationTests: XCTestCase {
     XCTAssertTrue(coordinator.downloads[0].isCompleted)
     XCTAssertEqual(TransferProgress.download(coordinator.downloads), 1.0 / 3, accuracy: 0.001)
   }
-  @MainActor func testReselectingFailedDownloadReplacesPendingTileAndCompletesProgress() {
+  @MainActor func testReselectingFailedDownloadReplacesPendingTileAndCompletesProgress() throws {
     let coordinator = BackupCoordinator()
     defer { coordinator.applyAccountState(AccountState()) }
     let asset = RemoteAsset(assetId: UUID(), sourceAssetId: "retry", mediaKind: "photo",
       sourceCreatedAtMs: 0, favorite: false, archived: false, trashedAtMs: nil, tagNames: [],
-      resources: [RemoteResource(resourceId: UUID(), role: "primary", filename: "one.jpg",
-        mimeType: "image/jpeg", contentSize: 100, storageEncoding: .plainV1,
-        contentPath: "/content", metadata: nil)])
+      resources: [try resource(size: 100, digest: String(repeating: "b", count: 64))])
     let failed = DownloadTransfer(id: UUID(), name: "one.jpg", total: 100, bytes: 50,
       phase: "下载失败：fixture", asset: asset)
     coordinator.downloads = [failed]

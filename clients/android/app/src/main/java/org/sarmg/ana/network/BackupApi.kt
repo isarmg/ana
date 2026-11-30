@@ -112,19 +112,15 @@ class BackupApi(
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     internal fun videoFactory(resource: RemoteResource): androidx.media3.datasource.DataSource.Factory {
-        val headers = mutableMapOf("Authorization" to "Bearer $bearerToken")
-        val digest = resource.contentDigest
-        val mediaClient = if (digest == null) client else {
-            headers["If-Range"] = "\"$digest\""
-            client.newBuilder().addNetworkInterceptor { chain ->
-                val response = chain.proceed(chain.request())
-                if (response.isSuccessful && !resource.acceptsETag(response.header("ETag"), preview = false)) {
-                    response.close()
-                    throw java.io.IOException("云端资源已更新，请刷新图库后重试")
-                }
-                response
-            }.build()
-        }
+        val headers = mapOf("Authorization" to "Bearer $bearerToken", "If-Range" to resource.originalETag)
+        val mediaClient = client.newBuilder().addNetworkInterceptor { chain ->
+            val response = chain.proceed(chain.request())
+            if (response.isSuccessful && !resource.acceptsETag(response.header("ETag"), preview = false)) {
+                response.close()
+                throw java.io.IOException("云端资源已更新，请刷新图库后重试")
+            }
+            response
+        }.build()
         return androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(mediaClient).setDefaultRequestProperties(headers)
     }
 
@@ -181,7 +177,8 @@ class BackupApi(
         jsonRequest("$serverUrl/v1/tags/$tagId/assets/$assetId", "DELETE", "{}", expectJson = false)
     }
 
-    suspend fun downloadCancellable(path: String, output: OutputStream, acceptETag: ((String?) -> Boolean)? = null): Unit = suspendCancellableCoroutine { continuation ->
+    internal suspend fun downloadCancellable(resource: RemoteResource, output: OutputStream, preview: Boolean = false): Unit = suspendCancellableCoroutine { continuation ->
+        val path = if (preview) "/v1/resources/${resource.id}/preview" else resource.contentPath
         val request = authenticated(Request.Builder().url(resolve(path))).get().build()
         val call = client.newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
@@ -193,7 +190,7 @@ class BackupApi(
                 try {
                     response.use {
                         check(it.isSuccessful) { "下载失败：${it.code}" }
-                        check(acceptETag?.invoke(it.header("ETag")) != false) { "云端资源已更新，请刷新图库后重试" }
+                        check(resource.acceptsETag(it.header("ETag"), preview)) { "云端资源已更新，请刷新图库后重试" }
                         it.body.byteStream().use { input -> input.copyTo(output) }
                     }
                     if (continuation.isActive) continuation.resume(Unit)

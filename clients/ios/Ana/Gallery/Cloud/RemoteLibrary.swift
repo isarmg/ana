@@ -6,6 +6,21 @@ enum StorageEncoding: String, Codable {
 }
 
 struct RemoteResource: Decodable, Identifiable {
+    private struct Digest: Decodable {
+        let value: String
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            let value = try container.decode(String.self)
+            guard value.utf8.count == 64,
+                value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                throw DecodingError.dataCorruptedError(in: container,
+                    debugDescription: "Expected a 64-character lowercase BLAKE3 digest")
+            }
+            self.value = value
+        }
+    }
+
     let resourceId: UUID
     let role: String
     let filename: String
@@ -14,17 +29,15 @@ struct RemoteResource: Decodable, Identifiable {
     let storageEncoding: StorageEncoding
     let contentPath: String
     let metadata: JSONValue?
-    var contentBlake3: String? = nil
+    private let contentBlake3: Digest
 
     var id: UUID { resourceId }
-    var contentDigest: String? {
-        contentBlake3.flatMap { $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } ? $0 : nil }
-    }
-    var cacheIdentity: String { "\(id)-\(contentDigest ?? "unversioned")" }
+    var contentDigest: String { contentBlake3.value }
+    var cacheIdentity: String { "\(id)-\(contentDigest)" }
+    var contentETag: String { "\"\(contentDigest)\"" }
 
     func acceptsETag(_ etag: String?, preview: Bool) -> Bool {
-        guard let digest = contentDigest else { return true }
-        return preview ? etag?.hasSuffix(":\(digest):preview1600-v1\"") == true : etag == "\"\(digest)\""
+        preview ? etag?.hasSuffix(":\(contentDigest):preview1600-v1\"") == true : etag == contentETag
     }
 }
 
@@ -193,7 +206,7 @@ struct RemoteLibrary {
         let integrity: ResourceIntegrity = try await get("/v1/resources/\(resource.id)")
         guard integrity.resourceId == resource.id, integrity.contentSize == resource.contentSize,
             integrity.contentPath == resource.contentPath, integrity.storageEncoding == .plainV1,
-            resource.contentDigest == nil || integrity.contentBlake3 == resource.contentDigest else {
+            integrity.contentBlake3 == resource.contentDigest else {
             throw CoordinatorFailure.message("云端资源已更新，请刷新图库后重试")
         }
         guard let maximum = Int64(exactly: resource.contentSize) else {

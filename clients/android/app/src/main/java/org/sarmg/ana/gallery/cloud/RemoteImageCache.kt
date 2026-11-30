@@ -107,9 +107,8 @@ internal object RemoteImageCache {
     catch (_: Exception) { file.delete(); false }
 
     private suspend fun download(api: BackupApi, resource: RemoteResource, file: File, maximum: Long, preview: Boolean) {
-        val path = if (preview) "/v1/resources/${resource.id}/preview" else resource.contentPath
         file.outputStream().use { output ->
-            api.downloadCancellable(path, object : FilterOutputStream(output) {
+            api.downloadCancellable(resource, object : FilterOutputStream(output) {
                 private var bytes = 0L
                 override fun write(buffer: ByteArray, offset: Int, length: Int) {
                     bytes += length
@@ -120,7 +119,7 @@ internal object RemoteImageCache {
                     check(++bytes <= maximum) { "图片超过缓存上限" }
                     out.write(value)
                 }
-            }) { etag -> resource.acceptsETag(etag, preview) }
+            }, preview = preview)
         }
     }
 }

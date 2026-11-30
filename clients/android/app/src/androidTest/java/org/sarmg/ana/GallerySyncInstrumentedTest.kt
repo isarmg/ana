@@ -12,6 +12,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -21,6 +22,24 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class GallerySyncInstrumentedTest {
+    @Test fun resourceSummaryRequiresAStringWithTheCurrentDigestFormat() {
+        val asset = summary(UUID.randomUUID().toString())
+        val resource = JSONObject().put("resource_id", UUID.randomUUID().toString())
+            .put("role", "primary").put("filename", "fixture.jpg").put("mime_type", "image/jpeg")
+            .put("content_path", "/fixture-content").put("content_size", 1).put("storage_encoding", "plain-v1")
+        asset.put("resources", JSONArray().put(resource))
+        assertThrows(IllegalStateException::class.java) { RemoteLibrary.parseAsset(asset) }
+        for (invalid in listOf(JSONObject.NULL, 123)) {
+            resource.put("content_blake3", invalid)
+            assertThrows(IllegalStateException::class.java) { RemoteLibrary.parseAsset(asset) }
+        }
+        resource.put("content_blake3", "A".repeat(64))
+        assertThrows(IllegalArgumentException::class.java) { RemoteLibrary.parseAsset(asset) }
+        val digest = "a".repeat(64)
+        resource.put("content_blake3", digest)
+        assertEquals(digest, RemoteLibrary.parseAsset(asset).resources.single().contentBlake3)
+    }
+
     @Test fun syncRequestsOneExpandedPagePerCursor() = runBlocking {
         withStore { context, profile, handle ->
             val asset = UUID.randomUUID().toString()

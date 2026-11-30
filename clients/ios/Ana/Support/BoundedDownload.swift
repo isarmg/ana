@@ -4,7 +4,7 @@ import Foundation
 final class BoundedDownload: NoRedirectDelegate, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let maximum: Int64
-    private let acceptETag: ((String?) -> Bool)?
+    private let acceptETag: (String?) -> Bool
     private let progress: ((Int64) -> Void)?
     private var lastProgressUpdate = ProcessInfo.processInfo.systemUptime
     private let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -15,10 +15,10 @@ final class BoundedDownload: NoRedirectDelegate, URLSessionDataDelegate, @unchec
     private var cancelled = false
     private var count: Int64 = 0
     private var expected: Int64 = -1
-    init(maximum: Int64, acceptETag: ((String?) -> Bool)?, progress: ((Int64) -> Void)?) {
+    private init(maximum: Int64, acceptETag: @escaping (String?) -> Bool, progress: ((Int64) -> Void)?) {
         self.maximum = maximum; self.acceptETag = acceptETag; self.progress = progress
     }
-    static func fetch(_ request: URLRequest, maximum: Int64, acceptETag: ((String?) -> Bool)? = nil,
+    static func fetch(_ request: URLRequest, maximum: Int64, acceptETag: @escaping (String?) -> Bool,
         progress: ((Int64) -> Void)? = nil) async throws -> URL {
         let download = BoundedDownload(maximum: maximum, acceptETag: acceptETag, progress: progress)
         return try await withTaskCancellationHandler {
@@ -50,7 +50,7 @@ final class BoundedDownload: NoRedirectDelegate, URLSessionDataDelegate, @unchec
             response.expectedContentLength <= maximum else {
             completionHandler(.cancel); finish(CoordinatorFailure.message("图片请求失败或超过缓存预算")); return
         }
-        guard acceptETag?(http.value(forHTTPHeaderField: "ETag")) != false else {
+        guard acceptETag(http.value(forHTTPHeaderField: "ETag")) else {
             completionHandler(.cancel); finish(CoordinatorFailure.message("云端资源已更新，请刷新图库后重试")); return
         }
         expected = response.expectedContentLength; completionHandler(.allow)

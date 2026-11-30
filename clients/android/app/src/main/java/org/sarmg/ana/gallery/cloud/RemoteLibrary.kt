@@ -16,14 +16,17 @@ data class RemoteResource(
     val contentPath: String,
     val contentSize: Long,
     val metadata: JSONObject?,
-    val contentBlake3: String? = null,
+    val contentBlake3: String,
 ) {
-    val contentDigest: String? get() = contentBlake3?.takeIf(digestPattern::matches)
-    val cacheIdentity: String get() = "$id-${contentDigest ?: "unversioned"}"
+    init {
+        require(digestPattern.matches(contentBlake3)) { "服务器返回无效的资源校验值" }
+    }
+
+    val cacheIdentity: String get() = "$id-$contentBlake3"
+    val originalETag: String get() = "\"$contentBlake3\""
 
     fun acceptsETag(etag: String?, preview: Boolean): Boolean {
-        val digest = contentDigest ?: return true
-        return if (preview) etag?.endsWith(":$digest:preview1600-v1\"") == true else etag == "\"$digest\""
+        return if (preview) etag?.endsWith(":$contentBlake3:preview1600-v1\"") == true else etag == originalETag
     }
 
     private companion object { val digestPattern = Regex("[0-9a-f]{64}") }
@@ -61,9 +64,8 @@ object RemoteLibrary {
                 manifest.getLong("content_size") == resource.contentSize &&
                 manifest.getString("content_path") == resource.contentPath &&
                 manifest.getString("storage_encoding") == "plain-v1") { "云端资源已更新，请刷新图库后重试" }
-            val expectedHash = manifest.getString("content_blake3")
-            check(expectedHash.matches(Regex("[0-9a-f]{64}"))) { "服务器返回无效的资源校验值" }
-            check(resource.contentDigest == null || expectedHash == resource.contentDigest) { "云端资源已更新，请刷新图库后重试" }
+        val expectedHash = resource.contentBlake3
+        check(manifest.opt("content_blake3") == expectedHash) { "云端资源已更新，请刷新图库后重试" }
             check(resource.contentSize >= 0 &&
                 resource.contentSize <= (context.cacheDir.usableSpace - 128L * 1024 * 1024).coerceAtLeast(0)) {
                 "暂存空间不足，无法验证原件"
@@ -73,7 +75,7 @@ object RemoteLibrary {
             temporary = downloaded
             downloaded.outputStream().use { output ->
                 var bytes = 0L; var lastUpdate = System.nanoTime()
-                api.downloadCancellable(resource.contentPath, object : java.io.FilterOutputStream(output) {
+                api.downloadCancellable(resource, object : java.io.FilterOutputStream(output) {
                     private fun add(count: Int) {
                         bytes += count
                         check(bytes <= resource.contentSize) { "原件下载超过预期长度" }
@@ -92,7 +94,7 @@ object RemoteLibrary {
                         add(1)
                         out.write(value)
                     }
-                }) { resource.acceptsETag(it, preview = false) }
+                })
                 check(bytes == resource.contentSize) { "原件下载长度不匹配" }
                 DownloadTransfers.update(transfer, bytes)
             }
@@ -178,7 +180,7 @@ object RemoteLibrary {
                             contentPath = resource.getString("content_path"),
                             contentSize = resource.getLong("content_size"),
                             metadata = resource.optJSONObject("metadata"),
-                            contentBlake3 = resource.opt("content_blake3") as? String,
+                            contentBlake3 = resource.opt("content_blake3") as? String ?: error("服务器返回无效的资源校验值"),
                         ),
                     )
                 }

@@ -10,6 +10,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BackupApiResourceBoundaryTest {
+    private val resource = RemoteResource("fixture", "primary", "media.jpg", "image/jpeg", "/image", 7, null, "a".repeat(64))
+
     @Test fun onlySameOriginResourcesAreAcceptedForHttps() {
         val api = BackupApi("https://backup.example.test", "secret")
         assertEquals("https://backup.example.test/v1/resources/id/content", api.resolve("/v1/resources/id/content"))
@@ -51,8 +53,36 @@ class BackupApiResourceBoundaryTest {
         }.build()
         val output = ByteArrayOutputStream()
         val api = BackupApi("https://backup.example.test/", "secret", client)
-        assertThrows(IllegalStateException::class.java) { runBlocking { api.downloadCancellable("/image", output) } }
+        assertThrows(IllegalStateException::class.java) { runBlocking { api.downloadCancellable(resource, output) } }
         assertEquals(1, requests)
         assertEquals(0, output.size())
+    }
+
+    @Test fun resourceDownloadsRequireTheRepresentationETagBeforeWriting() {
+        val previewTag = "\"account:${resource.contentBlake3}:preview1600-v1\""
+        for ((preview, etag, accepted) in listOf(
+            Triple(false, resource.originalETag, true), Triple(false, null, false), Triple(false, previewTag, false),
+            Triple(true, previewTag, true), Triple(true, resource.originalETag, false), Triple(true, null, false),
+        )) {
+            var received: okhttp3.Request? = null
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                received = request
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .apply { etag?.let { header("ETag", it) } }.body("fixture".toResponseBody()).build()
+            }.build()
+            val api = BackupApi("https://backup.example.test", "secret", client)
+            val output = ByteArrayOutputStream()
+            if (accepted) {
+                runBlocking { api.downloadCancellable(resource, output, preview) }
+                assertEquals("fixture", output.toString("UTF-8"))
+            } else {
+                assertThrows(IllegalStateException::class.java) { runBlocking { api.downloadCancellable(resource, output, preview) } }
+                assertEquals(0, output.size())
+            }
+            val request = checkNotNull(received)
+            assertEquals(if (preview) "/v1/resources/fixture/preview" else "/image", request.url.encodedPath)
+            assertNull(request.header("If-Range"))
+        }
     }
 }

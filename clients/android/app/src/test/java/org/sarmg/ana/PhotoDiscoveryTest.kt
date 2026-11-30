@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -29,14 +30,16 @@ class PhotoDiscoveryTest {
     }
 
     @Test fun resourceVersionDistinguishesSameSizeEditsAndValidatesMediaResponse() {
-        val original = RemoteResource("resource", "primary", "photo.jpg", "image/jpeg", "/content", 42, null)
-        val before = original.copy(contentBlake3 = "a".repeat(64))
+        val before = RemoteResource("resource", "primary", "photo.jpg", "image/jpeg", "/content", 42, null, "a".repeat(64))
         val after = before.copy(contentBlake3 = "b".repeat(64))
         assertNotEquals(before.cacheIdentity, after.cacheIdentity)
         assertTrue(after.acceptsETag("\"${after.contentBlake3}\"", preview = false))
         assertTrue(after.acceptsETag("\"account:${after.contentBlake3}:preview1600-v1\"", preview = true))
         assertFalse(after.acceptsETag("\"account:${before.contentBlake3}:preview1600-v1\"", preview = true))
         assertFalse(after.acceptsETag(null, preview = false))
-        assertTrue(original.acceptsETag(null, preview = false))
+        assertFalse(after.acceptsETag(null, preview = true))
+        for (invalid in listOf("", "a".repeat(63), "A".repeat(64), "g".repeat(64), "０".repeat(64))) {
+            assertThrows(IllegalArgumentException::class.java) { before.copy(contentBlake3 = invalid) }
+        }
     }
 }
