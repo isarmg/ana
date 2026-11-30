@@ -31,7 +31,7 @@
 Rust 核心的连接锁若因操作 panic 中毒，后续读取、入队、上传状态变更、图库或批次变更均返回 `StateLockPoisoned`。宿主应关闭当前 session 并重新打开本地数据库；继续使用该 session 不会越过锁失败。未提交 SQLite 事务会回滚，重开后按已验证的当前记录恢复，不把中断内存当作可继续的状态。
 
 
-软件发行基线与持久合同均为 1.0.0，移动 JSON、SQLite 结构 revision 与 ABI 均为 1，epoch 为 `ana-mobile-v1`。当前 schema hash 严格绑定 DDL：版本数字相同但指纹、字段或状态身份不符的数据库也保留原位并明确拒绝打开，不迁移、不删除、不静默重置。应用数据与队列不能按“清缓存”操作删除。
+数据库校验使用 `ana-mobile-v1`、SQLite revision 1 和当前结构的 SHA-256 指纹。校验失败时，应用保留原数据库并报告错误。软件、JSON 和原生 ABI 版本分别列在[移动协议与状态身份](reference/protocol-and-state.md)。
 
 
 ## 凭据和退役
