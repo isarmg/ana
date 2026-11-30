@@ -112,9 +112,12 @@ class BackupApi(
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     internal fun videoFactory(resource: RemoteResource): androidx.media3.datasource.DataSource.Factory {
-        val headers = mapOf("Authorization" to "Bearer $bearerToken", "If-Range" to resource.originalETag)
+        val headers = mapOf("Authorization" to "Bearer $bearerToken")
         val mediaClient = client.newBuilder().addNetworkInterceptor { chain ->
-            val response = chain.proceed(chain.request())
+            val request = chain.request()
+            val response = chain.proceed(if (request.header("Range") == null) request else {
+                request.newBuilder().header("If-Range", resource.originalETag).build()
+            })
             if (response.isSuccessful && !resource.acceptsETag(response.header("ETag"), preview = false)) {
                 response.close()
                 throw java.io.IOException("云端资源已更新，请刷新图库后重试")

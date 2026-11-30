@@ -31,8 +31,17 @@ class HttpServerInstrumentedTest {
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     @Test fun videoRangesSendTheOriginalValidatorAndRejectChangedContent() {
         val resource = RemoteResource("original", "primary", "fixture.mp4", "video/mp4", "/resource", 7, null, "a".repeat(64))
+        val fullHeaders = exchange("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nETag: ${resource.originalETag}\r\nConnection: close\r\n\r\nfixture") { port ->
+            val api = BackupApi("http://127.0.0.1:$port", "local-test-token")
+            val source = api.videoFactory(resource).createDataSource()
+            val full = DataSpec.Builder().setUri(Uri.parse(api.resolve(resource.contentPath))).build()
+            try { assertEquals(7L, source.open(full)) }
+            finally { source.close() }
+        }
+        assertTrue(fullHeaders.none { it.startsWith("Range:", ignoreCase = true) || it.startsWith("If-Range:", ignoreCase = true) })
+
         for (etag in listOf(resource.originalETag, "\"${"b".repeat(64)}\"")) {
-            val headers = exchange("HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 1-3/7\r\nETag: $etag\r\nConnection: close\r\n\r\nixu") { port ->
+            val headers = exchange("HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 1-3/7\r\nETag: $etag\r\nConnection: close\r\n\r\nabc") { port ->
                 val api = BackupApi("http://127.0.0.1:$port", "local-test-token")
                 val source = api.videoFactory(resource).createDataSource()
                 val range = DataSpec.Builder().setUri(Uri.parse(api.resolve(resource.contentPath))).setPosition(1).setLength(3).build()
