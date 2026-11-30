@@ -8,10 +8,10 @@ ana 支持 iOS 27.0 及以上的设备。使用 Mac 从源码构建。
 
 ### 安装发行包
 
-在 [GitHub Releases](https://github.com/isarmg/ana/releases) 下载 `ana-ios-1.0.6-unsigned.ipa` 与同版 `SHA256SUMS`。IPA 未签名。先计算 SHA-256，与同版 `SHA256SUMS` 对应行核对：
+在 [GitHub Releases](https://github.com/isarmg/ana/releases) 下载 `ana-ios-1.0.7-unsigned.ipa` 与同版 `SHA256SUMS`。IPA 未签名。先计算 SHA-256，与同版 `SHA256SUMS` 对应行核对：
 
 ```sh
-shasum -a 256 ./ana-ios-1.0.6-unsigned.ipa
+shasum -a 256 ./ana-ios-1.0.7-unsigned.ipa
 ```
 
 使用自己的有效 Apple 签名身份和适用于目标设备的 provisioning 完成签名，再通过 Xcode、Apple Configurator 或已有受管理部署流程安装。仓库提供未签名包，具体证书与设备准入由所选 Apple 部署方式决定。
