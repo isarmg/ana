@@ -26,10 +26,11 @@ fn batch(client: &Client) -> String {
     id
 }
 fn current_presentation(client: &Client) -> Value {
-    client
+    let mut response = client
         .transfer(request(json!({"op":"presentation_snapshot_if_changed"})))
-        .unwrap()["snapshot"]
-        .take()
+        .unwrap();
+    assert!(response.get("next_cursor").is_none(), "expected one page");
+    response["snapshot"].take()
 }
 fn resource(path: &Path, batch: Option<&str>) -> EnqueueResource {
     EnqueueResource {
@@ -197,11 +198,14 @@ fn batch_activity_requires_a_noncancelled_batch_with_items() {
         let active = client
             .transfer(request(json!({"op":"batch_active","batch_id":id})))
             .unwrap();
-        let items = client
-            .transfer(request(json!({"op":"items","batch_id":id})))
-            .unwrap();
+        let snapshot = current_presentation(&client);
+        let presented = snapshot["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["batch_id"] == id);
         assert_eq!(active, Value::Bool(expected));
-        assert_eq!(active, Value::Bool(!items.as_array().unwrap().is_empty()));
+        assert_eq!(active, Value::Bool(presented));
     };
     check(&Uuid::new_v4().to_string(), false);
     check(&batch_id, true);
@@ -268,11 +272,7 @@ fn automatic_uploads_group_resources_keep_completed_photos_and_exclude_manual_du
     let mut second = resource(&source, None);
     second.source_asset_id = "second".into();
     client.enqueue(second).unwrap();
-    let list = || {
-        client
-            .transfer(request(json!({"op":"automatic_uploads"})))
-            .unwrap()
-    };
+    let list = || current_presentation(&client)["automatic_uploads"].take();
     let rows = list();
     assert_eq!(rows.as_array().unwrap().len(), 2);
     assert_eq!(rows[0]["asset"], "asset");
@@ -302,31 +302,12 @@ fn automatic_uploads_group_resources_keep_completed_photos_and_exclude_manual_du
     assert_eq!(list()[0]["complete"], 1);
     assert_eq!(list()[0]["upload_error"], "thumbnail failure");
     client.mark_complete(&thumb).unwrap();
-    let completed = list();
+    let snapshot = current_presentation(&client);
+    let completed = &snapshot["automatic_uploads"];
     assert_eq!(completed.as_array().unwrap().len(), 1);
     assert_eq!(completed[0]["asset"], "asset");
     assert_eq!(completed[0]["complete"], 2);
-    let snapshot = current_presentation(&client);
-    assert_eq!(snapshot["automatic_uploads"], completed);
     assert_eq!(snapshot["items"][0]["batch_id"], selected);
-}
-
-#[test]
-fn equal_timestamp_batches_have_a_stable_insertion_order() {
-    let root = tempfile::tempdir().unwrap();
-    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
-    let first = batch(&client);
-    let second = batch(&client);
-    let third = batch(&client);
-    client
-        .lock_connection()
-        .unwrap()
-        .execute("UPDATE backup_batches SET created_at_ms=1", params![])
-        .unwrap();
-    let rows = client.transfer(request(json!({"op":"batches"}))).unwrap();
-    assert_eq!(rows[0]["id"], third);
-    assert_eq!(rows[1]["id"], second);
-    assert_eq!(rows[2]["id"], first);
 }
 
 #[test]
@@ -349,35 +330,30 @@ fn presentation_snapshot_keeps_fifo_and_honors_cancelled_batches() {
         .execute("UPDATE backup_batches SET created_at_ms=1", params![])
         .unwrap();
     let snapshot = current_presentation(&client);
-    let mut legacy = client.transfer(request(json!({"op":"batches"}))).unwrap();
-    legacy.as_array_mut().unwrap().reverse();
-    assert_eq!(snapshot["batches"], legacy);
-    assert_eq!(snapshot["batches"][1]["cancelled"], true);
-    let rows = snapshot["items"].as_array().unwrap();
     assert_eq!(
-        rows.iter()
-            .map(|row| row["id"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["z", "a", "selected"]
+        snapshot["batches"],
+        json!([
+            {"id":first,"created_at_ms":1,"cancelled":false,"items":2,"complete":0},
+            {"id":cancelled,"created_at_ms":1,"cancelled":true,"items":1,"complete":0},
+            {"id":last,"created_at_ms":1,"cancelled":false,"items":1,"complete":0},
+        ])
     );
-    assert_eq!(rows[2]["batch_id"], last);
-    for id in [first, cancelled, last] {
-        let items = rows
+    assert_eq!(
+        snapshot["items"]
+            .as_array()
+            .unwrap()
             .iter()
-            .filter(|row| row["batch_id"] == id)
-            .map(|row| {
-                let mut item = row.as_object().unwrap().clone();
-                item.remove("batch_id");
-                Value::Object(item)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            client
-                .transfer(request(json!({"op":"items","batch_id":id})))
-                .unwrap(),
-            Value::Array(items)
-        );
-    }
+            .map(|row| (
+                row["batch_id"].as_str().unwrap(),
+                row["id"].as_str().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (first.as_str(), "z"),
+            (first.as_str(), "a"),
+            (last.as_str(), "selected")
+        ]
+    );
 }
 
 #[test]
@@ -629,7 +605,7 @@ fn clearing_completed_batch_preserves_receipts_originals_and_other_batches_after
     drop(client);
 
     let reopened = Client::open(&db, config()).unwrap();
-    let batches = reopened.transfer(request(json!({"op":"batches"}))).unwrap();
+    let batches = current_presentation(&reopened)["batches"].take();
     assert_eq!(batches.as_array().unwrap().len(), 1);
     assert_eq!(batches[0]["id"], other);
     assert!(!reopened.needs_resource("asset", "original", 1).unwrap());
@@ -714,21 +690,12 @@ fn clearing_incomplete_batch_is_rejected_without_removing_any_work() {
         ))
         .unwrap();
     assert!(clear().is_err()); // Failed preparation must still be retryable.
-    let items = client
-        .transfer(request(json!({"op":"items","batch_id":id})))
-        .unwrap();
+    let snapshot = current_presentation(&client);
+    let items = &snapshot["items"];
     assert_eq!(items[0]["resources"], 2);
     assert_eq!(items[0]["complete"], 2);
     assert_eq!(items[0]["state"], "blocked");
-    assert_eq!(
-        client
-            .transfer(request(json!({"op":"batches"})))
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(snapshot["batches"].as_array().unwrap().len(), 1);
 }
 #[test]
 fn repeat_selection_preserves_upload_and_parts_across_restart() {
@@ -770,9 +737,7 @@ fn repeat_selection_preserves_upload_and_parts_across_restart() {
         .iter()
         .all(|p| Path::new(&p.path).exists()));
     assert_eq!(
-        client
-            .transfer(request(json!({"op":"batches"})))
-            .unwrap()
+        current_presentation(&client)["batches"]
             .as_array()
             .unwrap()
             .len(),
@@ -1310,9 +1275,8 @@ fn receipt_is_atomic_and_thumbnail_failure_does_not_erase_original_success() {
     client
         .mark_failed(&thumb, "thumbnail failed", true)
         .unwrap();
-    let items = client
-        .transfer(request(json!({"op":"items","batch_id":b})))
-        .unwrap();
+    let snapshot = current_presentation(&client);
+    let items = &snapshot["items"];
     assert_eq!(items[0]["resources"], 2);
     assert_eq!(items[0]["complete"], 1);
     assert_eq!(items[0]["originals_complete"], 1);
@@ -1396,14 +1360,28 @@ fn completed_receipt_retries_cleanup_without_replacing_saved_identity() {
 
 #[test]
 fn transfer_contract_rejects_unknown_fields_and_unsupported_identity() {
-    assert!(
-        serde_json::from_value::<TransferCommand>(json!({"op":"batches","unknown":true})).is_err()
-    );
+    assert!(serde_json::from_value::<TransferCommand>(json!({
+        "op":"presentation_snapshot_if_changed","unknown":true
+    }))
+    .is_err());
     let root = tempfile::tempdir().unwrap();
     let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
-    let mut unsupported = request(json!({"op":"batches"}));
+    let mut unsupported = request(json!({"op":"presentation_snapshot_if_changed"}));
     unsupported.state_epoch = "fixture-state-epoch".into();
     assert!(client.transfer(unsupported).is_err());
+}
+
+#[test]
+fn transfer_contract_rejects_retired_unpaged_reads() {
+    for command in [
+        json!({"op":"batches"}),
+        json!({"op":"items","batch_id":Uuid::new_v4()}),
+        json!({"op":"automatic_uploads"}),
+    ] {
+        let request = json!({"product":MOBILE_PRODUCT,"application_version":MOBILE_APPLICATION_VERSION,
+            "revision":MOBILE_REVISION,"state_epoch":MOBILE_STATE_EPOCH,"command":command});
+        assert!(serde_json::from_value::<TransferRequest>(request).is_err());
+    }
 }
 #[test]
 fn declared_multiresource_completeness_and_manual_override_are_precise() {
@@ -1619,15 +1597,11 @@ fn cancelling_and_restoring_a_batch_preserves_count_and_shared_automatic_work() 
     client
         .transfer(request(json!({"op":"cancel_batch","batch_id":selected})))
         .unwrap();
-    let rows = client.transfer(request(json!({"op":"batches"}))).unwrap();
+    let snapshot = current_presentation(&client);
+    let rows = &snapshot["batches"];
     assert_eq!(rows[0]["items"], 2);
     assert_eq!(rows[0]["cancelled"], true);
-    assert!(client
-        .transfer(request(json!({"op":"items","batch_id":selected})))
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert_eq!(snapshot["items"], json!([]));
     assert_eq!(
         client
             .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
@@ -1641,9 +1615,7 @@ fn cancelling_and_restoring_a_batch_preserves_count_and_shared_automatic_work() 
         .transfer(request(json!({"op":"retry_batch","batch_id":selected})))
         .unwrap();
     assert_eq!(
-        client
-            .transfer(request(json!({"op":"items","batch_id":selected})))
-            .unwrap()
+        current_presentation(&client)["items"]
             .as_array()
             .unwrap()
             .len(),

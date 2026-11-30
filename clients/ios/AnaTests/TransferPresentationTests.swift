@@ -291,9 +291,17 @@ final class TransferPresentationTests: XCTestCase {
           "op": "create_batch", "id": id, "items": [["id": "selected", "source": "{}"]],
         ])
       }
-      XCTAssertEqual(try store.batches().map(\.id), ids)
+      let update = try XCTUnwrap(store.presentationUpdate(knownRevision: nil))
+      XCTAssertEqual(update.batches.map(\.id), ids)
+      try store.client.transfer(["op": "cancel_batch", "batch_id": ids[1]])
     }
-    XCTAssertEqual(try TransferStore(profile: profile).batches().map(\.id), ids)
+    let reopened = try TransferStore(profile: profile)
+    let update = try XCTUnwrap(reopened.presentationUpdate(knownRevision: nil))
+    XCTAssertEqual(update.batches.map(\.id), ids)
+    XCTAssertEqual(update.batches.map(\.cancelled), [false, true, false])
+    XCTAssertEqual(update.batches.map(\.count), [1, 1, 1])
+    XCTAssertEqual(update.batches.map { $0.items.count }, [1, 0, 1])
+    XCTAssertEqual(update.photos.compactMap(\.batchID), [ids[0], ids[2]])
   }
 
   @MainActor func testConditionalRefreshDetectsClientAndExternalWritesAndResetsOnCredentials() async throws {

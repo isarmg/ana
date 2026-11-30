@@ -4,7 +4,6 @@ import android.content.Context
 import android.util.Base64
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
@@ -59,11 +58,9 @@ internal object TransferStore {
     }
     fun gallery(handle: Long, op: String, fields: JSONObject = JSONObject()): Any? =
         command(handle, "gallery", JSONObject().put("command", fields.put("op", op)))
-    fun batches(handle: Long) = command(handle, "batches") as JSONArray
     fun clearCompletedBatch(handle: Long, batch: String) {
         command(handle, "clear_completed_batch", JSONObject().put("batch_id", batch))
     }
-    fun items(handle: Long, batch: String) = command(handle, "items", JSONObject().put("batch_id", batch)) as JSONArray
 
     suspend fun presentationUpdate(handle: Long, knownRevision: String?): VersionedPresentation? {
         val operation = currentCoroutineContext()

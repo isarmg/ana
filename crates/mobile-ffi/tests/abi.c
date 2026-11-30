@@ -65,22 +65,23 @@ int main(int argc, char **argv) {
     assert(ana_stats_v1(first, &out) == XCSC_FFI_OK && out.bytes.length > 0);
     assert(out.bytes.data[0] == '{');
     release(&out);
-    const char command[] = "{\"product\":\"ana\",\"application_version\":\"1.0.0\",\"revision\":1,\"state_epoch\":\"ana-mobile-v1\",\"command\":{\"op\":\"batches\"}}";
+    const char command[] = "{\"product\":\"ana\",\"application_version\":\"1.0.0\",\"revision\":1,\"state_epoch\":\"ana-mobile-v1\",\"command\":{\"op\":\"presentation_snapshot_if_changed\"}}";
     assert(ana_transfer_v1(first, (const uint8_t *)command, sizeof(command) - 1, &out) == XCSC_FFI_OK);
     assert(out.bytes.length > 0);
     release(&out);
-    const char retired[] = "{\"product\":\"ana\",\"application_version\":\"1.0.0\",\"revision\":1,\"state_epoch\":\"ana-mobile-v1\",\"command\":{\"op\":\"alias\",\"alias\":\"removed\",\"source_id\":\"removed\"}}";
-    assert(ana_transfer_v1(first, (const uint8_t *)retired, sizeof(retired)-1, &out) == XCSC_FFI_INVALID_ARGUMENT);
-    release(&out);
-    const char *retired_gallery[] = {
-        "{\"op\":\"local_page\",\"unbacked\":false,\"offset\":0,\"limit\":150}",
-        "{\"op\":\"local_index\",\"unbacked\":false}",
+    const char *retired_commands[] = {
+        "{\"op\":\"alias\",\"alias\":\"removed\",\"source_id\":\"removed\"}",
+        "{\"op\":\"gallery\",\"command\":{\"op\":\"local_page\",\"unbacked\":false,\"offset\":0,\"limit\":150}}",
+        "{\"op\":\"gallery\",\"command\":{\"op\":\"local_index\",\"unbacked\":false}}",
+        "{\"op\":\"batches\"}",
+        "{\"op\":\"items\",\"batch_id\":\"00000000-0000-4000-8000-000000000001\"}",
+        "{\"op\":\"automatic_uploads\"}",
     };
-    for (size_t i = 0; i < sizeof(retired_gallery) / sizeof(retired_gallery[0]); i++) {
+    for (size_t i = 0; i < sizeof(retired_commands) / sizeof(retired_commands[0]); i++) {
         char payload[512];
         int nr = snprintf(payload, sizeof(payload),
             "{\"product\":\"ana\",\"application_version\":\"1.0.0\",\"revision\":1,\"state_epoch\":\"ana-mobile-v1\","
-            "\"command\":{\"op\":\"gallery\",\"command\":%s}}", retired_gallery[i]);
+            "\"command\":%s}", retired_commands[i]);
         assert(nr > 0 && (size_t)nr < sizeof(payload));
         assert(ana_transfer_v1(first, (const uint8_t *)payload, (size_t)nr, &out) == XCSC_FFI_INVALID_ARGUMENT);
         release(&out);

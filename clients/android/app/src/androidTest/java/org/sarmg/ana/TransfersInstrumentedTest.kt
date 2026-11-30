@@ -12,6 +12,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -47,6 +48,7 @@ class TransfersInstrumentedTest {
         val config = isolatedConfig(context)
         val connection = config.connection().copy(profile = profile)
         val storage = TransferStore.open(context, profile).also { session = it }; val handle = storage.handle
+        fun presentation() = runBlocking { checkNotNull(TransferStore.presentationUpdate(handle, null)).presentation }
         val bitmap = Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.rgb(30, 130, 190)) }
         val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         val uri = context.contentResolver.insert(collection, ContentValues().apply {
@@ -72,7 +74,7 @@ class TransfersInstrumentedTest {
         val done = DownloadTransfers.start(profile, "finished.png", 100, asset = cloudFixture(0))
         DownloadTransfers.update(done, 100, "已保存到手机")
         val waiting = DownloadTransfers.start(profile, "waiting.png", 100, "等待下载", cloudFixture(1))
-        assertEquals(1, TransferStore.items(handle, finished).getJSONObject(0).getInt("complete"))
+        assertEquals(1, presentation().photos.single { it.batchId == finished }.complete)
         compose.setContent { AppTheme { Scaffold { padding -> Box(Modifier.fillMaxSize().padding(padding)) {
             TransfersScreen(context, config, connection, onConfigFailure = { error(it) })
         } } } }
@@ -104,13 +106,13 @@ class TransfersInstrumentedTest {
         compose.onNodeWithTag("transfers.upload").performTouchInput { longClick() }
         compose.onNodeWithText("继续上传").assertIsNotEnabled()
         androidx.test.espresso.Espresso.pressBack()
-        assertEquals(2, TransferStore.batches(handle).length())
+        assertEquals(2, presentation().batches.size)
         assertFalse(NativeBridgeV1.needs(handle, uri.toString(), "primary", 1)); assertTrue(file.exists())
         compose.onNodeWithTag("transfers.photo.upload.$finished.selected").assertDoesNotExist()
         MediaScanner(context).enqueue(handle, uri.toString(), "primary", "photo", "primary", file, "fixture.png", "image/png", 1, 1, JSONObject(), false, pending, "pending-0")
         TransferStore.setItem(handle, pending, "pending-0", "queued")
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("transfers.photo.upload.$pending.pending-0").fetchSemanticsNodes().isEmpty() }
-        assertEquals(2, TransferStore.batches(handle).length())
+        assertEquals(2, presentation().batches.size)
         compose.onNodeWithTag("transfers.grid").performScrollToNode(hasTestTag("transfers.download"))
         compose.onNodeWithTag("transfers.download").performClick()
         compose.onNodeWithTag("transfers.photo.download.$done").assertDoesNotExist()
@@ -131,22 +133,28 @@ class TransfersInstrumentedTest {
         compose.onNodeWithTag("transfers.grid").performScrollToNode(hasTestTag("transfers.photo.upload.$pending.pending-1"))
         compose.onNodeWithTag("transfers.photo.upload.$pending.pending-1").performTouchInput { longClick() }
         compose.onNodeWithText("取消整个批次（6项）").performClick()
-        assertEquals(6, TransferStore.items(handle, pending).length())
+        assertEquals(6, presentation().photos.count { it.batchId == pending })
         compose.onNodeWithText("返回").performClick()
         compose.onNodeWithTag("transfers.photo.upload.$pending.pending-1").performTouchInput { longClick() }
         compose.onNodeWithText("取消整个批次（6项）").performClick()
         compose.onNodeWithText("确认").performClick()
-        compose.waitUntil(5000) { TransferStore.items(handle, pending).length() == 0 }
+        compose.waitUntil(5000) {
+            val snapshot = presentation()
+            snapshot.batches.any { it.id == pending && it.cancelled } && snapshot.photos.none { it.batchId == pending }
+        }
         compose.onNodeWithTag("transfers.grid").performScrollToNode(hasTestTag("transfers.upload"))
         compose.onNodeWithTag("transfers.upload").performTouchInput { longClick() }
         compose.onNodeWithText("已取消批次").performClick()
         compose.onNodeWithText("恢复整个批次（6项，1项已完成）").performClick()
         compose.onNodeWithText("确认").performClick()
-        compose.waitUntil(5000) { TransferStore.items(handle, pending).length() == 6 }
+        compose.waitUntil(5000) {
+            val snapshot = presentation()
+            snapshot.batches.any { it.id == pending && !it.cancelled } && snapshot.photos.count { it.batchId == pending } == 6
+        }
         compose.onNodeWithTag("transfers.upload").performTouchInput { longClick() }
         compose.onNodeWithText("清除已完成手动批次记录").performClick()
         compose.onNodeWithText("清除记录").performClick()
-        compose.waitUntil(5000) { TransferStore.batches(handle).length() == 1 }
+        compose.waitUntil(5000) { presentation().batches.map { it.id } == listOf(pending) }
         assertFalse(NativeBridgeV1.needs(handle, uri.toString(), "primary", 1)); assertTrue(file.exists())
         compose.onNodeWithTag("transfers.grid").performScrollToNode(hasTestTag("transfers.download"))
         compose.onNodeWithTag("transfers.download").performTouchInput { longClick() }

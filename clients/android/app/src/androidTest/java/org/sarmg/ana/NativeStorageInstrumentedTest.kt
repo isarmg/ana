@@ -309,7 +309,7 @@ class NativeStorageInstrumentedTest {
         }
     }
 
-    @Test fun deviceSessionRefreshReusesQueueAndIdentityDriftFailsClosed() {
+    @Test fun deviceSessionRefreshReusesQueueAndIdentityDriftFailsClosed(): Unit = runBlocking {
         val isolated = object : ContextWrapper(context) { override fun getDataDir(): File = root }
         val server = "https://backup.example.com"
         val account = UUID.randomUUID().toString()
@@ -325,13 +325,14 @@ class NativeStorageInstrumentedTest {
                 .put("items", org.json.JSONArray().put(JSONObject().put("id", "selected").put("source", "local-photo"))))
             val repaired = bind()
             assertEquals(original.profile, repaired.profile)
-            assertEquals(1, TransferStore.batches(original.handle).length())
+            val retained = checkNotNull(TransferStore.presentationUpdate(repaired.handle, null)).presentation
+            assertEquals(batch, retained.batches.single().id)
             assertEquals(account, (TransferStore.command(original.handle, "binding") as JSONObject).getString("account_id"))
             assertThrows(IllegalStateException::class.java) { bind(UUID.randomUUID().toString()) }
         } finally { handles.forEach { NativeBridgeV1.close(it) } }
     }
 
-    @Test fun completedBatchCleanupPreservesSharedJobsAndReceiptsAfterReopen() {
+    @Test fun completedBatchCleanupPreservesSharedJobsAndReceiptsAfterReopen() = runBlocking {
         val paths = storage()
         val source = File(root, "cleanup.jpg").apply { writeText("12345678"); Os.chmod(path, 0x180) }
         var handle = open(paths)
@@ -355,17 +356,18 @@ class NativeStorageInstrumentedTest {
             TransferStore.clearCompletedBatch(handle, first)
             assertEquals("12345678", source.readText())
             NativeBridgeV1.close(handle); handle = open(paths)
-            val retained = TransferStore.batches(handle)
-            assertEquals(1, retained.length()); assertEquals(other, retained.getJSONObject(0).getString("id"))
-            assertEquals(1, retained.getJSONObject(0).getInt("complete"))
+            val retained = checkNotNull(TransferStore.presentationUpdate(handle, null)).presentation.batches.single()
+            assertEquals(other, retained.id)
+            assertEquals(1, retained.complete)
             assertFalse(NativeBridgeV1.needs(handle, "cleanup-asset", "original", 1))
             // Replaying the matching receipt after reopening proves cleanup retained it and its job.
             TransferStore.command(handle, "receipt", receipt)
-            assertEquals(0, TransferStore.items(handle, first).length())
+            val afterReplay = checkNotNull(TransferStore.presentationUpdate(handle, null)).presentation
+            assertTrue(afterReplay.photos.none { it.batchId == first })
         } finally { NativeBridgeV1.close(handle) }
     }
 
-    @Test fun pendingQueueIsFifoAndIncludesSelectionsAddedWhilePreparing() {
+    @Test fun pendingQueueIsFifoAndIncludesSelectionsAddedWhilePreparing() = runBlocking {
         val paths = storage(); val handle = open(paths)
         fun create(): String = UUID.randomUUID().toString().also { id ->
             TransferStore.command(handle, "create_batch", JSONObject().put("id", id)
@@ -382,7 +384,8 @@ class NativeStorageInstrumentedTest {
             assertEquals(added, next()!!.getString("batch_id"))
             TransferStore.setItem(handle, added, "selected", "queued")
             assertNull(next())
-            assertEquals(0, (TransferStore.command(handle, "automatic_uploads") as org.json.JSONArray).length())
+            val presentation = checkNotNull(TransferStore.presentationUpdate(handle, null)).presentation
+            assertTrue(presentation.photos.none { it.batchId == null })
         } finally { NativeBridgeV1.close(handle) }
     }
 

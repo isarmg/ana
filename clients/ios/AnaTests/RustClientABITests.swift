@@ -31,7 +31,10 @@ final class RustClientABITests: XCTestCase {
         let db = resolved.appendingPathComponent(MobileContractV1.databaseFilename).path
         try autoreleasepool {
             let client = try RustClient(databasePath: db)
-            XCTAssertEqual(try client.transfer(["op": "batches"]) as? [String], [])
+            let update = try XCTUnwrap(client.transfer(["op": "presentation_snapshot_if_changed"]) as? [String: Any])
+            let snapshot = try XCTUnwrap(update["snapshot"] as? [String: Any])
+            let batches = try XCTUnwrap(snapshot["batches"] as? [[String: Any]])
+            XCTAssertTrue(batches.isEmpty)
         }
         _ = try RustClient(databasePath: db)
         // Product-owned aliases are still rejected instead of silently resolved.
@@ -74,11 +77,13 @@ final class RustClientABITests: XCTestCase {
                 }
             }
             let original = try bind()
-            try original.store.client.transfer(["op": "create_batch", "id": UUID().uuidString,
+            let batch = UUID().uuidString
+            try original.store.client.transfer(["op": "create_batch", "id": batch,
                 "items": [["id": "selected", "source": "local-photo"]]])
             let repaired = try bind()
             XCTAssertEqual(original.profile, repaired.profile)
-            XCTAssertEqual(try original.store.batches().count, 1)
+            let update = try XCTUnwrap(repaired.store.presentationUpdate(knownRevision: nil))
+            XCTAssertEqual(update.batches.map(\.id), [batch])
             let binding = try original.store.client.transfer(["op": "binding"]) as? [String: Any]
             XCTAssertEqual((binding?["account_id"] as? String).flatMap(UUID.init(uuidString:)), account)
             XCTAssertThrowsError(try bind(accountId: replacement))

@@ -146,7 +146,7 @@ final class TransferStore: @unchecked Sendable {
             guard let id = item["batch_id"] as? String else { throw invalid }
             return id
         }
-        let batches = try decodeBatches(summaries) { byBatch[$0] ?? [] }
+        let batches = try decodeBatches(summaries, itemsByBatch: byBatch)
         return TransferPresentationUpdate(revision: revision, batches: batches,
             photos: automatic + UploadPhoto.photos(in: batches))
     }
@@ -156,29 +156,15 @@ final class TransferStore: @unchecked Sendable {
         return number.boolValue
     }
 
-    func batches() throws -> [TransferBatch] {
-        guard let rows = try client.transfer(["op": "batches"]) as? [[String: Any]] else {
-            throw ClientFailure.message("本地传输列表结构无效")
-        }
-        // The native history is newest first; preparation and presentation use FIFO order.
-        return try decodeBatches(Array(rows.reversed())) { id in
-            guard let items = try client.transfer(["op": "items", "batch_id": id]) as? [[String: Any]] else {
-                throw ClientFailure.message("本地传输项目结构无效")
-            }
-            return items
-        }
-    }
-
-    private func decodeBatches(_ rows: [[String: Any]], items: (String) throws -> [[String: Any]]) throws -> [TransferBatch] {
+    private func decodeBatches(_ rows: [[String: Any]], itemsByBatch: [String: [[String: Any]]]) throws -> [TransferBatch] {
         try rows.map { row in
             guard let id = row["id"] as? String, let count = row["items"] as? Int,
                 let complete = row["complete"] as? Int, let cancelled = row["cancelled"] as? Bool,
                 count >= 0, complete >= 0, complete <= count else {
                 throw ClientFailure.message("本地传输批次结构无效")
             }
-            let batchItems = try (cancelled ? [] : items(id))
             return TransferBatch(id: id, count: count, complete: complete,
-                cancelled: cancelled, items: batchItems)
+                cancelled: cancelled, items: cancelled ? [] : (itemsByBatch[id] ?? []))
         }
     }
     func setItem(batch: String, item: String, state: String, error: String? = nil) throws {

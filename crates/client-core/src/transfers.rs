@@ -61,14 +61,9 @@ pub enum TransferCommand {
         id: String,
         items: Vec<BatchItem>,
     },
-    Items {
-        batch_id: String,
-    },
     BatchActive {
         batch_id: String,
     },
-    Batches {},
-    AutomaticUploads {},
     PresentationSnapshotIfChanged {
         known_revision: Option<String>,
         cursor: Option<String>,
@@ -233,7 +228,6 @@ impl Client {
                 }
                 json!(id)
             }
-            TransferCommand::Items { batch_id } => presentation::items(&mut tx, &batch_id)?,
             TransferCommand::BatchActive { batch_id } => {
                 let active = tx.query_row(BATCH_ACTIVE, params![batch_id], |row| row.get::<_, bool>(0))?;
                 Value::Bool(active)
@@ -245,8 +239,6 @@ impl Client {
                         "batch_id":r.get::<_,String>(0)?,"id":r.get::<_,String>(1)?,"source":r.get::<_,String>(2)?
                     }))).optional()?.unwrap_or(Value::Null)
             }
-            TransferCommand::Batches {} => presentation::batches(&mut tx)?,
-            TransferCommand::AutomaticUploads {} => presentation::automatic_uploads(&mut tx)?,
             TransferCommand::SetItem {
                 batch_id,
                 item_id,

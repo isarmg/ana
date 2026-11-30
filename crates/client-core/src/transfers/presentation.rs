@@ -2,7 +2,7 @@
 
 use crate::{
     contract::JsonRowBudget,
-    database::connection::{params, Parameters, Row, Transaction},
+    database::connection::{params, Row, Transaction},
     Client, ClientError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -26,144 +26,48 @@ const BATCH_SUMMARIES: &str = concat!(
     recent_batch_order!()
 );
 
-macro_rules! batch_item_projection {
-    () => {
-        "i.batch_id, i.id, i.source, i.state, i.error,
-        (SELECT COUNT(*) FROM batch_jobs r WHERE r.batch_id=i.batch_id AND r.item_id=i.id),
-        (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.state='complete'),
-        (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.role!='thumbnail' AND j.state='complete'),
-        (SELECT j.error FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.error IS NOT NULL LIMIT 1),
-        COALESCE((SELECT MAX(s.originals) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id JOIN source_resource_sets s ON s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms WHERE r.batch_id=i.batch_id AND r.item_id=i.id),0)"
-    };
-}
-
-const BATCH_ITEMS: &str = concat!(
-    "SELECT ",
-    batch_item_projection!(),
-    " FROM backup_batch_items i JOIN backup_batches b ON b.id=i.batch_id
-      WHERE i.batch_id=?1 AND b.cancelled=0 ORDER BY i.rowid"
-);
-
 // Seek in insertion order and apply the same latest-batch selection as summaries.
 const ITEM_PAGE: &str = concat!(
     "WITH selected AS MATERIALIZED (SELECT b.id,b.cancelled FROM backup_batches b",
     recent_batch_order!(),
-    ") SELECT ",
-    batch_item_projection!(),
-    ",i.rowid FROM backup_batch_items i NOT INDEXED WHERE i.rowid>?1
+    ") SELECT i.batch_id, i.id, i.source, i.state, i.error,
+        (SELECT COUNT(*) FROM batch_jobs r WHERE r.batch_id=i.batch_id AND r.item_id=i.id),
+        (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.state='complete'),
+        (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.role!='thumbnail' AND j.state='complete'),
+        (SELECT j.error FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.error IS NOT NULL LIMIT 1),
+        COALESCE((SELECT MAX(s.originals) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id JOIN source_resource_sets s ON s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms WHERE r.batch_id=i.batch_id AND r.item_id=i.id),0),
+        i.rowid FROM backup_batch_items i NOT INDEXED WHERE i.rowid>?1
         AND i.batch_id IN (SELECT id FROM selected WHERE cancelled=0)
       ORDER BY i.rowid LIMIT ?2"
 );
 
-macro_rules! automatic_projection {
-    () => {
-        "j.source_asset_id,j.modified_ms,
-        COALESCE(MAX(CASE WHEN j.role!='thumbnail' THEN j.filename END),MAX(j.filename)),
-        COUNT(*),SUM(j.state='complete'),MAX(j.error),
-        COALESCE((SELECT s.originals FROM source_resource_sets s
-            WHERE s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms),0)"
-    };
-}
-
-macro_rules! not_in_manual_batch {
-    () => {
-        "NOT EXISTS(SELECT 1 FROM jobs linked JOIN batch_jobs r ON r.job_id=linked.id
-            JOIN backup_batches b ON b.id=r.batch_id
-            WHERE linked.source_asset_id=j.source_asset_id AND linked.modified_ms=j.modified_ms AND b.cancelled=0)"
-    };
-}
-
-const AUTOMATIC_UPLOADS: &str = concat!(
-    "SELECT ",
-    automatic_projection!(),
-    " FROM jobs j WHERE j.automatic=1 AND ",
-    not_in_manual_batch!(),
-    " GROUP BY j.source_asset_id,j.modified_ms ORDER BY MIN(j.rowid)"
-);
-
 // The first automatic job identifies a group in the original FIFO order.
 // Select the groups by rowid before joining all their resources for aggregation.
-const AUTOMATIC_PAGE: &str = concat!(
-    "WITH candidates AS MATERIALIZED (
+const AUTOMATIC_PAGE: &str = "WITH candidates AS MATERIALIZED (
         SELECT j.rowid FROM jobs j
         WHERE j.rowid>?1 AND j.automatic=1
           AND NOT EXISTS(SELECT 1 FROM jobs prior
             WHERE prior.source_asset_id=j.source_asset_id AND prior.modified_ms=j.modified_ms
               AND prior.automatic=1 AND prior.rowid<j.rowid)
-          AND ",
-    not_in_manual_batch!(),
-    " ORDER BY j.rowid LIMIT ?2
-    ) SELECT ",
-    automatic_projection!(),
-    ",candidates.rowid FROM candidates JOIN jobs seed ON seed.rowid=candidates.rowid
+          AND NOT EXISTS(SELECT 1 FROM jobs linked JOIN batch_jobs r ON r.job_id=linked.id
+            JOIN backup_batches b ON b.id=r.batch_id
+            WHERE linked.source_asset_id=j.source_asset_id AND linked.modified_ms=j.modified_ms AND b.cancelled=0)
+        ORDER BY j.rowid LIMIT ?2
+    ) SELECT j.source_asset_id,j.modified_ms,
+        COALESCE(MAX(CASE WHEN j.role!='thumbnail' THEN j.filename END),MAX(j.filename)),
+        COUNT(*),SUM(j.state='complete'),MAX(j.error),
+        COALESCE((SELECT s.originals FROM source_resource_sets s
+            WHERE s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms),0),
+        candidates.rowid FROM candidates JOIN jobs seed ON seed.rowid=candidates.rowid
         JOIN jobs j ON j.source_asset_id=seed.source_asset_id AND j.modified_ms=seed.modified_ms
         AND j.automatic=1
-      GROUP BY candidates.rowid ORDER BY candidates.rowid"
-);
+      GROUP BY candidates.rowid ORDER BY candidates.rowid";
 
 fn batch_summary(row: &Row) -> Result<Value, sqlx::Error> {
     Ok(
         json!({"id": row.get::<_,String>(0)?, "created_at_ms": row.get::<_,i64>(1)?,
         "cancelled": row.get::<_,bool>(2)?, "items": row.get::<_,u64>(3)?, "complete": row.get::<_,u64>(4)?}),
     )
-}
-
-fn batch_item(row: &Row) -> Result<Value, sqlx::Error> {
-    Ok(
-        json!({"id": row.get::<_,String>(1)?, "source": row.get::<_,String>(2)?,
-        "state": row.get::<_,String>(3)?, "error": row.get::<_,Option<String>>(4)?,
-        "resources": row.get::<_,u64>(5)?, "complete": row.get::<_,u64>(6)?,
-        "originals_complete": row.get::<_,u64>(7)?, "upload_error": row.get::<_,Option<String>>(8)?,
-        "originals_expected": row.get::<_,u64>(9)?}),
-    )
-}
-
-fn automatic_upload(row: &Row) -> Result<Value, sqlx::Error> {
-    Ok(
-        json!({"asset":row.get::<_,String>(0)?, "modified_ms":row.get::<_,i64>(1)?,
-        "name":row.get::<_,String>(2)?, "resources":row.get::<_,u64>(3)?,
-        "complete":row.get::<_,u64>(4)?, "upload_error":row.get::<_,Option<String>>(5)?,
-        "originals_expected":row.get::<_,u64>(6)?, "state":"queued"}),
-    )
-}
-
-fn read_rows(
-    tx: &mut Transaction<'_>,
-    sql: &'static str,
-    args: impl Parameters,
-    map: impl FnMut(&Row) -> Result<Value, sqlx::Error>,
-) -> Result<Vec<Value>, ClientError> {
-    Ok(tx
-        .prepare(sql)?
-        .query_map(args, map)?
-        .collect::<Result<_, _>>()?)
-}
-
-pub(super) fn batches(tx: &mut Transaction<'_>) -> Result<Value, ClientError> {
-    Ok(Value::Array(read_rows(
-        tx,
-        BATCH_SUMMARIES,
-        params![],
-        batch_summary,
-    )?))
-}
-
-pub(super) fn items(tx: &mut Transaction<'_>, batch_id: &str) -> Result<Value, ClientError> {
-    Ok(Value::Array(read_rows(
-        tx,
-        BATCH_ITEMS,
-        params![batch_id],
-        batch_item,
-    )?))
-}
-
-pub(super) fn automatic_uploads(tx: &mut Transaction<'_>) -> Result<Value, ClientError> {
-    Ok(Value::Array(read_rows(
-        tx,
-        AUTOMATIC_UPLOADS,
-        params![],
-        automatic_upload,
-    )?))
 }
 
 const MAX_PAGE_ROWS: usize = 16_000;
@@ -307,13 +211,21 @@ type PageRow = (i64, Value);
 type PageDecoder = fn(&Row) -> Result<PageRow, sqlx::Error>;
 
 fn manual_row(row: &Row) -> Result<PageRow, sqlx::Error> {
-    let mut item = batch_item(row)?;
-    item["batch_id"] = Value::String(row.get(0)?);
+    let item = json!({"batch_id": row.get::<_,String>(0)?,
+        "id": row.get::<_,String>(1)?, "source": row.get::<_,String>(2)?,
+        "state": row.get::<_,String>(3)?, "error": row.get::<_,Option<String>>(4)?,
+        "resources": row.get::<_,u64>(5)?, "complete": row.get::<_,u64>(6)?,
+        "originals_complete": row.get::<_,u64>(7)?, "upload_error": row.get::<_,Option<String>>(8)?,
+        "originals_expected": row.get::<_,u64>(9)?});
     Ok((row.get(10)?, item))
 }
 
 fn automatic_row(row: &Row) -> Result<PageRow, sqlx::Error> {
-    Ok((row.get(7)?, automatic_upload(row)?))
+    let item = json!({"asset":row.get::<_,String>(0)?, "modified_ms":row.get::<_,i64>(1)?,
+        "name":row.get::<_,String>(2)?, "resources":row.get::<_,u64>(3)?,
+        "complete":row.get::<_,u64>(4)?, "upload_error":row.get::<_,Option<String>>(5)?,
+        "originals_expected":row.get::<_,u64>(6)?, "state":"queued"});
+    Ok((row.get(7)?, item))
 }
 
 impl Page {
@@ -364,7 +276,10 @@ impl Page {
     ) -> Result<(Self, Option<Position>), ClientError> {
         let mut page = Self::default();
         if position.is_none() {
-            page.batches = read_rows(tx, BATCH_SUMMARIES, params![], batch_summary)?;
+            page.batches = tx
+                .prepare(BATCH_SUMMARIES)?
+                .query_map(params![], batch_summary)?
+                .collect::<Result<_, _>>()?;
             page.batches.reverse();
             for summary in &page.batches {
                 if !budget.bytes.take(summary) {

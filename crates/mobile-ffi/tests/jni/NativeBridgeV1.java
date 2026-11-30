@@ -60,8 +60,11 @@ public final class NativeBridgeV1 {
         long first = open(path, config);
         if (first == 0 || !needs(first, "中文😀", "resource", 1)) throw new AssertionError("valid Unicode query failed");
         if (!stats(first).contains("\"ok\":true")) throw new AssertionError("invalid success envelope");
-        String command = config.substring(0, config.lastIndexOf(",\"part_size\"")) + ",\"command\":{\"op\":\"batches\"}}";
-        if (!transfer(first, command).contains("\"value\":[]")) throw new AssertionError("batch command failed");
+        String command = config.substring(0, config.lastIndexOf(",\"part_size\"")) + ",\"command\":{\"op\":\"";
+        String presentation = transfer(first, command + "presentation_snapshot_if_changed\"}}");
+        if (!presentation.contains("\"snapshot\":") || !presentation.contains("\"batches\":[]"))
+            throw new AssertionError("presentation command failed");
+        expect(IllegalArgumentException.class, () -> transfer(first, command + "batches\"}}"));
         expect(IllegalArgumentException.class, () -> transfer(first, "{\"unknown\":true}"));
         close(first);
         expect(IllegalStateException.class, () -> close(first));
