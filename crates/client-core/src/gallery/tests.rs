@@ -485,13 +485,16 @@ fn interrupted_catalog_scan_keeps_previous_page_until_finish() {
     call(&c, json!({"op":"finish_catalog"})).unwrap();
     assert_eq!(page(&c)[0]["source_id"], "old");
     call(&c, json!({"op":"begin_catalog"})).unwrap();
-    call(&c, json!({"op":"catalog","items":[new]})).unwrap();
+    // The interrupted scan restaged the committed row and discovered two additions.
+    call(&c, json!({"op":"catalog","items":[old,new,local_asset(3)]})).unwrap();
     assert_eq!(page(&c).as_array().unwrap().len(), 1);
     assert_eq!(page(&c)[0]["source_id"], "old");
     drop(c);
     let c = open(&path);
     call(&c, json!({"op":"begin_catalog"})).unwrap();
-    assert_eq!(page(&c).as_array().unwrap().len(), 1);
+    let recovered = page(&c);
+    assert_eq!(recovered.as_array().unwrap().len(), 1);
+    assert_eq!(recovered[0]["source_id"], "old");
     call(&c, json!({"op":"catalog","items":[new]})).unwrap();
     call(&c, json!({"op":"finish_catalog"})).unwrap();
     assert_eq!(page(&c).as_array().unwrap().len(), 1);

@@ -438,11 +438,8 @@ impl Client {
                 // A prior scan may have stopped between pages. Keep its previously
                 // committed rows visible and discard only its staged additions.
                 tx.execute(
-                    "UPDATE local_catalog SET available=0 WHERE available=2",
-                    params![],
-                )?;
-                tx.execute(
-                    "UPDATE local_catalog SET available=1 WHERE available=3",
+                    "UPDATE local_catalog SET available=CASE available WHEN 2 THEN 0 ELSE 1 END
+                     WHERE available IN (2,3)",
                     params![],
                 )?;
                 Value::Null
