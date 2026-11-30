@@ -124,17 +124,6 @@ pub extern "system" fn Java_org_sarmg_ana_NativeBridgeV1_next(
     })
 }
 #[no_mangle]
-pub extern "system" fn Java_org_sarmg_ana_NativeBridgeV1_stats(
-    mut env: EnvUnowned,
-    _class: JClass,
-    handle: jlong,
-) -> jstring {
-    guard(&mut env, std::ptr::null_mut(), |env| {
-        new_string(env, envelope(stats_impl(handle as u64)?)?)
-    })
-}
-
-#[no_mangle]
 pub extern "system" fn Java_org_sarmg_ana_NativeBridgeV1_transfer(
     mut env: EnvUnowned,
     _class: JClass,

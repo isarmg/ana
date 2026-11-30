@@ -31,7 +31,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
 else
   symbols="$(nm -D --defined-only "$target_dir/debug/libana_mobile.so")"
 fi
-if grep -E 'ana_v0_2_r1|xcsc_ffi_.*_v[2-9]|panicProbe|[[:space:]]_?ana_mark_(upload|part|complete|failed)_v1$' <<< "$symbols"; then
+if grep -E 'ana_v0_2_r1|xcsc_ffi_.*_v[2-9]|panicProbe|[[:space:]]_?ana_(stats|mark_(upload|part|complete|failed))_v1$' <<< "$symbols"; then
   echo "removed FFI symbols remain" >&2
   exit 1
 fi

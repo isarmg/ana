@@ -12,9 +12,9 @@ mod transfers;
 
 pub use ana_protocol::UPLOAD_OPERATION_HEADER;
 pub use contract::{
-    ClientConfig, ClientError, ClientStats, EnqueueResource, LocalPart, PreparedJob,
-    MOBILE_APPLICATION_VERSION, MOBILE_DATABASE_FILENAME, MOBILE_PRODUCT, MOBILE_REVISION,
-    MOBILE_STAGING_DIRECTORY, MOBILE_STATE_EPOCH,
+    ClientConfig, ClientError, EnqueueResource, LocalPart, PreparedJob, MOBILE_APPLICATION_VERSION,
+    MOBILE_DATABASE_FILENAME, MOBILE_PRODUCT, MOBILE_REVISION, MOBILE_STAGING_DIRECTORY,
+    MOBILE_STATE_EPOCH,
 };
 pub use gallery::GalleryCommand;
 pub use platform::fs_safety::Error as StagingError;

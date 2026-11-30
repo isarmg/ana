@@ -167,17 +167,6 @@ pub struct PreparedJob {
     pub local_parts: Vec<LocalPart>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct ClientStats {
-    pub discovered: u64,
-    pub ready: u64,
-    pub uploading: u64,
-    pub complete: u64,
-    pub retry_wait: u64,
-    pub failed: u64,
-}
-
 pub(crate) fn validate_contract(
     product: &str,
     application_version: &str,

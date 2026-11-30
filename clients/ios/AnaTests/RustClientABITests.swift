@@ -6,7 +6,7 @@ final class RustClientABITests: XCTestCase {
     func testImportedHeaderMatchesNativeLibraryAndErrorsAreExplicit() {
         XCTAssertEqual(ana_ffi_abi_revision(), UInt32(XCSC_FFI_ABI_REVISION))
         var output = XcscFfiResultV1()
-        XCTAssertEqual(ana_stats_v1(0, &output), Int32(XCSC_FFI_INVALID_HANDLE))
+        XCTAssertEqual(ana_close_v1(0, &output), Int32(XCSC_FFI_INVALID_HANDLE))
         XCTAssertEqual(output.status, Int32(XCSC_FFI_INVALID_HANDLE))
         XCTAssertEqual(output.value, 0)
         XCTAssertGreaterThan(output.bytes.length, 0)

@@ -261,12 +261,14 @@ class NativeStorageInstrumentedTest {
     @Test fun prepareUploadAndReopenActualDatabase() {
         val paths = storage()
         val source = File(root, "source.jpg")
+        val sourceId = "fixture-asset"
+        val resourceId = "fixture-resource"
         val bytes = ByteArray(39) { it.toByte() }
         source.writeBytes(bytes)
         Os.chmod(source.path, 0x180)
         val input = MobileContractV1.putIdentity(JSONObject())
-            .put("source_asset_id", "fixture-asset")
-            .put("source_resource_id", "fixture-resource")
+            .put("source_asset_id", sourceId)
+            .put("source_resource_id", resourceId)
             .put("media_kind", "photo")
             .put("role", "primary")
             .put("file_path", source.path)
@@ -282,11 +284,22 @@ class NativeStorageInstrumentedTest {
         val server = "https://backup.example.com"
         val account = UUID.randomUUID().toString()
         val device = UUID.randomUUID().toString()
+        fun hasPendingUpload(handle: Long) = TransferStore.command(handle, "has_pending_upload") as Boolean
+        fun backupState(handle: Long) = LocalCatalog.items(handle, listOf(sourceId)).single().getString("backup_state")
         val handle = open(paths)
         val (prepared, receipt) = try {
             TransferStore.command(handle, "bind", JSONObject().put("server", server)
                 .put("account_id", account).put("device_id", device))
+            val item = JSONObject().put("source_id", sourceId).put("name", source.name).put("media_kind", "photo")
+                .put("album_id", "fixture").put("created_ms", 1).put("modified_ms", 1)
+                .put("size", bytes.size).put("descriptor", "{}")
+            TransferStore.gallery(handle, "patch_catalog", JSONObject().put("items", JSONArray().put(item))
+                .put("removed_source_ids", JSONArray()))
+            TransferStore.gallery(handle, "declare_resources", JSONObject().put("source_id", sourceId)
+                .put("modified_ms", 1).put("originals", 1))
+            assertFalse(hasPendingUpload(handle))
             MobileContractV1.requireEnvelope(NativeBridgeV1.enqueue(handle, input.toString()))
+            assertTrue(hasPendingUpload(handle))
             val job = MobileContractV1.requireEnvelope(NativeBridgeV1.next(handle, paths.staging.path))
                 .getJSONObject("value")
             val jobId = job.getString("job_id")
@@ -296,9 +309,10 @@ class NativeStorageInstrumentedTest {
                 File(parts.getJSONObject(index).getString("path")).readBytes().toList()
             }.toByteArray()
             assertArrayEquals(bytes, reconstructed)
+            assertTrue(hasPendingUpload(handle))
             TransferStore.command(handle, "mark_uploading", JSONObject().put("job_id", jobId))
-            assertEquals(1L, MobileContractV1.requireEnvelope(NativeBridgeV1.stats(handle))
-                .getJSONObject("value").getLong("uploading"))
+            assertEquals("uploading", backupState(handle))
+            assertFalse(hasPendingUpload(handle))
             val manifest = JSONObject(job.getJSONObject("request").toString())
                 .put("asset_id", UUID.randomUUID().toString()).put("resource_id", UUID.randomUUID().toString())
             TransferStore.receipt(handle, job, manifest)
@@ -308,13 +322,14 @@ class NativeStorageInstrumentedTest {
         }
         val reopened = open(storage())
         try {
-            assertFalse(NativeBridgeV1.needs(reopened, "fixture-asset", "fixture-resource", 1))
+            assertFalse(NativeBridgeV1.needs(reopened, sourceId, resourceId, 1))
             val binding = TransferStore.command(reopened, "binding") as JSONObject
             assertEquals(server, binding.getString("server"))
             assertEquals(account, binding.getString("account_id"))
             assertEquals(device, binding.getString("device_id"))
             TransferStore.receipt(reopened, prepared, receipt)
-            MobileContractV1.requireEnvelope(NativeBridgeV1.stats(reopened))
+            assertEquals("complete", backupState(reopened))
+            assertFalse(hasPendingUpload(reopened))
             assertTrue(MobileContractV1.requireEnvelope(NativeBridgeV1.next(reopened, paths.staging.path)).isNull("value"))
         } finally {
             NativeBridgeV1.close(reopened)

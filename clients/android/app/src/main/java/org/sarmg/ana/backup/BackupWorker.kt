@@ -134,8 +134,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 automaticMore = scan.limitReached
             }
             if (!isCurrent()) return Result.failure()
-            val stats = MobileContractV1.requireEnvelope(NativeBridgeV1.stats(handle)).getJSONObject("value")
-            val waiting = automaticMore || stats.getLong("retry_wait") > 0 || stats.getLong("ready") > 0 || stats.getLong("discovered") > 0
+            val waiting = automaticMore || TransferStore.command(handle, "has_pending_upload") as Boolean
             checkCurrent()
             return if (waiting) Result.retry() else Result.success()
         } catch (_: RunWindowComplete) {

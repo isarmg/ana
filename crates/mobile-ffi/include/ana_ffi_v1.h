@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define XCSC_FFI_ABI_REVISION 3u
+#define XCSC_FFI_ABI_REVISION 4u
 #define XCSC_FFI_MAX_INPUT_BYTES 16777216u
 #define XCSC_FFI_MAX_OUTPUT_BYTES 16777216u
 #define XCSC_FFI_MAX_HANDLES 4096u
@@ -42,7 +42,6 @@ int32_t ana_needs_v1(uint64_t handle, const uint8_t * asset, size_t asset_len, c
 int32_t ana_verify_file_blake3_v1(const uint8_t * path, size_t path_len, uint64_t expected_size, const uint8_t * expected_hash, size_t expected_hash_len, XcscFfiResultV1 * output);
 int32_t ana_enqueue_v1(uint64_t handle, const uint8_t * input, size_t input_len, XcscFfiResultV1 * output);
 int32_t ana_next_v1(uint64_t handle, const uint8_t * staging, size_t staging_len, XcscFfiResultV1 * output);
-int32_t ana_stats_v1(uint64_t handle, XcscFfiResultV1 * output);
 
 #ifdef __cplusplus
 }

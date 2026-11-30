@@ -330,10 +330,13 @@ final class BackupCoordinator: ObservableObject {
             nextCursor = page.nextCursor; libraryError = nil
             status = "\(page.cached ? "离线缓存 · " : "")已加载 \(remoteAssets.count) 项云端媒体"
             if cursor == nil { Task {
+                guard scope == cloudGalleryPageScope else { return }
                 let albums = try? await connection.albums()
-                let tags = try? await connection.tags()
                 guard scope == cloudGalleryPageScope else { return }
                 if let albums { remoteAlbums = albums }
+                guard scope == cloudGalleryPageScope else { return }
+                let tags = try? await connection.tags()
+                guard scope == cloudGalleryPageScope else { return }
                 if let tags { remoteTags = tags }
             } }
             return true

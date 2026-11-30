@@ -43,6 +43,15 @@ fn accept_receipt(client: &Client, job: &PreparedJob) {
 fn mark_uploading(client: &Client, id: &str) -> Result<Value, ClientError> {
     client.transfer(request(json!({"op":"mark_uploading","job_id":id})))
 }
+fn job_state(client: &Client, id: &str) -> String {
+    client
+        .lock_connection()
+        .unwrap()
+        .query_row("SELECT state FROM jobs WHERE id=?1", params![id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
 fn fail_upload(client: &Client, id: &str, error: &str, retryable: bool) {
     client
         .transfer(request(json!({"op":"fail_upload","job_id":id,
@@ -280,6 +289,76 @@ fn batch_activity_requires_a_noncancelled_batch_with_items() {
             && step.contains("(batch_id=?)")),
         "{plan:?}"
     );
+}
+
+#[test]
+fn pending_upload_state_and_ownership_match_background_retry_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("photo.jpg");
+    fs::write(&source, b"12345678").unwrap();
+    let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let waiting = || {
+        client
+            .transfer(request(json!({"op":"has_pending_upload"})))
+            .unwrap()
+            .as_bool()
+            .unwrap()
+    };
+    let first = batch(&client);
+    let second = batch(&client);
+    assert!(!waiting(), "pending selections alone are not upload jobs");
+    let id = client.enqueue(resource(&source, Some(&first))).unwrap();
+    assert_eq!(
+        client.enqueue(resource(&source, Some(&second))).unwrap(),
+        id
+    );
+    for (state, pending) in [
+        ("discovered", true),
+        ("preparing", true),
+        ("ready", true),
+        ("retry_wait", true),
+        ("uploading", false),
+        ("complete", false),
+        ("failed", false),
+    ] {
+        // Exercise every persisted state, including the transient preparing state.
+        client
+            .lock_connection()
+            .unwrap()
+            .execute("UPDATE jobs SET state=?2 WHERE id=?1", params![id, state])
+            .unwrap();
+        assert_eq!(waiting(), pending, "state {state}");
+    }
+    client
+        .transfer(request(json!({"op":"fail_upload","job_id":id,
+            "error":"retry later","retryable":true,"retry_after_ms":3_600_000})))
+        .unwrap();
+    assert!(client.next_prepared(&staging).unwrap().is_none());
+    assert!(waiting(), "delayed retry still needs a future run");
+
+    let cancel = |batch_id| {
+        client
+            .transfer(request(json!({"op":"cancel_batch","batch_id":batch_id})))
+            .unwrap();
+    };
+    cancel(first);
+    assert!(waiting(), "the second manual owner is still active");
+    cancel(second);
+    assert!(
+        !waiting(),
+        "cancelled manual owners do not keep work pending"
+    );
+    assert_eq!(client.enqueue(resource(&source, None)).unwrap(), id);
+    assert!(
+        waiting(),
+        "automatic ownership is independent of cancellation"
+    );
+    client
+        .transfer(request(json!({"op":"gallery","command":{
+            "op":"exclude","source_id":"asset","excluded":true}})))
+        .unwrap();
+    assert!(!waiting());
 }
 
 #[test]
@@ -952,7 +1031,7 @@ fn superseded_upload_is_terminal_for_automatic_scans_but_can_be_reselected() {
     assert!(!client.needs_resource("asset", "original", 1).unwrap());
     assert_eq!(client.enqueue(input).unwrap(), id);
     assert!(client.next_prepared(&staging).unwrap().is_none());
-    assert_eq!(client.stats().unwrap().failed, 1);
+    assert_eq!(job_state(&client, &id), "failed");
 
     let manual = batch(&client);
     assert_eq!(
@@ -1153,7 +1232,7 @@ fn a_cleanup_error_does_not_fail_committed_preparation() {
     fs::write(job_directory.join("leftover"), b"unrelated").unwrap();
     let prepared = client.next_prepared(&staging).unwrap().unwrap();
     assert_eq!(prepared.job_id, job_id);
-    assert_eq!(client.stats().unwrap().ready, 1);
+    assert_eq!(job_state(&client, &job_id), "ready");
 }
 #[test]
 fn reselecting_failed_unprepared_work_uses_the_new_source_copy() {
@@ -1260,7 +1339,7 @@ fn receipt_is_atomic_and_thumbnail_failure_does_not_erase_original_success() {
         .unwrap();
     receipt["content_blake3"] = json!("wrong");
     assert!(client.transfer(request(receipt.clone())).is_err());
-    assert_eq!(client.stats().unwrap().complete, 0);
+    assert_eq!(job_state(&client, &id), "ready");
     assert!(job
         .local_parts
         .iter()
@@ -1282,7 +1361,7 @@ fn receipt_is_atomic_and_thumbnail_failure_does_not_erase_original_success() {
     assert_eq!(items[0]["resources"], 2);
     assert_eq!(items[0]["complete"], 1);
     assert_eq!(items[0]["originals_complete"], 1);
-    assert_eq!(client.stats().unwrap().complete, 1);
+    assert_eq!(job_state(&client, &id), "complete");
 }
 
 #[test]
@@ -1314,7 +1393,7 @@ fn completed_receipt_retries_cleanup_without_replacing_saved_identity() {
     let receipt = json!({"op":"receipt","job_id":id,"asset_id":Uuid::new_v4(),
         "resource_id":Uuid::new_v4(),"content_blake3":job.request.content_blake3});
     client.transfer(request(receipt.clone())).unwrap();
-    assert_eq!(client.stats().unwrap().complete, 1);
+    assert_eq!(job_state(&client, &id), "complete");
     assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated bytes");
     assert!(held.join("00000000.part").exists());
     {
@@ -1342,7 +1421,7 @@ fn completed_receipt_retries_cleanup_without_replacing_saved_identity() {
     let reopened = Client::open(&db, config()).unwrap();
     assert!(!generation.exists());
     assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated bytes");
-    assert_eq!(reopened.stats().unwrap().complete, 1);
+    assert_eq!(job_state(&reopened, &id), "complete");
     let saved: (String, i64, i64) = reopened
         .lock_connection()
         .unwrap()
@@ -1363,6 +1442,10 @@ fn completed_receipt_retries_cleanup_without_replacing_saved_identity() {
 fn transfer_contract_rejects_unknown_fields_and_unsupported_identity() {
     assert!(serde_json::from_value::<TransferCommand>(json!({
         "op":"presentation_snapshot_if_changed","unknown":true
+    }))
+    .is_err());
+    assert!(serde_json::from_value::<TransferCommand>(json!({
+        "op":"has_pending_upload","job_id":Uuid::new_v4()
     }))
     .is_err());
     assert!(serde_json::from_value::<TransferCommand>(json!({
@@ -1487,7 +1570,7 @@ fn audit_interrupted_upload_requires_failure_transition_on_same_client() {
         .transfer(request(json!({"op":"retry_batch", "batch_id":b})))
         .unwrap();
     assert!(client.next_prepared(&staging).unwrap().is_none());
-    assert_eq!(client.stats().unwrap().uploading, 1);
+    assert_eq!(job_state(&client, &id), "uploading");
     assert!(client
         .transfer(request(json!({"op":"next_pending_item"})))
         .unwrap()
@@ -1718,7 +1801,7 @@ fn excluded_completed_thumbnail_refresh_cannot_restore_automatic_ownership() {
         .unwrap();
     // Re-enqueueing unchanged completed content must preserve its receipt.
     assert_eq!(client.enqueue(input.clone()).unwrap(), id);
-    assert_eq!(client.stats().unwrap().complete, 1);
+    assert_eq!(job_state(&client, &id), "complete");
     let receipts: i64 = client
         .lock_connection()
         .unwrap()

@@ -18,8 +18,6 @@ pub enum ContentError {
     InvalidPartSize,
     #[error("content exceeds the 4096-part budget")]
     TooManyParts,
-    #[error("content size or BLAKE3 hash does not match")]
-    Integrity,
 }
 
 #[derive(Debug, Clone)]
@@ -42,20 +40,7 @@ pub fn verify_file_blake3(
     expected_size: u64,
     expected_blake3: &str,
 ) -> Result<bool, ContentError> {
-    copy_verified(
-        File::open(source)?,
-        io::sink(),
-        expected_size,
-        expected_blake3,
-    )
-}
-
-fn copy_verified(
-    mut input: impl Read,
-    mut output: impl Write,
-    expected_size: u64,
-    expected_blake3: &str,
-) -> Result<bool, ContentError> {
+    let mut input = File::open(source)?;
     let mut hasher = blake3::Hasher::new();
     let mut size = 0_u64;
     // Swift concurrency workers have small stacks; allocate the I/O buffer
@@ -69,9 +54,7 @@ fn copy_verified(
         if read as u64 > expected_size - size {
             return Ok(false);
         }
-        let bytes = &buffer[..read];
-        hasher.update(bytes);
-        output.write_all(bytes)?;
+        hasher.update(&buffer[..read]);
         size += read as u64;
     }
     Ok(size == expected_size && hasher.finalize().to_hex().as_str() == expected_blake3)
@@ -155,32 +138,6 @@ pub fn prepare_file(
     })
 }
 
-/// Verify a downloaded plaintext object and publish it atomically at `output`.
-pub fn restore_file(
-    downloaded: &Path,
-    output: &Path,
-    expected_size: u64,
-    expected_blake3: &str,
-) -> Result<(), ContentError> {
-    let input = File::open(downloaded)?;
-    let directory = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut restored = tempfile::NamedTempFile::new_in(directory)?;
-    if !copy_verified(
-        input,
-        restored.as_file_mut(),
-        expected_size,
-        expected_blake3,
-    )? {
-        return Err(ContentError::Integrity);
-    }
-    restored.as_file().sync_all()?;
-    restored.persist(output).map_err(|failure| failure.error)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,11 +176,10 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_parts_and_restore_round_trip() {
+    fn reconstructed_plaintext_parts_match_the_original() {
         let source = temporary("source");
         let parts_dir = temporary("parts");
         let downloaded = temporary("downloaded");
-        let restored = temporary("restored");
         let bytes = b"original media remains plaintext on the server";
         fs::write(&source, bytes).unwrap();
         let prepared = prepare_file(&source, &parts_dir, 7).unwrap();
@@ -232,50 +188,14 @@ mod tests {
             object.write_all(&fs::read(&part.path).unwrap()).unwrap();
         }
         drop(object);
-        restore_file(
-            &downloaded,
-            &restored,
-            prepared.content_size,
-            &prepared.content_blake3,
-        )
-        .unwrap();
-        assert_eq!(fs::read(&restored).unwrap(), bytes);
+        assert!(
+            verify_file_blake3(&downloaded, prepared.content_size, &prepared.content_blake3,)
+                .unwrap()
+        );
+        assert_eq!(fs::read(&downloaded).unwrap(), bytes);
         let _ = fs::remove_file(source);
         let _ = fs::remove_file(downloaded);
-        let _ = fs::remove_file(restored);
         let _ = fs::remove_dir_all(parts_dir);
-    }
-
-    #[test]
-    fn restore_rejects_modified_download() {
-        let downloaded = temporary("modified");
-        let restored = temporary("rejected");
-        fs::write(&downloaded, b"modified").unwrap();
-        assert!(matches!(
-            restore_file(
-                &downloaded,
-                &restored,
-                8,
-                &blake3::hash(b"expected").to_hex()
-            ),
-            Err(ContentError::Integrity)
-        ));
-        assert!(!restored.exists());
-        let _ = fs::remove_file(downloaded);
-    }
-
-    #[test]
-    fn restore_uses_a_private_temporary_file_beside_the_destination() {
-        let directory = tempfile::tempdir().unwrap();
-        let input = directory.path().join("received");
-        let destination = directory.path().join("photo.jpg");
-        let unrelated = destination.with_extension("ana.tmp");
-        let content = b"photo";
-        fs::write(&input, content).unwrap();
-        fs::write(&unrelated, b"unrelated data").unwrap();
-        restore_file(&input, &destination, 5, &blake3::hash(content).to_hex()).unwrap();
-        assert_eq!(fs::read(&destination).unwrap(), content);
-        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated data");
     }
 
     #[test]

@@ -56,7 +56,10 @@ fn current_payload_rejects_unknown_missing_and_wrong_identity_without_queue_writ
         wrong[field] = json!("invalid-current-value");
         assert!(enqueue_impl(handle, &wrong.to_string()).is_err());
     }
-    assert_eq!(stats_impl(handle).unwrap()["discovered"], 0);
+    let pending = pending_upload_request();
+    assert_eq!(transfer_impl(handle, &pending).unwrap(), json!(false));
+    enqueue_impl(handle, &current_enqueue_json().to_string()).unwrap();
+    assert_eq!(transfer_impl(handle, &pending).unwrap(), json!(true));
     close_impl(handle).unwrap();
 }
 
@@ -66,6 +69,16 @@ fn config() -> String {
     "revision": MOBILE_REVISION, "state_epoch": MOBILE_STATE_EPOCH, "part_size": 16 * 1024 * 1024,
 }).to_string()
 }
+
+fn pending_upload_request() -> String {
+    json!({
+        "product": MOBILE_PRODUCT, "application_version": MOBILE_APPLICATION_VERSION,
+        "revision": MOBILE_REVISION, "state_epoch": MOBILE_STATE_EPOCH,
+        "command": {"op": "has_pending_upload"},
+    })
+    .to_string()
+}
+
 #[test]
 fn open_failures_expose_only_static_stage_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
@@ -93,6 +106,7 @@ fn current_abi_opens_reports_errors_and_rejects_repeated_close() {
     let path = dir.path().join(MOBILE_DATABASE_FILENAME);
     let path = path.to_str().unwrap().as_bytes();
     let config = config();
+    let pending = pending_upload_request();
     let mut out = XcscFfiResultV1::default();
     // SAFETY: Inputs are live Rust byte slices; output is aligned and initialized,
     // and each owned result is freed before the next output is requested.
@@ -110,12 +124,16 @@ fn current_abi_opens_reports_errors_and_rejects_repeated_close() {
         let first = out.value;
         assert_ne!(first, 0);
         ffi::xcsc_ffi_result_free_v1(&mut out);
-        assert_eq!(ana_stats_v1(first, &mut out), ffi::XCSC_FFI_OK);
+        assert_eq!(
+            ana_transfer_v1(first, pending.as_ptr(), pending.len(), &mut out),
+            ffi::XCSC_FFI_OK
+        );
         let value: Value = serde_json::from_slice(
             ffi::checked_input(out.bytes.data, out.bytes.length, ffi::MAX_INPUT_BYTES).unwrap(),
         )
         .unwrap();
         assert_eq!(value["application_version"], MOBILE_APPLICATION_VERSION);
+        assert_eq!(value["value"], json!(false));
         ffi::xcsc_ffi_result_free_v1(&mut out);
         assert_eq!(ana_close_v1(first, &mut out), ffi::XCSC_FFI_OK);
         assert_eq!(ana_close_v1(first, &mut out), ffi::XCSC_FFI_INVALID_HANDLE);
@@ -132,7 +150,10 @@ fn current_abi_opens_reports_errors_and_rejects_repeated_close() {
         );
         let second = out.value;
         assert_ne!(first, second);
-        assert_eq!(ana_stats_v1(first, &mut out), ffi::XCSC_FFI_INVALID_HANDLE);
+        assert_eq!(
+            ana_transfer_v1(first, pending.as_ptr(), pending.len(), &mut out),
+            ffi::XCSC_FFI_INVALID_HANDLE
+        );
         ffi::xcsc_ffi_result_free_v1(&mut out);
         assert_eq!(ana_close_v1(second, &mut out), ffi::XCSC_FFI_OK);
     }

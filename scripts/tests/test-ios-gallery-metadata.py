@@ -64,14 +64,13 @@ class Contract:
         if self.background:
             optional = block(body, metadata_start)
             task = block(optional, 'Task {')
-            assert album_call in task and 'let albums = try?' in task
-            assert 'let tags = try? await connection.tags()' in task
-            assert 'if let albums { remoteAlbums = albums }' in task
-            assert 'if let tags { remoteTags = tags }' in task
-            assert task.index('await connection.tags()') < task.index(current_scope)
-            assert f'{current_scope} else {{ return }}' in task
-            assert 'remoteAlbums = albums' in task
-            assert task.index(album_call) < task.index(current_scope) < task.index('remoteAlbums = albums')
+            scope_guard = f'guard {current_scope} else {{ return }}'
+            position = 0
+            for statement in (scope_guard, f'let albums = try? {album_call}',
+                              scope_guard, 'if let albums { remoteAlbums = albums }',
+                              scope_guard, 'let tags = try? await connection.tags()',
+                              scope_guard, 'if let tags { remoteTags = tags }'):
+                position = task.index(statement, position) + len(statement)
             assert not re.search(r'\b(?:libraryLoading|libraryError|status|remoteAssets|nextCursor)\s*=', task)
             main = body.replace(optional, '')
             assert album_call not in main and 'remoteAlbums = albums' not in main
@@ -98,7 +97,7 @@ class Contract:
             assert self.steps.index('publish') < self.steps.index('metadata')
 
     async def load(self, fixture, state, *, first=True, cached=False):
-        # A fixed, current profile/query and valid unique page are the scope.
+        scope = state['scope']
         if not first and (state['loading'] or state['cursor'] is None):
             return
         if first:
@@ -106,16 +105,24 @@ class Contract:
         state['loading'] = True
 
         async def metadata():
+            if scope != state['scope']:
+                return
             try:
                 albums = await fixture.albums()
             except OSError:
                 albums = None  # Production try? leaves the previous options intact.
+            if scope != state['scope']:
+                return
+            if albums is not None:
+                state['albums'] = albums
+            if scope != state['scope']:
+                return
             try:
                 tags = await fixture.tags()
             except OSError:
                 tags = None
-            if albums is not None:
-                state['albums'] = albums
+            if scope != state['scope']:
+                return
             if tags is not None:
                 state['tags'] = tags
 
@@ -141,8 +148,10 @@ class Fixture:
         self.failed = failed
         self.tag_failed = tag_failed
         self.started, self.release = asyncio.Event(), asyncio.Event()
+        self.tags_started, self.release_tags = asyncio.Event(), asyncio.Event()
         if immediate:
             self.release.set()
+            self.release_tags.set()
         self.pages = self.album_reads = 0
         self.jobs = []
 
@@ -159,12 +168,15 @@ class Fixture:
         return ['updated album']
 
     async def tags(self):
+        self.tags_started.set()
+        await self.release_tags.wait()
         if self.tag_failed:
             raise OSError('ordinary tag metadata network failure')
         return ['updated tag']
 
     async def finish(self):
         self.release.set()
+        self.release_tags.set()
         while self.jobs:
             jobs, self.jobs = self.jobs, []
             await asyncio.gather(*jobs)
@@ -184,7 +196,8 @@ class GalleryMetadataTests(unittest.IsolatedAsyncioTestCase):
     async def start(self, *, failed=False, immediate=False, cached=False, tag_failed=False):
         fixture = Fixture(failed=failed, immediate=immediate, tag_failed=tag_failed)
         self.addAsyncCleanup(fixture.finish)
-        state = dict(assets=['previous photo'], cursor='old', error=None, loading=False, albums=['known album'], tags=['known tag'])
+        state = dict(assets=['previous photo'], cursor='old', error=None, loading=False,
+                     albums=['known album'], tags=['known tag'], scope=0)
         task = asyncio.create_task(Contract().load(fixture, state, cached=cached))
         fixture.jobs.append(task)
         await asyncio.wait_for(fixture.started.wait(), 1)
@@ -240,6 +253,23 @@ class GalleryMetadataTests(unittest.IsolatedAsyncioTestCase):
         fixture, state, task = await self.start(tag_failed=True)
         await fixture.finish()
         self.assertEqual(state['albums'], ['updated album'])
+        self.assertEqual(state['tags'], ['known tag'])
+
+    async def test_retired_scope_does_not_apply_albums_or_request_tags(self):
+        fixture, state, _ = await self.start()
+        state['scope'] += 1
+        await fixture.finish()
+        self.assertEqual(state['albums'], ['known album'])
+        self.assertFalse(fixture.tags_started.is_set())
+
+    async def test_albums_publish_before_tags_and_retired_tags_are_ignored(self):
+        fixture, state, _ = await self.start()
+        fixture.release.set()
+        await asyncio.wait_for(fixture.tags_started.wait(), 1)
+        self.assertEqual(state['albums'], ['updated album'])
+        self.assertEqual(state['tags'], ['known tag'])
+        state['scope'] += 1
+        await fixture.finish()
         self.assertEqual(state['tags'], ['known tag'])
 
     async def test_immediate_metadata_success_and_failure(self):

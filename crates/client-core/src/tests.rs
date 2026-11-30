@@ -44,13 +44,13 @@ fn current_resource() -> EnqueueResource {
     }
 }
 
-fn mark_uploading(client: &Client, id: &str) -> Result<serde_json::Value, ClientError> {
+fn transfer(client: &Client, command: TransferCommand) -> Result<serde_json::Value, ClientError> {
     client.transfer(TransferRequest {
         product: MOBILE_PRODUCT.to_owned(),
         application_version: MOBILE_APPLICATION_VERSION.to_owned(),
         revision: MOBILE_REVISION,
         state_epoch: MOBILE_STATE_EPOCH.to_owned(),
-        command: TransferCommand::MarkUploading { job_id: id.into() },
+        command,
     })
 }
 
@@ -70,11 +70,14 @@ fn interrupted_database_operation_requires_reopen_without_further_writes() {
     }));
     assert!(interruption.is_err());
     assert!(matches!(
-        client.stats(),
+        transfer(&client, TransferCommand::HasPendingUpload {}),
         Err(ClientError::StateLockPoisoned)
     ));
     assert!(matches!(
-        mark_uploading(&client, &id),
+        transfer(
+            &client,
+            TransferCommand::MarkUploading { job_id: id.clone() }
+        ),
         Err(ClientError::StateLockPoisoned)
     ));
     assert!(matches!(
@@ -183,7 +186,13 @@ fn changed_source_keeps_inflight_generation_and_creates_an_independent_job() {
             .generation_id,
         first.generation_id
     );
-    mark_uploading(&client, &first.job_id).unwrap();
+    transfer(
+        &client,
+        TransferCommand::MarkUploading {
+            job_id: first.job_id.clone(),
+        },
+    )
+    .unwrap();
     let second = client.next_prepared(&staging).unwrap().unwrap();
     let second_directory = Path::new(&second.local_parts[0].path).parent().unwrap();
 
@@ -549,7 +558,13 @@ fn current_crash_recovery_does_not_use_persisted_json_heuristics() {
         .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
         .unwrap()
         .unwrap();
-    mark_uploading(&client, &job_id).unwrap();
+    transfer(
+        &client,
+        TransferCommand::MarkUploading {
+            job_id: job_id.clone(),
+        },
+    )
+    .unwrap();
     drop(client);
 
     let client = Client::open(&database_path, current_config(16)).unwrap();

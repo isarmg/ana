@@ -18,6 +18,22 @@ const BATCH_ACTIVE: &str = "SELECT EXISTS(SELECT 1 FROM backup_batches b
     WHERE b.id=?1 AND b.cancelled=0
       AND EXISTS(SELECT 1 FROM backup_batch_items i WHERE i.batch_id=b.id))";
 
+macro_rules! has_upload_owner {
+    () => {
+        "(jobs.automatic=1 OR EXISTS(SELECT 1 FROM batch_jobs r
+            JOIN backup_batches b ON b.id=r.batch_id WHERE r.job_id=jobs.id AND b.cancelled=0))"
+    };
+}
+
+const UPLOAD_ACTIVE: &str = concat!("SELECT ", has_upload_owner!(), " FROM jobs WHERE id=?1");
+
+// Retry deadlines gate preparation; delayed retries still require a future run.
+const HAS_PENDING_UPLOAD: &str = concat!(
+    "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('discovered','preparing','ready','retry_wait') AND ",
+    has_upload_owner!(),
+    ")"
+);
+
 type ProfileBinding = (String, String, String);
 
 fn profile_binding(tx: &mut Transaction<'_>) -> Result<Option<ProfileBinding>, sqlx::Error> {
@@ -87,6 +103,7 @@ pub enum TransferCommand {
         cursor: Option<String>,
     },
     NextPendingItem {},
+    HasPendingUpload {},
     Binding {},
     Bind {
         server: String,
@@ -158,6 +175,12 @@ impl Client {
         if let TransferCommand::Gallery { command } = request.command {
             return self.gallery(command);
         }
+        if let TransferCommand::HasPendingUpload {} = request.command {
+            let exists =
+                self.lock_connection()?
+                    .query_row(HAS_PENDING_UPLOAD, params![], |row| row.get::<_, bool>(0))?;
+            return Ok(Value::Bool(exists));
+        }
         if let TransferCommand::FailUpload {
             job_id,
             error,
@@ -190,6 +213,7 @@ impl Client {
         let mut tx = connection.transaction()?;
         let result = match request.command {
             TransferCommand::Gallery { .. } => unreachable!(),
+            TransferCommand::HasPendingUpload {} => unreachable!(),
             TransferCommand::FailUpload { .. } => unreachable!(),
             TransferCommand::Receipt { .. } => unreachable!(),
             TransferCommand::PresentationSnapshotIfChanged { .. } => unreachable!(),
@@ -356,7 +380,7 @@ impl Client {
                 json!(id.is_some())
             }
             TransferCommand::Active { job_id } => {
-                let active: bool = tx.query_row("SELECT automatic=1 OR EXISTS(SELECT 1 FROM batch_jobs r JOIN backup_batches b ON b.id=r.batch_id WHERE r.job_id=jobs.id AND b.cancelled=0) FROM jobs WHERE id=?1", params![job_id], |r| r.get(0))?;
+                let active: bool = tx.query_row(UPLOAD_ACTIVE, params![job_id], |r| r.get(0))?;
                 json!(active)
             }
         };

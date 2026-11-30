@@ -24,8 +24,9 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     assert(ana_ffi_abi_revision() == XCSC_FFI_ABI_REVISION);
     XcscFfiResultV1 out = {0};
-    assert(ana_stats_v1(0, NULL) == XCSC_FFI_INVALID_ARGUMENT);
-    assert(ana_stats_v1(0, &out) == XCSC_FFI_INVALID_HANDLE);
+    const char pending[] = "{\"op\":\"has_pending_upload\"}";
+    assert(run_transfer(0, pending, NULL) == XCSC_FFI_INVALID_ARGUMENT);
+    assert(run_transfer(0, pending, &out) == XCSC_FFI_INVALID_HANDLE);
     assert(out.status == XCSC_FFI_INVALID_HANDLE && out.value == 0);
     assert(out.bytes.length == strlen("invalid handle"));
     assert(memcmp(out.bytes.data, "invalid handle", out.bytes.length) == 0);
@@ -80,8 +81,12 @@ int main(int argc, char **argv) {
     release(&out);
     assert(ana_needs_v1(first, raw, 1, raw, 1, 1, &out) == XCSC_FFI_OK && out.value == 1);
     release(&out);
-    assert(ana_stats_v1(first, &out) == XCSC_FFI_OK && out.bytes.length > 0);
-    assert(out.bytes.data[0] == '{');
+    assert(run_transfer(first, pending, &out) == XCSC_FFI_OK);
+    char envelope[512];
+    assert(out.bytes.length > 0 && out.bytes.length < sizeof(envelope));
+    memcpy(envelope, out.bytes.data, out.bytes.length);
+    envelope[out.bytes.length] = '\0';
+    assert(strstr(envelope, "\"value\":false"));
     release(&out);
     const char command[] = "{\"product\":\"ana\",\"application_version\":\"1.0.0\",\"revision\":1,\"state_epoch\":\"ana-mobile-v1\",\"command\":{\"op\":\"presentation_snapshot_if_changed\"}}";
     assert(ana_transfer_v1(first, (const uint8_t *)command, sizeof(command) - 1, &out) == XCSC_FFI_OK);
@@ -120,7 +125,7 @@ int main(int argc, char **argv) {
     uint64_t second = out.value;
     assert(second != first);
     release(&out);
-    assert(ana_stats_v1(first, &out) == XCSC_FFI_INVALID_HANDLE);
+    assert(run_transfer(first, pending, &out) == XCSC_FFI_INVALID_HANDLE);
     release(&out);
     assert(ana_close_v1(second, &out) == XCSC_FFI_OK);
     release(&out);

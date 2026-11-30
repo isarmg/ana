@@ -14,7 +14,6 @@ public final class NativeBridgeV1 {
     private static native String transfer(long handle, String input);
     private static native String enqueue(long handle, String input);
     private static native String next(long handle, String staging);
-    private static native String stats(long handle);
 
     private static void expect(Class<? extends Throwable> type, Runnable operation) {
         try {
@@ -28,7 +27,7 @@ public final class NativeBridgeV1 {
     }
 
     public static void main(String[] args) throws Exception {
-        if (abiRevision() != 3) throw new AssertionError("native ABI mismatch");
+        if (abiRevision() != 4) throw new AssertionError("native ABI mismatch");
         try {
             panicProbe();
             throw new AssertionError("Rust panic returned a success value");
@@ -37,7 +36,6 @@ public final class NativeBridgeV1 {
                 throw new AssertionError("Rust panic was not mapped to status 255", error);
             }
         }
-        expect(IllegalStateException.class, () -> stats(0));
         expect(IllegalStateException.class, () -> close(0));
         expect(IllegalArgumentException.class, () -> needs(0, null, "resource", 1));
         expect(IllegalArgumentException.class, () -> needs(0, "\uD800", "resource", 1));
@@ -51,8 +49,12 @@ public final class NativeBridgeV1 {
         String config = "{\"product\":\"ana\",\"application_version\":\"1.0.0\",\"revision\":1,\"state_epoch\":\"ana-mobile-v1\",\"part_size\":16777216}";
         long first = open(path, config);
         if (first == 0 || !needs(first, "中文😀", "resource", 1)) throw new AssertionError("valid Unicode query failed");
-        if (!stats(first).contains("\"ok\":true")) throw new AssertionError("invalid success envelope");
         String command = config.substring(0, config.lastIndexOf(",\"part_size\"")) + ",\"command\":{\"op\":\"";
+        String pending = command + "has_pending_upload\"}}";
+        expect(IllegalStateException.class, () -> transfer(0, pending));
+        String status = transfer(first, pending);
+        if (!status.contains("\"ok\":true") || !status.contains("\"value\":false"))
+            throw new AssertionError("empty queue did not return false");
         String uploading = command + "mark_uploading\",\"job_id\":\"job\"}}";
         expect(IllegalStateException.class, () -> transfer(0, uploading));
         expect(IllegalArgumentException.class, () -> transfer(0, command + "mark_uploading\"}}"));
@@ -73,7 +75,7 @@ public final class NativeBridgeV1 {
         expect(IllegalStateException.class, () -> close(first));
         long second = open(path, config);
         if (second == first) throw new AssertionError("stale handle reused");
-        expect(IllegalStateException.class, () -> stats(first));
+        expect(IllegalStateException.class, () -> transfer(first, pending));
         close(second);
         System.out.println("JNI native library: explicit exceptions, Unicode, lengths and stale handles passed");
     }

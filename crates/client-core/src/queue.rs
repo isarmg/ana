@@ -3,7 +3,7 @@
 mod staging;
 
 use crate::database::connection::{params, Connection, OptionalExtension, Transaction};
-use crate::{Client, ClientError, ClientStats, EnqueueResource, PreparedJob};
+use crate::{Client, ClientError, EnqueueResource, PreparedJob};
 use staging::{prepared_parts_available, remove_staging_source};
 use std::{
     path::Path,
@@ -355,28 +355,6 @@ impl Client {
             params![job_id, state, deadline, error, now_ms(), !retryable],
         )?;
         Ok(())
-    }
-
-    pub fn stats(&self) -> Result<ClientStats, ClientError> {
-        let mut connection = self.lock_connection()?;
-        let mut statement =
-            connection.prepare("SELECT state, COUNT(*) FROM jobs WHERE state='complete' OR automatic=1 OR EXISTS(SELECT 1 FROM batch_jobs r JOIN backup_batches b ON b.id=r.batch_id WHERE r.job_id=jobs.id AND b.cancelled=0) GROUP BY state")?;
-        let mut rows = statement.query(params![])?;
-        let mut stats = ClientStats::default();
-        while let Some(row) = rows.next()? {
-            let state: String = row.get(0)?;
-            let count: u64 = row.get(1)?;
-            match state.as_str() {
-                "discovered" | "preparing" => stats.discovered += count,
-                "ready" => stats.ready += count,
-                "uploading" => stats.uploading += count,
-                "complete" => stats.complete += count,
-                "retry_wait" => stats.retry_wait += count,
-                "failed" => stats.failed += count,
-                _ => {}
-            }
-        }
-        Ok(stats)
     }
 }
 

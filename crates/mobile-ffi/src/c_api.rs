@@ -1,8 +1,8 @@
 //! C ABI entry points and raw pointer validation for Swift and other C callers.
 
 use super::{
-    close_impl, enqueue_impl, internal, json_payload, next_impl, open_impl, stats_impl,
-    transfer_impl, verify_file_impl, with_client, MAX_IDENTIFIER_BYTES, MAX_PATH_BYTES,
+    close_impl, enqueue_impl, internal, json_payload, next_impl, open_impl, transfer_impl,
+    verify_file_impl, with_client, MAX_IDENTIFIER_BYTES, MAX_PATH_BYTES,
 };
 use crate::support::{self as ffi, Payload, XcscFfiResultV1};
 
@@ -158,13 +158,4 @@ pub unsafe extern "C" fn ana_next_v1(
             )?)
         })
     }
-}
-/// # Safety
-/// Every non-null input pointer must remain valid for its supplied byte length
-/// for this call. `output` must point to an aligned, initialized, exclusively
-/// writable result; free any prior owned result before reusing it.
-#[no_mangle]
-pub unsafe extern "C" fn ana_stats_v1(handle: u64, output: *mut XcscFfiResultV1) -> i32 {
-    // SAFETY: The caller supplies valid ABI buffers as documented above.
-    unsafe { ffi::guard(output, || json_payload(stats_impl(handle)?)) }
 }
