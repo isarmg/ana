@@ -129,7 +129,7 @@ fn apply_sync_page(
         }
         previous = event.sequence;
         if event.entity_kind == "asset" {
-            expected_assets.insert(event.entity_id.to_string());
+            expected_assets.insert(event.entity_id);
         }
     }
     if previous != page.next_sequence || (page.has_more && page.events.is_empty()) {
@@ -137,14 +137,25 @@ fn apply_sync_page(
             "unapplied sequence cannot advance".into(),
         ));
     }
-    if assets.keys().ne(expected_assets.iter()) {
+    // UUID byte order is the same as the canonical lowercase text order.
+    let mut uuid_buffer = uuid::Uuid::encode_buffer();
+    if assets.len() != expected_assets.len()
+        || assets.keys().zip(expected_assets).any(|(key, id)| {
+            let canonical: &str = id.as_hyphenated().encode_lower(&mut uuid_buffer);
+            key.as_str() != canonical
+        })
+    {
         return Err(ClientError::InvalidContract(
             "sync assets do not match event IDs".into(),
         ));
     }
     for (id, summary) in assets {
         if let Some(summary) = summary {
-            if summary.asset_id.to_string() != id {
+            let canonical: &str = summary
+                .asset_id
+                .as_hyphenated()
+                .encode_lower(&mut uuid_buffer);
+            if id.as_str() != canonical {
                 return Err(ClientError::InvalidContract("event asset mismatch".into()));
             }
             save_assets(tx, std::slice::from_ref(&summary))?;

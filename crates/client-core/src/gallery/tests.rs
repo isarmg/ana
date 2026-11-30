@@ -418,6 +418,43 @@ fn snapshot_and_event_application_are_atomic_and_restartable() {
     );
 }
 #[test]
+fn sync_compares_canonical_keys_in_uuid_byte_order() {
+    let root = tempfile::tempdir().unwrap();
+    let client = open(&root.path().join("client.sqlite"));
+    call(&client, json!({"op":"begin_snapshot","sequence":0})).unwrap();
+    call(
+        &client,
+        json!({"op":"snapshot_page","items":[],"cursor":null,"next_cursor":null}),
+    )
+    .unwrap();
+
+    let lower = Uuid::from_u128(0xff);
+    let higher = Uuid::from_u128(0x100);
+    call(
+        &client,
+        sync_page(
+            0,
+            3,
+            vec![event(1, higher), event(2, lower), event(3, higher)],
+            json!({(higher.to_string()):asset(higher,false),(lower.to_string()):asset(lower,true)}),
+        ),
+    )
+    .unwrap();
+
+    assert_eq!(call(&client, json!({"op":"state"})).unwrap()["sequence"], 3);
+    let stored = client
+        .lock_connection()
+        .unwrap()
+        .prepare("SELECT asset_id FROM gallery_assets ORDER BY asset_id")
+        .unwrap()
+        .query_map(params![], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(stored, [lower.to_string(), higher.to_string()]);
+}
+
+#[test]
 fn no_events_preserves_cached_pages_and_catalog_never_assumes_a_backup() {
     let root = tempfile::tempdir().unwrap();
     let c = open(&root.path().join("client.sqlite"));
