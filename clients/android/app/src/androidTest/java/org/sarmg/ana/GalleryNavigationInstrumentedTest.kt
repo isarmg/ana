@@ -148,6 +148,41 @@ class GalleryNavigationInstrumentedTest {
         screenshot("full-screen-photo")
     }
 
+    @Test fun openPhotoPreviewUsesRefreshedMediaStoreDisplayName() {
+        val uri = photos.last()
+        val tag = galleryTag(uri, MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+        val resolver = context.contentResolver
+        fun providerName() = requireNotNull(resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+            null, null, null)).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            cursor.getString(0)
+        }
+        val previewFrame = hasContentDescription("照片预览，点按关闭，双指缩放")
+        fun previewNamed(name: String) = hasContentDescription(name) and hasAnyAncestor(previewFrame)
+
+        val before = providerName()
+        compose.onNodeWithTag("gallery.grid").performScrollToNode(hasTestTag(tag))
+        compose.onNodeWithTag(tag).performClick()
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(previewNamed(before), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+
+        val renamed = "renamed-preview-${UUID.randomUUID()}.png"
+        assertEquals(1, resolver.update(uri, ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, renamed)
+        }, null, null))
+        assertEquals(renamed, providerName())
+        val updatedTile = hasTestTag(tag) and hasContentDescription("照片，$renamed")
+        compose.waitUntil(30_000) {
+            compose.onAllNodes(updatedTile, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(previewNamed(renamed), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(previewFrame).assertIsDisplayed()
+        compose.onNode(previewNamed(before), useUnmergedTree = true).assertDoesNotExist()
+    }
+
     private fun firstPhoto(): SemanticsNodeInteraction = compose.onAllNodes(hasTestTagPrefix("gallery.photo.")).onFirst()
 
     @Test fun videoOpensFullScreenPausedAndSupportsSeekingSpeedAndBackupSelection() {

@@ -116,7 +116,8 @@ internal fun LocalMediaImage(context: Context, id: String, name: String, kind: S
 }
 
 @Composable
-internal fun LocalImage(context: Context, row: JSONObject, preview: Boolean, modifier: Modifier, thumbnailSize: Int = 256) {
-    LocalMediaImage(context, row.getString("source_id"), row.getString("name"), row.optString("media_kind", "photo"),
+internal fun LocalImage(context: Context, row: JSONObject, preview: Boolean, modifier: Modifier, thumbnailSize: Int = 256,
+    name: String = row.getString("name")) {
+    LocalMediaImage(context, row.getString("source_id"), name, row.optString("media_kind", "photo"),
         row.optLong("modified_ms"), preview, modifier, thumbnailSize)
 }

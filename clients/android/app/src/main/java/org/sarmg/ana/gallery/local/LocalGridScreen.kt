@@ -422,11 +422,14 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                 onClose = { setPreview(null) }, backupSelected = row.getString("source_id") in selectionState.values,
                 onBackup = { selectionState.active = true; toggle(row) })
         } else {
-            var previewMenu by remember(row.getString("source_id")) { mutableStateOf(false) }
+            val sourceId = row.getString("source_id")
+            val previewName = directory.positions[sourceId]?.let { directory.entries[it].name }
+                ?: row.getString("name")
+            var previewMenu by remember(sourceId) { mutableStateOf(false) }
             FullScreenPhotoDialog(onClose = { setPreview(null) }) {
                 Box(Modifier.fillMaxSize()) {
                     ZoomablePhotoFrame(onTap = { setPreview(null) }, onLongPress = { previewMenu = true }) { imageModifier ->
-                        LocalImage(context, row, true, imageModifier)
+                        LocalImage(context, row, true, imageModifier, name = previewName)
                     }
                     DropdownMenu(expanded = previewMenu, onDismissRequest = { previewMenu = false }, shape = AppShapes.group) {
                         DropdownMenuItem(text = { Text(if (row.getString("source_id") in selectionState.values) "取消选择" else "选择备份") }, onClick = {
