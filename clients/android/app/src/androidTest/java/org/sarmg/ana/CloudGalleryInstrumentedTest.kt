@@ -104,6 +104,33 @@ class CloudGalleryInstrumentedTest {
         compose.onNodeWithTag("cloud.grid").performScrollToNode(hasTestTag("cloud.download-notice"))
         compose.onNodeWithTag("cloud.download-notice").assertTextEquals("已加入下载：54 项")
     }
+    @Test fun timelineLabelsOnlyTheExactMissingCaptureDateAsUnknown() {
+        val missing = -62_135_769_600_000L
+        val source = object : CloudGallerySource {
+            override suspend fun page(cursor: String?, trash: Boolean, favorite: Boolean,
+                album: String?, filters: CloudFilters) = RemoteLibrary.Page(listOf(cloudFixture(0),
+                cloudFixture(1).copy(createdAtMs = missing + 1), cloudFixture(2).copy(createdAtMs = missing)), null)
+        }
+        val preferences = context.getSharedPreferences("gallery_ui", Context.MODE_PRIVATE)
+        val byDay = preferences.getBoolean("timeline_by_day", false)
+        try {
+            preferences.edit().putBoolean("timeline_by_day", false).commit()
+            show(source)
+            fun checkSection(title: String) {
+                val tag = "cloud.month.$title"
+                compose.onNodeWithTag("cloud.grid").performScrollToNode(hasTestTag(tag))
+                compose.onNodeWithTag(tag).assertIsDisplayed()
+            }
+            checkSection("0000-12 UTC")
+            checkSection("拍摄时间未知")
+            compose.onNodeWithText("更多").performClick()
+            compose.onNodeWithText("时间线按天").performClick()
+            checkSection("0000-12-30 UTC")
+            checkSection("拍摄时间未知")
+        } finally {
+            preferences.edit().putBoolean("timeline_by_day", byDay).commit()
+        }
+    }
     @Test fun monthSelectionLoadsRemainingPagesAndFiltersResetSelection() {
         val pages = Pages(repeatAssets = true); show(pages)
         compose.onNodeWithTag("cloud.select").performClick()

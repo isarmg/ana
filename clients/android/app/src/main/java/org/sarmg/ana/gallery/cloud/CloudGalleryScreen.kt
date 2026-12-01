@@ -30,6 +30,10 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+// The iOS uploader uses Date.distantPast for a missing PhotoKit capture time.
+private fun cloudCaptureInstant(millis: Long): Instant? =
+    if (millis == -62_135_769_600_000L) null else Instant.ofEpochMilli(millis)
+
 // Date selection, display and server filters all use UTC calendar days.
 internal fun cloudDateBoundary(pickerMillis: Long, endInclusive: Boolean = false): Long {
     val day = Instant.ofEpochMilli(pickerMillis).atZone(ZoneOffset.UTC).toLocalDate()
@@ -90,11 +94,11 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     val locale = LocalLocale.current.platformLocale
     val monthFormat = remember(locale) { DateTimeFormatter.ofPattern("uuuu-MM 'UTC'", locale).withZone(ZoneOffset.UTC) }
     val dayFormat = remember(locale) { DateTimeFormatter.ofPattern("uuuu-MM-dd 'UTC'", locale).withZone(ZoneOffset.UTC) }
-    fun monthLabel(asset: RemoteAsset) = monthFormat.format(Instant.ofEpochMilli(asset.createdAtMs))
-    fun groupLabel(asset: RemoteAsset) = when (mode) {
-        PhotoDiscovery.TIMELINE -> if (timelineByDay) dayFormat.format(Instant.ofEpochMilli(asset.createdAtMs)) else monthLabel(asset)
-        PhotoDiscovery.MEMORIES -> "${monthLabel(asset)} · 往年本月"
-        PhotoDiscovery.PLACES -> asset.captureLocation?.label().orEmpty()
+    fun groupLabel(asset: RemoteAsset): String {
+        if (mode == PhotoDiscovery.PLACES) return asset.captureLocation?.label().orEmpty()
+        val captured = cloudCaptureInstant(asset.createdAtMs) ?: return "拍摄时间未知"
+        val label = (if (mode == PhotoDiscovery.TIMELINE && timelineByDay) dayFormat else monthFormat).format(captured)
+        return if (mode == PhotoDiscovery.MEMORIES) "$label · 往年本月" else label
     }
     fun resetSelection(end: Boolean = false) {
         selectionGeneration++; selectAllJob?.cancel(); selectingAll = false; selection = emptySet()
@@ -323,7 +327,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
                             RemoteImage(context, api, profile, asset, false, Modifier.fillMaxSize().clip(AppShapes.photo)
                                 .then(if (checked) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, AppShapes.photo) else Modifier))
                             if (mode == PhotoDiscovery.MEMORIES &&
-                                Instant.ofEpochMilli(asset.createdAtMs).atZone(ZoneOffset.UTC).dayOfMonth == today.dayOfMonth) {
+                                cloudCaptureInstant(asset.createdAtMs)?.atZone(ZoneOffset.UTC)?.dayOfMonth == today.dayOfMonth) {
                                 Text("往年今日", Modifier.align(Alignment.TopStart).padding(5.dp)
                                     .background(Color.Black.copy(alpha = 0.6f), AppShapes.control).padding(horizontal = 7.dp, vertical = 3.dp),
                                     color = Color.White, style = MaterialTheme.typography.labelSmall)
