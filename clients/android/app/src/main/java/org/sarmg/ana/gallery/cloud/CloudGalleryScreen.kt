@@ -81,7 +81,9 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     var selection by remember(profile) { mutableStateOf<Set<String>>(emptySet()) }
     var selectAllJob by remember(profile) { mutableStateOf<Job?>(null) }
     var selected by remember(profile) { mutableStateOf<Int?>(null) }
+    var previewGeneration by remember(profile) { mutableIntStateOf(0) }
     var previewError by remember(profile) { mutableStateOf<String?>(null) }
+    var refreshPending by remember(profile) { mutableStateOf(false) }
     var duplicateGroups by remember(profile) { mutableStateOf<org.json.JSONArray?>(null) }
     var downloadNotice by remember(profile) { mutableStateOf("") }
     val hasFilters = favorites || albumId != null || filters != CloudFilters()
@@ -183,11 +185,29 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
         if (values.isEmpty()) return
         downloadConfirmation = values
     }
+    fun setPreview(index: Int?) {
+        previewGeneration++
+        selected = index
+        previewError = null
+    }
+    fun updatePreview(write: () -> Unit) {
+        val requestPreview = previewGeneration
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { write() }
+                if (requestPreview == previewGeneration) setPreview(null)
+                refreshPending = true
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) {
+                val message = error.message ?: "更新失败"
+                if (requestPreview == previewGeneration) previewError = message else notice = message
+            }
+        }
+    }
     LaunchedEffect(source, profile) {
         loadPage(true)
     }
     var foreground by remember { mutableStateOf(true) }
-    var refreshPending by remember(profile) { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, source) {
         val observer = LifecycleEventObserver { _, event ->
@@ -296,7 +316,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
                         val asset = indexed.value; val checked = asset.id in selection
                         Box(Modifier.fillMaxWidth().aspectRatio(1f)
                             .testTag("cloud.photo.${asset.id}")
-                            .combinedClickable(onClick = { if (selecting) toggle(asset) else selected = indexed.index },
+                            .combinedClickable(onClick = { if (selecting) toggle(asset) else setPreview(indexed.index) },
                                 onLongClick = { selecting = true; if (!checked) toggle(asset) })
                             .semantics { contentDescription = "${if (asset.mediaKind == "video") "视频" else "照片"}，${asset.resources.firstOrNull { it.role == "primary" }?.filename ?: "未命名媒体"}" }) {
                             // Clipping and selection outline share the image layer, below its badges.
@@ -421,33 +441,24 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     }
     selected?.let { index ->
         api?.let { connection ->
-            PhotoViewerScreen(context, connection, profile, assets.toList(), index, onClose = { selected = null; previewError = null },
+            PhotoViewerScreen(context, connection, profile, assets.toList(), index, onClose = { setPreview(null) },
                 errorMessage = previewError, onErrorDismiss = { previewError = null },
                 onSave = { asset -> download(listOf(asset)) },
-                onFavorite = { asset -> scope.launch {
-                    try { withContext(Dispatchers.IO) { connection.updateAsset(asset.id, favorite = !asset.favorite) }; selected = null; load(true) }
-                    catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { previewError = e.message ?: "更新失败" }
-                } }, onAction = { asset, operation, tag -> scope.launch {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            when (operation) {
-                                "archive" -> connection.updateAsset(asset.id, archived = !asset.archived)
-                                "trash" -> if (asset.trashed) connection.restoreAsset(asset.id) else connection.trashAsset(asset.id)
-                                "tag" -> connection.addTag(asset, tag)
-                                "remove-tag" -> {
-                                    val tags = connection.listTags()
-                                    val existing = (0 until tags.length()).map(tags::getJSONObject)
-                                        .firstOrNull { it.getString("name") == tag }
-                                        ?: error("标签不存在")
-                                    connection.removeTagAsset(existing.getString("tag_id"), asset.id)
-                                }
-                                "delete" -> connection.deleteAssetPermanently(asset.id)
-                            }
+                onFavorite = { asset -> updatePreview { connection.updateAsset(asset.id, favorite = !asset.favorite) } },
+                onAction = { asset, operation, tag -> updatePreview {
+                    when (operation) {
+                        "archive" -> connection.updateAsset(asset.id, archived = !asset.archived)
+                        "trash" -> if (asset.trashed) connection.restoreAsset(asset.id) else connection.trashAsset(asset.id)
+                        "tag" -> connection.addTag(asset, tag)
+                        "remove-tag" -> {
+                            val tags = connection.listTags()
+                            val existing = (0 until tags.length()).map(tags::getJSONObject)
+                                .firstOrNull { it.getString("name") == tag }
+                                ?: error("标签不存在")
+                            connection.removeTagAsset(existing.getString("tag_id"), asset.id)
                         }
-                        selected = null; load(true)
-                    } catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { previewError = e.message ?: "更新失败" }
+                        "delete" -> connection.deleteAssetPermanently(asset.id)
+                    }
                 } })
         }
     }

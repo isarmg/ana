@@ -23,10 +23,13 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.time.LocalDate
 import java.time.ZoneOffset
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -342,6 +345,47 @@ class CloudGalleryInstrumentedTest {
             compose.runOnIdle { gate.complete(Unit) }
             compose.waitUntil(5000) { DownloadTransfers.rows.value.any { it.profile == profile && it.isCompleted } }
         } finally { queue.cancelPending(); workerScope.cancel(); DownloadTransfers.rows.value = DownloadTransfers.rows.value.filterNot { it.profile == profile } }
+    }
+
+    @Test fun failedWriteFromClosedPreviewLeavesNextPreviewDraftUnchanged() {
+        val started = AtomicBoolean(false)
+        val release = CountDownLatch(1)
+        val failure = "fixture favorite request interrupted"
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            assertEquals("PATCH", chain.request().method)
+            assertEquals("/v1/assets/fixture-0", chain.request().url.encodedPath)
+            started.set(true)
+            check(release.await(15, TimeUnit.SECONDS)) { "fixture did not release the request" }
+            throw IOException(failure)
+        }.build()
+        val source = object : CloudGallerySource {
+            override val api = BackupApi("https://backup.example.test", "fixture-token", client)
+            override suspend fun page(cursor: String?, trash: Boolean, favorite: Boolean,
+                album: String?, filters: CloudFilters) = RemoteLibrary.Page(listOf(cloudFixture(0), cloudFixture(2)), null)
+        }
+        try {
+            show(source)
+            val preview = compose.onNodeWithContentDescription("照片预览，点按关闭，双指缩放")
+            compose.onNodeWithTag("cloud.photo.fixture-0").performClick()
+            preview.performTouchInput { longClick() }
+            compose.onNodeWithText("收藏").performClick()
+            compose.waitUntil(5_000) { started.get() }
+
+            preview.performClick()
+            compose.onNodeWithTag("cloud.photo.fixture-2").performClick()
+            preview.performTouchInput { longClick() }
+            compose.onNodeWithText("添加标签").performClick()
+            compose.onNode(hasSetTextAction()).performTextInput("second-draft")
+            release.countDown()
+
+            compose.waitUntil(5_000) { compose.onAllNodesWithText(failure).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("操作失败").assertDoesNotExist()
+            compose.onNode(hasSetTextAction()).assertTextContains("second-draft")
+            compose.onNodeWithText("取消").performClick()
+            preview.assertIsDisplayed()
+            preview.performClick()
+            compose.onNodeWithText(failure).assertIsDisplayed()
+        } finally { release.countDown() }
     }
 
     @Test fun tagLimitErrorIsVisibleInsidePreviewAndRetryKeepsInput() {
