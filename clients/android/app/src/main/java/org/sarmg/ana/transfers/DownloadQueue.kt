@@ -21,9 +21,14 @@ internal class SessionDownloadQueue(
     @Synchronized fun enqueue(profile: String, assets: List<RemoteAsset>, current: () -> Boolean,
         save: suspend (RemoteAsset, String, () -> Unit) -> Unit = restore): Int {
         if (!scope.isActive || !current()) return 0
+        // A failed row can be visible while the old restore still cleans up its files.
+        val retryable by lazy(LazyThreadSafetyMode.NONE) {
+            DownloadTransfers.rows.value.asSequence().filter { it.profile == profile && it.canRetry }.map { it.id }.toSet()
+        }
         var added = 0
         for (asset in assets.distinctBy { it.id }) {
-            if ((profile to asset.id) in active) continue
+            val previous = active[profile to asset.id]
+            if (previous != null && previous.transfer !in retryable) continue
             val request = Request(asset, profile,
                 DownloadTransfers.start(profile, asset, waiting = true), current, save)
             active[request.key] = request
