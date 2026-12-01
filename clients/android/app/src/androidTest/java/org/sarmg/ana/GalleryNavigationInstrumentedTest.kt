@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.MediaStore
 import android.util.Log
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.*
@@ -166,7 +167,15 @@ class GalleryNavigationInstrumentedTest {
             }
             val frame = hasContentDescription("照片预览，点按关闭，双指缩放")
             val image = hasContentDescription(name) and hasAnyAncestor(frame)
-            compose.onNodeWithTag("gallery.grid").performScrollToKey(tag.removePrefix("gallery.photo."))
+            val grid = compose.onNodeWithTag("gallery.grid")
+            grid.performScrollToKey(tag.removePrefix("gallery.photo."))
+            fun scrollPosition(): Float {
+                val range = grid.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+                return compose.runOnIdle { range.value() }
+            }
+            val portrait = grid.fetchSemanticsNode().boundsInRoot
+            val anchor = scrollPosition()
+            assertTrue(anchor > 0f)
             compose.onNodeWithTag(tag).performClick()
             compose.waitUntil(10_000) {
                 compose.onAllNodes(image, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
@@ -179,8 +188,32 @@ class GalleryNavigationInstrumentedTest {
             }
             compose.onNode(image, useUnmergedTree = true).assertIsDisplayed()
             compose.onNode(frame).performClick().assertDoesNotExist()
-            compose.onNodeWithTag(tag).assertIsDisplayed()
-            compose.onNodeWithTag(galleryTag(photos.last(), MediaStore.Images.Media.EXTERNAL_CONTENT_URI)).assertIsNotDisplayed()
+            val activity = context
+            try {
+                // Compose can remove the dialog node before Android returns focus to the activity window.
+                compose.waitUntil(5_000) {
+                    compose.runOnIdle {
+                        activity.lifecycle.currentState == Lifecycle.State.RESUMED && activity.hasWindowFocus()
+                    }
+                }
+                val landscape = grid.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                assertTrue("Expected the gallery itself to relayout in landscape: $portrait -> $landscape",
+                    landscape.width > portrait.width && landscape.height < portrait.height)
+                assertEquals("Gallery lost its scroll anchor", anchor, scrollPosition(), 0f)
+                compose.onNodeWithTag(tag).assertIsDisplayed()
+                compose.onNodeWithTag(galleryTag(photos.last(), MediaStore.Images.Media.EXTERNAL_CONTENT_URI)).assertIsNotDisplayed()
+            } catch (failure: Throwable) {
+                runCatching {
+                    val focused = compose.runOnIdle { activity.hasWindowFocus() }
+                    val target = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().map { it.boundsInRoot }
+                    val tiles = compose.onAllNodes(hasTestTagPrefix("gallery.photo.")).fetchSemanticsNodes().take(12).map {
+                        "${it.config.getOrNull(SemanticsProperties.TestTag)} ${it.boundsInRoot}"
+                    }
+                    Log.d("AnaRotationReturn", "focus=$focused; anchor=$anchor; target=$tag $target; tiles=$tiles")
+                    Log.d("AnaRotationReturn", "grid=${grid.fetchSemanticsNode().boundsInRoot}; scroll=${scrollPosition()}")
+                }.onFailure { failure.addSuppressed(it) }
+                throw failure
+            }
         } finally {
             try { rotate(UiAutomation.ROTATION_FREEZE_0, Configuration.ORIENTATION_PORTRAIT) }
             finally { automation.setRotation(UiAutomation.ROTATION_UNFREEZE) }
