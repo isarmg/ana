@@ -219,13 +219,19 @@ static LOCAL_QUERIES: LazyLock<LocalQuery> = LazyLock::new(LocalQuery::new);
 impl LocalQuery {
     fn new() -> Self {
         let current_job = "j.source_asset_id=c.source_id AND j.modified_ms=c.modified_ms AND (c.size=0 OR CASE WHEN j.role='thumbnail' THEN CASE WHEN json_valid(j.metadata_json) THEN json_extract(j.metadata_json,'$.source_size')=c.size ELSE 0 END ELSE j.source_size=c.size END)";
+        let active_job = "(j.automatic=1 OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id WHERE bj.job_id=j.id AND b.cancelled=0))";
+        let active_item = format!(
+            "SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id
+             JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id
+             JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0"
+        );
         let detail_select = format!(
             r#"SELECT c.source_id,c.name,c.media_kind,c.album_id,c.created_ms,c.modified_ms,c.size,c.descriptor,
                     EXISTS(SELECT 1 FROM automatic_exclusions e WHERE e.source_id=c.source_id),
                     (SELECT COUNT(*) FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job} AND j.role!='thumbnail' AND j.state='complete'),
-                    EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state='uploading' AND (j.automatic=1 OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id WHERE bj.job_id=j.id AND b.cancelled=0))),
-                    EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state IN ('failed','retry_wait') AND (j.automatic=1 OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id WHERE bj.job_id=j.id AND b.cancelled=0))) OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0 AND bi.state='blocked'),
-                    EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state IN ('discovered','preparing','ready') AND (j.automatic=1 OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id WHERE bj.job_id=j.id AND b.cancelled=0))) OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0 AND bi.state='pending'),
+                    EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state='uploading' AND {active_job}),
+                    EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state IN ('failed','retry_wait') AND {active_job}) OR EXISTS({active_item} AND bi.state='blocked'),
+                    EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state IN ('discovered','preparing','ready') AND {active_job}) OR EXISTS({active_item} AND bi.state='pending'),
                     EXISTS(SELECT 1 FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job}
                         AND EXISTS(SELECT 1 FROM gallery_state WHERE snapshot_complete=1) AND NOT EXISTS(SELECT 1 FROM gallery_assets g,json_each(g.summary,'$.resources') gr WHERE g.asset_id=r.asset_id AND json_extract(gr.value,'$.resource_id')=r.resource_id))
                      ,COALESCE((SELECT originals FROM source_resource_sets s WHERE s.source_id=c.source_id AND s.modified_ms=c.modified_ms),0)
@@ -233,7 +239,16 @@ impl LocalQuery {
         );
         let filter = format!(
             r#"c.available IN (1,3) AND (?1 IS NULL OR c.album_id=?1) AND (?2 IS NULL OR c.media_kind=?2)
-                    AND (NOT ?3 OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0 AND bi.state='blocked') OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0 AND bi.state='pending') OR NOT EXISTS(SELECT 1 FROM source_resource_sets s WHERE s.source_id=c.source_id AND s.modified_ms=c.modified_ms AND s.originals=(SELECT COUNT(*) FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job} AND j.role!='thumbnail' AND j.state='complete') AND NOT EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state!='complete')) OR EXISTS(SELECT 1 FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job} AND EXISTS(SELECT 1 FROM gallery_state WHERE snapshot_complete=1) AND NOT EXISTS(SELECT 1 FROM gallery_assets g,json_each(g.summary,'$.resources') gr WHERE g.asset_id=r.asset_id AND json_extract(gr.value,'$.resource_id')=r.resource_id)))"#
+                    AND (NOT ?3 OR EXISTS({active_item} AND bi.state IN ('pending','blocked'))
+                        OR NOT EXISTS(SELECT 1 FROM source_resource_sets s
+                            WHERE s.source_id=c.source_id AND s.modified_ms=c.modified_ms
+                            AND s.originals=(SELECT COUNT(*) FROM jobs j JOIN backup_receipts r ON r.job_id=j.id
+                                WHERE {current_job} AND j.role!='thumbnail' AND j.state='complete')
+                            AND NOT EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state!='complete' AND {active_job}))
+                        OR EXISTS(SELECT 1 FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job}
+                            AND EXISTS(SELECT 1 FROM gallery_state WHERE snapshot_complete=1)
+                            AND NOT EXISTS(SELECT 1 FROM gallery_assets g,json_each(g.summary,'$.resources') gr
+                                WHERE g.asset_id=r.asset_id AND json_extract(gr.value,'$.resource_id')=r.resource_id)))"#
         );
         let order = "ORDER BY c.created_ms DESC,c.source_id";
         Self {

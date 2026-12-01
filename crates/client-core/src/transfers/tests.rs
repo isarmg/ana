@@ -1550,6 +1550,58 @@ fn declared_multiresource_completeness_and_manual_override_are_precise() {
 }
 
 #[test]
+fn cancelled_thumbnail_keeps_a_backed_up_photo_out_of_the_unbacked_filter() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("photo.jpg");
+    fs::write(&source, b"12345678").unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let batch = batch(&client);
+    let gallery = |command: Value| {
+        client
+            .transfer(request(json!({"op":"gallery","command":command})))
+            .unwrap()
+    };
+    gallery(
+        json!({"op":"patch_catalog","items":[{"source_id":"asset","name":"photo.jpg",
+        "media_kind":"photo","album_id":"album","created_ms":1,"modified_ms":1,
+        "size":8,"descriptor":"{}"}],"removed_source_ids":[]}),
+    );
+    gallery(json!({"op":"declare_resources","source_id":"asset","modified_ms":1,"originals":1}));
+    bind_for_receipts(&client);
+    client.enqueue(resource(&source, Some(&batch))).unwrap();
+    let original = client
+        .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
+        .unwrap()
+        .unwrap();
+    accept_receipt(&client, &original);
+    let mut thumbnail = resource(&source, Some(&batch));
+    thumbnail.source_resource_id = "thumbnail".into();
+    thumbnail.role = "thumbnail".into();
+    thumbnail.metadata_json = Some(json!({"source_size":8}).to_string());
+    client.enqueue(thumbnail).unwrap();
+    client
+        .transfer(request(json!({"op":"set_item","batch_id":batch,
+        "item_id":"selected","state":"queued","error":null})))
+        .unwrap();
+
+    let check = |state: &str, visible: bool| {
+        let details = gallery(json!({"op":"local_items","source_ids":["asset"]}));
+        assert_eq!(details[0]["backup_state"], state);
+        let page = gallery(json!({"op":"local_index_page","unbacked":true}));
+        assert_eq!(page["rows"].as_array().unwrap().len(), usize::from(visible));
+    };
+    check("queued", true);
+    client
+        .transfer(request(json!({"op":"cancel_batch","batch_id":batch})))
+        .unwrap();
+    check("complete", false);
+    client
+        .transfer(request(json!({"op":"retry_batch","batch_id":batch})))
+        .unwrap();
+    check("queued", true);
+}
+
+#[test]
 fn audit_interrupted_upload_requires_failure_transition_on_same_client() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("photo.jpg");
