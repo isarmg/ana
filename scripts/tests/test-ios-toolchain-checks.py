@@ -33,11 +33,12 @@ if name in ('xcodebuild', 'xcrun'):
     else:
         print('27.0beta1' if mode == key + '-beta' else '27.0')
 elif name == 'rustc':
-    print('release: ' + ('1.98.0' if mode == 'wrong-release' else '1.99.0'))
-    print('commit-hash: ' + ('wrong' if mode == 'wrong-commit' else 'b940084d7eb6a299eb4bfeb8e34901bc051e7ac4'))
+    print('release: ' + ('1.99.0' if mode == 'wrong-release' else '1.100.0'))
+    print('commit-hash: ' + ('wrong' if mode == 'wrong-commit' else '0ef1bc386059596dada8fb65b50425aab2ea637a'))
     print('host: ' + ('x86_64-apple-darwin' if mode == 'wrong-host' else 'aarch64-apple-darwin'))
 elif name == 'rustup':
     if sys.argv[1] == 'target':
+        if sys.argv[2:] != ['list', '--installed', '--toolchain', '1.100.0']: sys.exit(8)
         if mode != 'missing-host-target': print('aarch64-apple-darwin')
         if mode not in ('missing-device', 'simulator-only'): print('aarch64-apple-ios')
         if mode not in ('missing-simulator', 'device-only'): print('aarch64-apple-ios-sim')
@@ -50,7 +51,7 @@ else:
 
 
 class ToolchainTests(unittest.TestCase):
-    def run_gate(self, script, mode='', args=(), toolchain='1.99.0'):
+    def run_gate(self, script, mode='', args=(), toolchain='1.100.0'):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             for command in ('xcodebuild', 'xcrun', 'rustc', 'rustup'):
@@ -97,7 +98,7 @@ class ToolchainTests(unittest.TestCase):
     def test_invalid_lane_and_unpinned_environment_fail_closed(self):
         for args in [(), ('all',), ('invalid',), ('device', 'extra')]:
             self.assertNotEqual(self.run_gate('verify-ios-rust-toolchain.sh', args=args).returncode, 0)
-        for toolchain in ['', 'stable', '1.98.0']:
+        for toolchain in ['', 'stable', '1.99.0']:
             self.assertNotEqual(self.run_gate('verify-ios-rust-toolchain.sh', args=('device',),
                                              toolchain=toolchain).returncode, 0)
 

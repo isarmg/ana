@@ -1,6 +1,6 @@
 # 构建与测试
 
-在仓库根目录执行下列命令。Rust 固定 `1.99.0`；按目标选择 [Android](platforms/android.md#从源码构建)或 [iOS](platforms/ios.md#从源码构建)工具链。Rust 工作区包含协议类型（`ana-protocol`）、媒体分块与校验（`ana-crypto`）、移动业务核心（`ana-core`）和原生接口（`ana-mobile`）。
+在仓库根目录执行下列命令。Rust 固定 `1.100.0`；按目标选择 [Android](platforms/android.md#从源码构建)或 [iOS](platforms/ios.md#从源码构建)工具链。Rust 工作区包含协议类型（`ana-protocol`）、媒体分块与校验（`ana-crypto`）、移动业务核心（`ana-core`）和原生接口（`ana-mobile`）。
 
 ## Rust 和公共检查
 

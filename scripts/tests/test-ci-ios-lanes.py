@@ -294,9 +294,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotIn('uses: actions/cache@', lane)
                 self.assertNotIn('~/.rustup/toolchains/', lane)
             self.assertIn('uses: dtolnay/rust-toolchain@', lane)
-            self.assertIn('toolchain: 1.99.0', lane)
+            self.assertIn('toolchain: 1.100.0', lane)
             self.assertNotIn('restore-keys:', lane)
-            self.assertIn('RUSTUP_TOOLCHAIN: 1.99.0', lane)
+            self.assertIn('RUSTUP_TOOLCHAIN: 1.100.0', lane)
             target = 'aarch64-apple-ios-sim' if mode == 'simulator' else 'aarch64-apple-ios'
             self.assertIn('targets: ' + target + '\n', lane)
             self.assertNotIn('components:', lane)

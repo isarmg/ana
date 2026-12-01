@@ -18,7 +18,7 @@ shasum -a 256 ./ana-ios-1.0.7-unsigned.ipa
 
 ### 从源码安装到设备
 
-在有稳定版 Xcode 27.0、iOS 27.0 SDK、XcodeGen `2.46.0` 和 Rust `1.99.0` 的 Mac 上，按[本页构建步骤](#从源码构建)生成工程。选择 `Ana` target 的 Signing & Capabilities，设置自己的 Team，连接并信任设备，按提示启用 Developer Mode 后运行。
+在有稳定版 Xcode 27.0、iOS 27.0 SDK、XcodeGen `2.46.0` 和 Rust `1.100.0` 的 Mac 上，按[本页构建步骤](#从源码构建)生成工程。选择 `Ana` target 的 Signing & Capabilities，设置自己的 Team，连接并信任设备，按提示启用 Developer Mode 后运行。
 
 登录时会将设备会话保存到 Keychain。设备及模拟器测试均保留适用的签名和 entitlement；禁用签名可能导致 `-34018`，此时先修复签名，再处理登录。
 
@@ -30,7 +30,7 @@ shasum -a 256 ./ana-ios-1.0.7-unsigned.ipa
 
 ## 从源码构建
 
-准备 Rust `1.99.0`，先在仓库根目录运行[公共检查](../development.md#rust-和公共检查)，再执行以下命令。
+准备 Rust `1.100.0`，先在仓库根目录运行[公共检查](../development.md#rust-和公共检查)，再执行以下命令。
 
 在 Mac 上准备稳定版 Xcode 27.0（build `27A266a`）、iOS 27.0 SDK、iOS 27.0 模拟器运行时和 XcodeGen `2.46.0`。下列步骤生成 arm64 实机和模拟器原生库。CI 使用 `xcode-27` 镜像并明确选择 `/Applications/Xcode_27.app/Contents/Developer`，避免使用同时安装的 beta Xcode：
 

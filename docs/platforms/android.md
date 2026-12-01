@@ -41,7 +41,7 @@ adb shell pm path org.sarmg.ana
 
 ## 从源码构建
 
-准备 Rust `1.99.0`，从仓库根目录执行以下命令。Linux/macOS 开发机可先运行[公共检查](../development.md#rust-和公共检查)。
+准备 Rust `1.100.0`，从仓库根目录执行以下命令。Linux/macOS 开发机可先运行[公共检查](../development.md#rust-和公共检查)。
 
 准备 JDK 17、Gradle `9.5.0`、Android SDK 37、Build Tools `37.0.0`、NDK `28.2.13676358` 和 platform-tools。SDK 平台包名为 `platforms;android-37.0`，模拟器镜像使用 `system-images;android-37.0;google_apis;x86_64`。设置 `ANDROID_HOME` 后，在 Linux/macOS shell 构建 arm64 Debug 应用：
 
