@@ -232,7 +232,55 @@ final class CloudGalleryPaginationTests: XCTestCase {
         XCTAssertEqual(coordinator.libraryError, error, "Explicit retry executes even without a pending sync signal")
     }
 
-    @MainActor private func fixture(_ route: @escaping (TimelineURLProtocol) -> Void) throws
+    @MainActor func testTransientDeviceListFailureStillSynchronizesGallery() async throws {
+        for failure in [URLError.Code.timedOut, .networkConnectionLost] {
+            let tag = UUID().uuidString.lowercased()
+            let (coordinator, _, cleanup) = try fixture(routeAllRequests: true) { request in
+                switch request.request.url?.path {
+                case "/v1/devices":
+                    request.client?.urlProtocol(request, didFailWithError: URLError(failure))
+                case "/v1/sync":
+                    XCTAssertEqual(request.queryValue("after"), "0")
+                    request.sendJSON(Data("""
+                        {"events":[{"sequence":1,"entity_kind":"tag","entity_id":"\(tag)",
+                        "operation":"upsert","changed_at_ms":1}],"next_sequence":1,"has_more":false,"assets":{}}
+                        """.utf8))
+                default:
+                    XCTFail("Unexpected gallery request")
+                    request.sendJSON(Data("{}".utf8), statusCode: 500)
+                }
+            }
+            defer { cleanup() }
+            let store = try coordinator.store()
+            try store.gallery(["op": "begin_snapshot", "sequence": 0])
+            try store.gallery(["op": "snapshot_page", "items": [], "cursor": NSNull(), "next_cursor": NSNull()])
+            coordinator.remoteDevices = [RemoteDevice(id: "existing", name: "Existing device")]
+
+            await coordinator.synchronizeGallery()
+
+            let state = try store.gallery(["op": "state"]) as? [String: Any]
+            XCTAssertEqual(state?["sequence"] as? Int64, 1)
+            XCTAssertTrue(coordinator.galleryRefreshPending)
+            XCTAssertEqual(coordinator.remoteDevices.map(\.id), ["existing"])
+        }
+    }
+
+    @MainActor func testDeviceListAuthorizationFailureStillStopsSynchronization() async throws {
+        for status in [401, 403] {
+            let (coordinator, _, cleanup) = try fixture(routeAllRequests: true) { request in
+                XCTAssertEqual(request.request.url?.path, "/v1/devices")
+                request.sendJSON(Data("{}".utf8), statusCode: status)
+            }
+            defer { cleanup() }
+
+            await coordinator.synchronizeGallery()
+
+            XCTAssertTrue(coordinator.status.contains("HTTP \(status)"))
+            XCTAssertFalse(coordinator.galleryRefreshPending)
+        }
+    }
+
+    @MainActor private func fixture(routeAllRequests: Bool = false, _ route: @escaping (TimelineURLProtocol) -> Void) throws
         -> (BackupCoordinator, AccountState, @MainActor () -> Void) {
         let host = "\(UUID().uuidString.lowercased()).timeline.example.test"
         let base = try XCTUnwrap(URL(string: "https://\(host)"))
@@ -242,7 +290,7 @@ final class CloudGalleryPaginationTests: XCTestCase {
         accounts.signIn(AccountSession(device: device, bearerToken: "fixture"))
         let directory = try FileManager.default.url(for: .applicationSupportDirectory,
             in: .userDomainMask, appropriateFor: nil, create: true).appendingPathComponent(accounts.profile)
-        TimelineURLProtocol.setRoute(route, for: host)
+        TimelineURLProtocol.setRoute(route, for: host, allRequests: routeAllRequests)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [TimelineURLProtocol.self]
         let session = URLSession(configuration: config)
@@ -298,10 +346,10 @@ private final class TimelineRequests {
 
 private final class TimelineURLProtocol: URLProtocol {
     private static let lock = NSLock()
-    private static var routes: [String: (TimelineURLProtocol) -> Void] = [:]
-    static func setRoute(_ action: ((TimelineURLProtocol) -> Void)?, for host: String) {
+    private static var routes: [String: (allRequests: Bool, action: (TimelineURLProtocol) -> Void)] = [:]
+    static func setRoute(_ action: ((TimelineURLProtocol) -> Void)?, for host: String, allRequests: Bool = false) {
         lock.lock(); defer { lock.unlock() }
-        routes[host] = action
+        routes[host] = action.map { (allRequests, $0) }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host?.hasSuffix(".timeline.example.test") == true }
@@ -314,15 +362,15 @@ private final class TimelineURLProtocol: URLProtocol {
     }
 
     override func startLoading() {
-        if request.url?.path != "/v1/timeline" {
+        let host = request.url?.host
+        Self.lock.lock()
+        let route = host.flatMap { Self.routes[$0] }
+        Self.lock.unlock()
+        if request.url?.path != "/v1/timeline", route?.allRequests != true {
             sendJSON(Data("[]".utf8))
             return
         }
-        let host = request.url?.host
-        Self.lock.lock()
-        let action = host.flatMap { Self.routes[$0] }
-        Self.lock.unlock()
-        if let action { action(self) }
+        if let route { route.action(self) }
         else { client?.urlProtocol(self, didFailWithError: URLError(.cancelled)) }
     }
 
@@ -338,9 +386,9 @@ private final class TimelineURLProtocol: URLProtocol {
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
 
-    private func sendJSON(_ data: Data) {
+    func sendJSON(_ data: Data, statusCode: Int = 200) {
         guard let url = request.url,
-            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+            let response = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1",
                 headerFields: ["Content-Type": "application/json"]) else { return }
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)

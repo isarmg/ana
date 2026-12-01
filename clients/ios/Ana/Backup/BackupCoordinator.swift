@@ -363,13 +363,20 @@ final class BackupCoordinator: ObservableObject {
         let identity = requestIdentity.profile
         guard let connection = library, let cache = try? store() else { return }
         do {
-            if let values = try await connection.json("/v1/devices") as? [[String: Any]], requestIdentity == gallerySyncIdentity {
-                remoteDevices = values.compactMap { row in
+            let devices: [[String: Any]]?
+            do {
+                devices = try await connection.json("/v1/devices") as? [[String: Any]]
+            } catch let error as URLError where error.code == .timedOut || error.code == .networkConnectionLost {
+                // Keep the previous device choices when only the options request failed.
+                devices = nil
+            }
+            guard !Task.isCancelled, requestIdentity == gallerySyncIdentity else { return }
+            if let devices {
+                remoteDevices = devices.compactMap { row in
                     guard let id = row["device_id"] as? String, let name = row["name"] as? String else { return nil }
                     return RemoteDevice(id: id, name: name)
                 }
             }
-            guard requestIdentity == gallerySyncIdentity else { return }
             _ = try await GallerySynchronizer.shared.synchronize(library: connection, store: cache, profile: identity) {
                 self.recordGalleryChanges(true, for: requestIdentity)
             }
