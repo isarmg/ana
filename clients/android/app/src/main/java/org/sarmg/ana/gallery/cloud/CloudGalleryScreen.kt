@@ -210,7 +210,9 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
         while (true) {
             delay(30_000)
             if (foreground && !loading && selected == null && !selecting) {
-                try { if (source.synchronize()) refreshPending = true }
+                try {
+                    source.synchronize { withContext(Dispatchers.Main.immediate) { refreshPending = true } }
+                }
                 catch (error: CancellationException) { throw error }
                 catch (error: ConfigStorageException) { onConfigFailure(error.message ?: "本地配置不可用") }
                 catch (error: Exception) { notice = "图库缓存待同步：${error.message}" }

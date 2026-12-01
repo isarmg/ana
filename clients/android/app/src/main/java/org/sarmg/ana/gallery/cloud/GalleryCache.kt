@@ -49,7 +49,8 @@ internal object GalleryCache {
 
     // Snapshot captures its watermark BEFORE walking stable UUIDs. Events after that watermark
     // reconcile inserts behind the cursor, updates and deletes. Each page survives process death.
-    suspend fun synchronize(context: Context, profile: String, api: BackupApi): Boolean {
+    suspend fun synchronize(context: Context, profile: String, api: BackupApi,
+        onChange: suspend () -> Unit) {
         val h = TransferStore.open(context, profile).handle
         var state = (TransferStore.gallery(h, "state") as? JSONObject) ?: run {
             val head = api.get("/v1/sync/head")
@@ -57,7 +58,6 @@ internal object GalleryCache {
             TransferStore.gallery(h, "begin_snapshot", JSONObject().put("sequence", head.getLong("sequence")))
             TransferStore.gallery(h, "state") as JSONObject
         }
-        var changed = false
         repeat(10) {
             currentCoroutineContext().ensureActive()
             if (!state.getBoolean("snapshot_complete")) {
@@ -73,11 +73,11 @@ internal object GalleryCache {
                 currentCoroutineContext().ensureActive()
                 TransferStore.gallery(h, "apply_sync_page",
                     JSONObject().put("expected_sequence", sequence).put("page", page))
-                changed = changed || hasEvents
-                if (!hasMore) return changed
+                // Later requests can fail after this page already advanced the cache.
+                if (hasEvents) onChange()
+                if (!hasMore) return
             }
             state = TransferStore.gallery(h, "state") as JSONObject
         }
-        return changed
     }
 }

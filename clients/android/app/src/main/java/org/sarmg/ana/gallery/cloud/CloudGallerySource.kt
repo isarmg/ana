@@ -11,7 +11,7 @@ internal interface CloudGallerySource {
     suspend fun albums(): List<Pair<String, String>> = emptyList()
     suspend fun devices(): List<Pair<String, String>> = emptyList()
     suspend fun tags(): List<Pair<String, String>> = emptyList()
-    suspend fun synchronize(): Boolean = false
+    suspend fun synchronize(onChange: suspend () -> Unit) {}
 }
 
 internal class AccountCloudGallerySource(private val context: Context, private val config: SecureConfig,
@@ -43,8 +43,8 @@ internal class AccountCloudGallerySource(private val context: Context, private v
         val rows = api.listTags()
         (0 until rows.length()).map { rows.getJSONObject(it).let { r -> r.getString("tag_id") to r.getString("name") } }
     }
-    override suspend fun synchronize() = withContext(Dispatchers.IO) {
+    override suspend fun synchronize(onChange: suspend () -> Unit) = withContext(Dispatchers.IO) {
         verifyConnection()
-        GalleryCache.synchronize(context, profile, api)
+        GalleryCache.synchronize(context, profile, api, onChange)
     }
 }

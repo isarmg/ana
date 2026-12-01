@@ -137,7 +137,7 @@ class CloudGalleryInstrumentedTest {
         compose.onNodeWithTag("cloud.select").performClick()
         compose.onNodeWithText("已选 0 项").assertIsDisplayed()
     }
-    @Test fun syncFinishingDuringPreviewDefersRefreshUntilPreviewCloses() {
+    @Test fun committedSyncChangeRefreshesWhenPreviewClosesEvenIfNextPageFails() {
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val finished = CompletableDeferred<Unit>()
@@ -150,11 +150,12 @@ class CloudGalleryInstrumentedTest {
                 requests.incrementAndGet()
                 return RemoteLibrary.Page(listOf(cloudFixture(0)), null)
             }
-            override suspend fun synchronize(): Boolean {
+            override suspend fun synchronize(onChange: suspend () -> Unit) {
                 entered.complete(Unit)
                 release.await()
+                onChange()
                 finished.complete(Unit)
-                return true
+                throw java.io.IOException("fixture connection interrupted")
             }
         }
         show(source)
@@ -172,6 +173,7 @@ class CloudGalleryInstrumentedTest {
         preview.performClick()
         compose.waitUntil(5_000) { requests.get() > before }
         compose.onNodeWithTag("cloud.photo.fixture-0").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(before + 1, requests.get()) }
     }
 
     @Test fun pullRefreshUpdatesAlbumAndDeviceOptions() {

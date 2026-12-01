@@ -17,6 +17,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.util.UUID
 
@@ -56,7 +57,9 @@ class GallerySyncInstrumentedTest {
                 }
             }
 
-            assertTrue(GalleryCache.synchronize(context, profile, api))
+            val notified = mutableListOf<Long>()
+            GalleryCache.synchronize(context, profile, api) { notified += sequence(handle) }
+            assertEquals(listOf(3L, 4L), notified)
             assertEquals(listOf(0L, 3L), cursors)
             assertEquals(4L, sequence(handle))
         }
@@ -76,12 +79,39 @@ class GallerySyncInstrumentedTest {
                 }
             }
 
-            val failure = runCatching { GalleryCache.synchronize(context, profile, api) }.exceptionOrNull()
+            val failure = runCatching { GalleryCache.synchronize(context, profile, api) {} }.exceptionOrNull()
             assertEquals(RuntimeException::class.java, failure?.javaClass)
             assertEquals("native status 3: operation failed", failure?.message)
             assertEquals(1L, sequence(handle))
-            assertTrue(GalleryCache.synchronize(context, profile, api))
+            GalleryCache.synchronize(context, profile, api) {}
             assertEquals(2L, sequence(handle))
+            assertEquals(listOf(0L, 1L, 1L), cursors)
+        }
+    }
+
+    @Test fun transportFailureAfterCommittedPageStillNotifiesGallery() = runBlocking {
+        withStore { context, profile, handle ->
+            val asset = UUID.randomUUID().toString()
+            val cursors = mutableListOf<Long>()
+            val api = syncApi { after ->
+                cursors += after
+                when (cursors.size) {
+                    1 -> page(1, true, JSONObject().put(asset, summary(asset)), event(1, asset))
+                    2 -> throw IOException("fixture connection interrupted")
+                    3 -> page(1, false, JSONObject())
+                    else -> error("Unexpected sync request")
+                }
+            }
+
+            val notified = mutableListOf<Long>()
+            suspend fun sync() = GalleryCache.synchronize(context, profile, api) { notified += sequence(handle) }
+            val failure = runCatching { sync() }.exceptionOrNull()
+            assertTrue(failure is IOException)
+            assertEquals(1L, sequence(handle))
+            assertEquals(listOf(1L), notified)
+
+            sync()
+            assertEquals(listOf(1L), notified)
             assertEquals(listOf(0L, 1L, 1L), cursors)
         }
     }
