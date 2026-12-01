@@ -4,6 +4,7 @@ import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.view.WindowManager
 import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -22,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -426,14 +428,27 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
             val previewName = directory.positions[sourceId]?.let { directory.entries[it].name }
                 ?: row.getString("name")
             var previewMenu by remember(sourceId) { mutableStateOf(false) }
-            FullScreenPhotoDialog(onClose = { setPreview(null) }) {
+            val windows = context.getSystemService(WindowManager::class.java)
+            fun windowSize() = windows?.currentWindowMetrics?.bounds?.let { IntSize(it.width(), it.height()) }
+            val openedSize = remember(sourceId) { windowSize() }
+            fun closePhoto() {
+                val currentSize = windowSize()
+                if (openedSize != null && currentSize != null && currentSize != openedSize) {
+                    val index = directory.grid.indexOfFirst { it.key == sourceId }
+                    // A summary and an optional notice precede the media grid.
+                    val headers = if (notice.isEmpty()) 1 else 2
+                    if (index >= 0) gridState.requestScrollToItem(index + headers)
+                }
+                setPreview(null)
+            }
+            FullScreenPhotoDialog(onClose = ::closePhoto) {
                 Box(Modifier.fillMaxSize()) {
-                    ZoomablePhotoFrame(onTap = { setPreview(null) }, onLongPress = { previewMenu = true }) { imageModifier ->
+                    ZoomablePhotoFrame(onTap = ::closePhoto, onLongPress = { previewMenu = true }) { imageModifier ->
                         LocalImage(context, row, true, imageModifier, name = previewName)
                     }
                     DropdownMenu(expanded = previewMenu, onDismissRequest = { previewMenu = false }, shape = AppShapes.group) {
                         DropdownMenuItem(text = { Text(if (row.getString("source_id") in selectionState.values) "取消选择" else "选择备份") }, onClick = {
-                            previewMenu = false; selectionState.active = true; toggle(row); setPreview(null)
+                            previewMenu = false; selectionState.active = true; toggle(row); closePhoto()
                         })
                         DropdownMenuItem(text = { Text(if (row.getBoolean("excluded")) "恢复自动备份" else "不再自动备份此项目") }, onClick = {
                             previewMenu = false

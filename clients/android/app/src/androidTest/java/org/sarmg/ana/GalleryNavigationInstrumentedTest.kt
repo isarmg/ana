@@ -176,7 +176,7 @@ class GalleryNavigationInstrumentedTest {
             val portrait = grid.fetchSemanticsNode().boundsInRoot
             val anchor = scrollPosition()
             assertTrue(anchor > 0f)
-            compose.onNodeWithTag(tag).performClick()
+            compose.onNodeWithTag(tag).assertIsDisplayed().performClick()
             compose.waitUntil(10_000) {
                 compose.onAllNodes(image, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
             }
@@ -199,7 +199,8 @@ class GalleryNavigationInstrumentedTest {
                 val landscape = grid.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
                 assertTrue("Expected the gallery itself to relayout in landscape: $portrait -> $landscape",
                     landscape.width > portrait.width && landscape.height < portrait.height)
-                assertEquals("Gallery lost its scroll anchor", anchor, scrollPosition(), 0f)
+                // The estimated scroll distance changes when the grid reflows; the same media key must be visible.
+                assertTrue("Gallery reset to the start", scrollPosition() > 0f)
                 compose.onNodeWithTag(tag).assertIsDisplayed()
                 compose.onNodeWithTag(galleryTag(photos.last(), MediaStore.Images.Media.EXTERNAL_CONTENT_URI)).assertIsNotDisplayed()
             } catch (failure: Throwable) {
