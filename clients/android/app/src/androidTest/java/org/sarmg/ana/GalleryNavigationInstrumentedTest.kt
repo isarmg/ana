@@ -1,8 +1,10 @@
 package org.sarmg.ana
 
+import android.app.UiAutomation
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.MediaStore
@@ -148,6 +150,43 @@ class GalleryNavigationInstrumentedTest {
         screenshot("full-screen-photo")
     }
 
+    @Test fun rotatingPhotoPreviewKeepsThePhotoAndGalleryPosition() {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun rotate(rotation: Int, orientation: Int) {
+            assertTrue(automation.setRotation(rotation))
+            compose.waitUntil(10_000) { context.resources.configuration.orientation == orientation }
+        }
+        try {
+            rotate(UiAutomation.ROTATION_FREEZE_0, Configuration.ORIENTATION_PORTRAIT)
+            val uri = photos[19]
+            val tag = galleryTag(uri, MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+            val name = requireNotNull(context.contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null, null, null)).use { cursor ->
+                assertTrue(cursor.moveToFirst()); cursor.getString(0)
+            }
+            val frame = hasContentDescription("照片预览，点按关闭，双指缩放")
+            val image = hasContentDescription(name) and hasAnyAncestor(frame)
+            compose.onNodeWithTag("gallery.grid").performScrollToKey(tag.removePrefix("gallery.photo."))
+            compose.onNodeWithTag(tag).performClick()
+            compose.waitUntil(10_000) {
+                compose.onAllNodes(image, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+            }
+            pinch(2f, compose.onNode(frame))
+
+            rotate(UiAutomation.ROTATION_FREEZE_90, Configuration.ORIENTATION_LANDSCAPE)
+            compose.waitUntil(10_000) {
+                compose.onAllNodes(frame).fetchSemanticsNodes().any { it.boundsInRoot.width > it.boundsInRoot.height }
+            }
+            compose.onNode(image, useUnmergedTree = true).assertIsDisplayed()
+            compose.onNode(frame).performClick().assertDoesNotExist()
+            compose.onNodeWithTag(tag).assertIsDisplayed()
+            compose.onNodeWithTag(galleryTag(photos.last(), MediaStore.Images.Media.EXTERNAL_CONTENT_URI)).assertIsNotDisplayed()
+        } finally {
+            try { rotate(UiAutomation.ROTATION_FREEZE_0, Configuration.ORIENTATION_PORTRAIT) }
+            finally { automation.setRotation(UiAutomation.ROTATION_UNFREEZE) }
+        }
+    }
+
     @Test fun openPhotoPreviewUsesRefreshedMediaStoreDisplayName() {
         val uri = photos.last()
         val tag = galleryTag(uri, MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
@@ -242,8 +281,8 @@ class GalleryNavigationInstrumentedTest {
         compose.onNodeWithText("已选 1 项").assertIsDisplayed()
     }
 
-    private fun pinch(scale: Float) {
-        compose.onNodeWithTag("gallery.grid").performTouchInput {
+    private fun pinch(scale: Float, target: SemanticsNodeInteraction = compose.onNodeWithTag("gallery.grid")) {
+        target.performTouchInput {
             val midpoint = center
             val distance = 80f
             down(0, midpoint - Offset(distance, 0f)); down(1, midpoint + Offset(distance, 0f))

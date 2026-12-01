@@ -61,7 +61,13 @@ internal fun ZoomablePhotoFrame(
     var offsetY by remember { mutableFloatStateOf(0f) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     Box(modifier.fillMaxSize().background(Color.Black)
-        .onSizeChanged { viewport = it }
+        .onSizeChanged { size ->
+            if (size != viewport) {
+                viewport = size
+                // The fitted image can change shape; retain zoom but recenter in the new viewport.
+                offsetX = 0f; offsetY = 0f
+            }
+        }
         .pointerInput(Unit) {
             awaitEachGesture {
                 awaitFirstDown(requireUnconsumed = false)
