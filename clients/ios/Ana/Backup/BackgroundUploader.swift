@@ -45,6 +45,7 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
     private let client: RustClient
     private let serverURL: URL
     private let token: String
+    private let wifiOnly: Bool
     private var session: URLSession!
     private let lock = NSLock()
     private var transfers: [Int: PartTransfer] = [:]
@@ -88,6 +89,7 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
         self.client = client
         self.serverURL = serverURL
         self.token = token
+        self.wifiOnly = wifiOnly
         super.init()
         // A background URLSession follows redirects without consulting its delegate.
         // BGProcessing runs this session while the app has a scheduled execution window.
@@ -102,18 +104,15 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
         progress(0)
         try ensureActive(jobId: job.jobId)
         let request = try createUploadRequest(job)
-        let (data, response) = try await SecureSession.shared.data(for: request)
-        try UploadHTTPFailure.requireSuccess(response, data: data)
+        let data = try await send(request)
         let created = try decoder.decode(CreateUploadResponse.self, from: data)
-        try ensureActive(jobId: job.jobId)
         if created.disposition == "complete" {
             guard let resource = created.resourceId else { throw UploadFailure.invalidResponse }
-            let (manifest, response) = try await SecureSession.shared.data(for: authorized(path: "/v1/resources/\(resource)", method: "GET"))
-            try UploadHTTPFailure.requireSuccess(response, data: manifest)
-            try saveReceipt(job: job, data: manifest, expectedResourceId: resource)
+            try await fetchReceipt(job: job, resourceId: resource)
             progress(1)
             return
         }
+        try ensureActive(jobId: job.jobId)
         guard created.disposition == "upload" else { throw UploadFailure.invalidResponse }
         guard let uploadId = created.uploadId else { throw UploadFailure.invalidResponse }
         try client.transfer(["op": "mark_uploading", "job_id": job.jobId])
@@ -195,21 +194,18 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
     }
 
     private func ensureActive(jobId: String) throws {
-        // Control requests use SecureSession and can finish after the upload session stops.
         try checkCancellation()
         guard try client.transfer(["op": "active", "job_id": jobId]) as? Bool == true else {
-            throw CancellationError()
+            throw InactiveUpload()
         }
     }
 
     func syncAlbum(id: String, name: String, assetIds: Set<String>, replaceMembers: Bool) async throws {
         try await AlbumSyncBatch.send(id: id, name: name, assetIds: assetIds, replaceMembers: replaceMembers) { body in
-            try checkCancellation()
             var request = authorized(path: "/v1/albums", method: "POST")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
-            let (data, response) = try await SecureSession.shared.data(for: request)
-            try UploadHTTPFailure.requireSuccess(response, data: data)
+            _ = try await send(request)
         }
     }
 
@@ -257,23 +253,27 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
         var request = authorized(path: "/v1/uploads/\(uploadId)/complete", method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data("{}".utf8)
-        let (data, response) = try await SecureSession.shared.data(for: request)
-        try UploadHTTPFailure.requireSuccess(response, data: data)
+        let data = try await send(request)
         guard let completed = try JSONSerialization.jsonObject(with: data) as? [String: Any],
             let resource = completed["resource_id"] as? String,
             let asset = completed["asset_id"] as? String else { throw UploadFailure.invalidResponse }
-        try ensureActive(jobId: job.jobId)
-        let (manifest, manifestResponse) = try await SecureSession.shared.data(for: authorized(
-            path: "/v1/resources/\(resource)", method: "GET"))
-        try UploadHTTPFailure.requireSuccess(manifestResponse, data: manifest)
-        try saveReceipt(job: job, data: manifest, expectedResourceId: resource, expectedAssetId: asset)
+        try await fetchReceipt(job: job, resourceId: resource, assetId: asset)
     }
 
-    private func saveReceipt(job: PreparedJob, data: Data, expectedResourceId: String,
-        expectedAssetId: String? = nil) throws {
-        let receipt = try decoder.decode(UploadReceiptManifest.self, from: data)
-        let matchesAsset = expectedAssetId.map { UUID(uuidString: $0) == receipt.assetId } ?? true
-        guard receipt.resourceId == UUID(uuidString: expectedResourceId),
+    private func send(_ request: URLRequest) async throws -> Data {
+        try checkCancellation()
+        let (data, response) = try await SecureSession.shared.data(for: request)
+        try checkCancellation()
+        try UploadHTTPFailure.requireSuccess(response, data: data)
+        return data
+    }
+
+    private func fetchReceipt(job: PreparedJob, resourceId: String, assetId: String? = nil) async throws {
+        try ensureActive(jobId: job.jobId)
+        let manifest = try await send(authorized(path: "/v1/resources/\(resourceId)", method: "GET"))
+        let receipt = try decoder.decode(UploadReceiptManifest.self, from: manifest)
+        let matchesAsset = assetId.map { UUID(uuidString: $0) == receipt.assetId } ?? true
+        guard receipt.resourceId == UUID(uuidString: resourceId),
             matchesAsset,
             receipt.sourceAssetId == job.request.sourceAssetId,
             receipt.sourceResourceId == job.request.sourceResourceId,
@@ -290,6 +290,7 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
     private func authorized(path: String, method: String) -> URLRequest {
         var request = URLRequest(url: serverURL.appending(path: path))
         request.httpMethod = method
+        request.allowsCellularAccess = !wifiOnly
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         return request
     }
@@ -326,6 +327,10 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         _ = try await SecureSession.shared.data(for: request)
     }
+}
+
+struct InactiveUpload: LocalizedError {
+    var errorDescription: String? { "本次上传已取消" }
 }
 
 enum UploadFailure: LocalizedError {

@@ -2,14 +2,14 @@ import XCTest
 @testable import Ana
 
 final class BackgroundUploaderCancellationTests: XCTestCase {
-    private func uploader(sessionConfiguration: URLSessionConfiguration? = nil) throws -> BackgroundUploader {
+    private func uploader(wifiOnly: Bool = true, sessionConfiguration: URLSessionConfiguration? = nil) throws -> BackgroundUploader {
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("cancel-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(at: temporary) }
         let root = try BackupDirectory.canonicalSystemDirectory(temporary)
         let client = try RustClient(databasePath: root.appendingPathComponent(MobileContractV1.databaseFilename).path)
         return BackgroundUploader(client: client, serverURL: URL(string: "https://127.0.0.1:1")!,
-            token: "fixture-token", wifiOnly: true, sessionConfiguration: sessionConfiguration)
+            token: "fixture-token", wifiOnly: wifiOnly, sessionConfiguration: sessionConfiguration)
     }
 
     private func preparedJob(jobId: String = UUID().uuidString) -> PreparedJob {
@@ -69,6 +69,14 @@ final class BackgroundUploaderCancellationTests: XCTestCase {
         XCTAssertNil(request.value(forHTTPHeaderField: "X-Upload-Operation"))
     }
 
+    func testUploadControlRequestRespectsCellularPreference() throws {
+        for wifiOnly in [true, false] {
+            let upload = try uploader(wifiOnly: wifiOnly)
+            defer { upload.cancel() }
+            XCTAssertEqual(try upload.createUploadRequest(preparedJob()).allowsCellularAccess, !wifiOnly)
+        }
+    }
+
     func testMissingUploadHTTPMetadataFailsDecoding() throws {
         let encoder = JSONEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
@@ -93,6 +101,37 @@ final class BackgroundUploaderCancellationTests: XCTestCase {
         } catch is CancellationError {
             XCTAssertFalse(Task.isCancelled)
         } catch { XCTFail("Expected uploader cancellation, got \(error)") }
+    }
+
+    func testCancelledBatchReturnsRetryableInactiveUpload() async throws {
+        let profile = UUID().uuidString
+        let store = try TransferStore(profile: profile)
+        defer { try? FileManager.default.removeItem(at: store.staging.deletingLastPathComponent()) }
+        let batch = UUID().uuidString
+        let item = "photo"
+        try store.client.transfer(["op": "create_batch", "id": batch, "items": [["id": item, "source": "fixture"]]])
+        let source = store.staging.appendingPathComponent("sources").appendingPathComponent(item)
+        let bytes = Data("fixture bytes".utf8)
+        try bytes.write(to: source)
+        try store.client.enqueue(EnqueueInput(product: MobileContractV1.product,
+            applicationVersion: MobileContractV1.applicationVersion, revision: MobileContractV1.revision,
+            stateEpoch: MobileContractV1.stateEpoch, sourceAssetId: item, sourceResourceId: "original",
+            mediaKind: "photo", role: "primary", filePath: source.path, filename: "photo.jpg", mimeType: "image/jpeg",
+            sourceCreatedAtMs: 1, modifiedMs: 1, sourceSize: UInt64(bytes.count), metadataJson: nil,
+            removeSourceAfterPrepare: true, batchId: batch, batchItemId: item))
+        let job = try XCTUnwrap(store.client.next(stagingRoot: store.staging.path))
+        try store.client.transfer(["op": "cancel_batch", "batch_id": batch])
+        let upload = BackgroundUploader(client: store.client, serverURL: URL(string: "https://127.0.0.1:1")!,
+            token: "fixture-token", wifiOnly: true)
+        defer { upload.cancel() }
+        do {
+            try await upload.submit(job)
+            XCTFail("A job owned only by a cancelled batch must reject upload")
+        } catch {
+            XCTAssertTrue(error is InactiveUpload)
+            XCTAssertTrue(UploadHTTPFailure.policy(for: error).retryable)
+            XCTAssertFalse(Task.isCancelled)
+        }
     }
 
     func testExplicitStopRejectsSharedSessionAlbumWrites() async throws {

@@ -1550,6 +1550,76 @@ fn declared_multiresource_completeness_and_manual_override_are_precise() {
 }
 
 #[test]
+fn gallery_recognizes_new_and_legacy_ios_receipts() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("photo.jpg");
+    fs::write(&source, b"12345678").unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let gallery = |command: Value| {
+        client
+            .transfer(request(json!({"op":"gallery","command":command})))
+            .unwrap()
+    };
+    gallery(
+        json!({"op":"patch_catalog","items":[{"source_id":"asset","name":"photo.jpg",
+        "media_kind":"photo","album_id":"album","created_ms":1,"modified_ms":1,
+        "size":8,"descriptor":"{}"}],"removed_source_ids":[]}),
+    );
+    gallery(json!({"op":"declare_resources","source_id":"asset","modified_ms":1,"originals":1}));
+    bind_for_receipts(&client);
+    let id = client.enqueue(resource(&source, None)).unwrap();
+    let job = client
+        .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
+        .unwrap()
+        .unwrap();
+    let asset_id = "abcdef00-0000-0000-0000-000000000000";
+    let resource_id = "abcdef01-0000-0000-0000-000000000000";
+    let receipt = json!({"op":"receipt","job_id":id,
+        "asset_id":asset_id.to_ascii_uppercase(),"resource_id":resource_id.to_ascii_uppercase(),
+        "content_blake3":job.request.content_blake3});
+    client.transfer(request(receipt.clone())).unwrap();
+    let saved_ids: (String, String) = client
+        .lock_connection()
+        .unwrap()
+        .query_row(
+            "SELECT asset_id,resource_id FROM backup_receipts WHERE job_id=?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (saved_ids.0.as_str(), saved_ids.1.as_str()),
+        (asset_id, resource_id)
+    );
+
+    gallery(json!({"op":"begin_snapshot","sequence":0}));
+    gallery(
+        json!({"op":"snapshot_page","cursor":null,"next_cursor":null,"items":[{
+            "asset_id":asset_id,"source_asset_id":"asset","media_kind":"photo","source_created_at_ms":1,
+            "favorite":false,"archived":false,"trashed_at_ms":null,"tag_names":[],"resources":[{
+                "resource_id":resource_id,"role":"primary","filename":"photo.jpg","mime_type":"image/jpeg",
+                "content_size":8,"content_blake3":job.request.content_blake3,"storage_encoding":"plain-v1",
+                "manifest_path":"/manifest","content_path":"/content","metadata":null
+            }]
+        }]}),
+    );
+    let assert_backed_up = || {
+        let details = gallery(json!({"op":"local_items","source_ids":["asset"]}));
+        assert_eq!(details[0]["backup_state"], "complete");
+        let unbacked = gallery(json!({"op":"local_index_page","unbacked":true}));
+        assert_eq!(unbacked["rows"], json!([]));
+    };
+    assert_backed_up();
+
+    client.lock_connection().unwrap().execute(
+        "UPDATE backup_receipts SET asset_id=upper(asset_id),resource_id=upper(resource_id) WHERE job_id=?1",
+        params![id],
+    ).unwrap();
+    client.transfer(request(receipt)).unwrap();
+    assert_backed_up();
+}
+
+#[test]
 fn cancelled_thumbnail_keeps_a_backed_up_photo_out_of_the_unbacked_filter() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("photo.jpg");

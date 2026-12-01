@@ -3,6 +3,7 @@ package org.sarmg.ana
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 
 /** UI and page selection use the same filter snapshot, including pages not visible yet. */
 internal interface CloudGallerySource {
@@ -27,22 +28,22 @@ internal class AccountCloudGallerySource(private val context: Context, private v
     override suspend fun page(cursor: String?, trash: Boolean, favorite: Boolean, album: String?, filters: CloudFilters) = withContext(Dispatchers.IO) {
         verifyConnection()
         val handle = TransferStore.open(context, profile).handle
-        TransferStore.command(handle, "bind", org.json.JSONObject().put("server", credentials.server)
-            .put("account_id", credentials.accountId).put("device_id", credentials.deviceId))
+        TransferStore.bind(handle, credentials.server, credentials.accountId, credentials.deviceId)
         GalleryCache.page(context, profile, api, cursor, trash, favorite, album, filters)
     }
-    override suspend fun albums() = withContext(Dispatchers.IO) {
-        val rows = api.listAlbums()
-        (0 until rows.length()).map { rows.getJSONObject(it).let { r -> r.getString("album_id") to r.getString("name") } }
+    override suspend fun albums() = namedOptions("album_id", api::listAlbums)
+    override suspend fun devices() = namedOptions("device_id", api::devices)
+    override suspend fun tags() = namedOptions("tag_id", api::listTags)
+
+    private suspend fun namedOptions(id: String, fetch: () -> JSONArray) = withContext(Dispatchers.IO) {
+        verifyConnection()
+        val rows = fetch()
+        (0 until rows.length()).map { index ->
+            val row = rows.getJSONObject(index)
+            row.getString(id) to row.getString("name")
+        }
     }
-    override suspend fun devices() = withContext(Dispatchers.IO) {
-        val rows = api.devices()
-        (0 until rows.length()).map { rows.getJSONObject(it).let { r -> r.getString("device_id") to r.getString("name") } }
-    }
-    override suspend fun tags() = withContext(Dispatchers.IO) {
-        val rows = api.listTags()
-        (0 until rows.length()).map { rows.getJSONObject(it).let { r -> r.getString("tag_id") to r.getString("name") } }
-    }
+
     override suspend fun synchronize(onChange: suspend () -> Unit) = withContext(Dispatchers.IO) {
         verifyConnection()
         GalleryCache.synchronize(context, profile, api, onChange)

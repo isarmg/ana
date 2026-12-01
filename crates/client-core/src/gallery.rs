@@ -225,16 +225,26 @@ impl LocalQuery {
              JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id
              JOIN jobs j ON j.id=bj.job_id WHERE {current_job} AND b.cancelled=0"
         );
+        let complete_originals = format!(
+            "SELECT COUNT(*) FROM jobs j JOIN backup_receipts r ON r.job_id=j.id
+             WHERE {current_job} AND j.role!='thumbnail' AND j.state='complete'"
+        );
+        // Existing iOS receipts may contain the uppercase form of the cloud UUIDs.
+        let missing_receipt_resource = format!(
+            "EXISTS(SELECT 1 FROM jobs j JOIN backup_receipts r ON r.job_id=j.id
+             WHERE {current_job} AND EXISTS(SELECT 1 FROM gallery_state WHERE snapshot_complete=1)
+             AND NOT EXISTS(SELECT 1 FROM gallery_assets g,json_each(g.summary,'$.resources') gr
+                 WHERE g.asset_id=lower(r.asset_id) AND json_extract(gr.value,'$.resource_id')=lower(r.resource_id)))"
+        );
         let detail_select = format!(
             r#"SELECT c.source_id,c.name,c.media_kind,c.album_id,c.created_ms,c.modified_ms,c.size,c.descriptor,
                     EXISTS(SELECT 1 FROM automatic_exclusions e WHERE e.source_id=c.source_id),
-                    (SELECT COUNT(*) FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job} AND j.role!='thumbnail' AND j.state='complete'),
+                    ({complete_originals}),
                     EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state='uploading' AND {active_job}),
                     EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state IN ('failed','retry_wait') AND {active_job}) OR EXISTS({active_item} AND bi.state='blocked'),
                     EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state IN ('discovered','preparing','ready') AND {active_job}) OR EXISTS({active_item} AND bi.state='pending'),
-                    EXISTS(SELECT 1 FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job}
-                        AND EXISTS(SELECT 1 FROM gallery_state WHERE snapshot_complete=1) AND NOT EXISTS(SELECT 1 FROM gallery_assets g,json_each(g.summary,'$.resources') gr WHERE g.asset_id=r.asset_id AND json_extract(gr.value,'$.resource_id')=r.resource_id))
-                     ,COALESCE((SELECT originals FROM source_resource_sets s WHERE s.source_id=c.source_id AND s.modified_ms=c.modified_ms),0)
+                    {missing_receipt_resource},
+                    COALESCE((SELECT originals FROM source_resource_sets s WHERE s.source_id=c.source_id AND s.modified_ms=c.modified_ms),0)
                      FROM local_catalog c"#
         );
         let filter = format!(
@@ -242,13 +252,9 @@ impl LocalQuery {
                     AND (NOT ?3 OR EXISTS({active_item} AND bi.state IN ('pending','blocked'))
                         OR NOT EXISTS(SELECT 1 FROM source_resource_sets s
                             WHERE s.source_id=c.source_id AND s.modified_ms=c.modified_ms
-                            AND s.originals=(SELECT COUNT(*) FROM jobs j JOIN backup_receipts r ON r.job_id=j.id
-                                WHERE {current_job} AND j.role!='thumbnail' AND j.state='complete')
+                            AND s.originals=({complete_originals})
                             AND NOT EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state!='complete' AND {active_job}))
-                        OR EXISTS(SELECT 1 FROM jobs j JOIN backup_receipts r ON r.job_id=j.id WHERE {current_job}
-                            AND EXISTS(SELECT 1 FROM gallery_state WHERE snapshot_complete=1)
-                            AND NOT EXISTS(SELECT 1 FROM gallery_assets g,json_each(g.summary,'$.resources') gr
-                                WHERE g.asset_id=r.asset_id AND json_extract(gr.value,'$.resource_id')=r.resource_id)))"#
+                        OR {missing_receipt_resource})"#
         );
         let order = "ORDER BY c.created_ms DESC,c.source_id";
         Self {

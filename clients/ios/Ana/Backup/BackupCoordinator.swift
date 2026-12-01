@@ -643,8 +643,8 @@ final class BackupCoordinator: ObservableObject {
                     try store.client.transfer(["op": "fail_upload", "job_id": job.jobId,
                         "error": error.localizedDescription, "retryable": policy.retryable,
                         "retry_after_ms": policy.retryAfterMs as Any? ?? NSNull()])
-                    if policy.retryable { throw error }
-                    // A permanent rejection stays visible; later resources can continue.
+                    if policy.retryable && !(error is InactiveUpload) { throw error }
+                    // Continue after a cancelled batch or a permanent rejection.
                     activeUploadJobID = nil; uploadProgress = [:]
                     processed += 1
                     refreshTransfers()
@@ -665,9 +665,9 @@ final class BackupCoordinator: ObservableObject {
             let selected = preferences.selectedAlbumIds
             guard !selected.isEmpty else { throw CoordinatorFailure.message("请在设置中选择自动备份相册") }
             guard preferences.hasMediaTypes else { throw CoordinatorFailure.message("请在设置中选择自动备份媒体类型") }
-            let scan = try await PhotoScanner().scan(store: store, selectedAlbumIds: selected,
+            let membership = try await PhotoScanner().scan(store: store, selectedAlbumIds: selected,
                 includePhotos: preferences.backupPhotos, includeVideos: preferences.backupVideos, drain: drain)
-            for (id, album) in scan.albums {
+            for (id, album) in membership {
                 try checkCurrent()
                 try await upload.syncAlbum(id: id, name: album.name, assetIds: album.assetIds,
                     replaceMembers: access == .authorized)

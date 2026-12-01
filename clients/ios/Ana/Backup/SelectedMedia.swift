@@ -13,6 +13,8 @@ enum SelectedMedia {
                     throw CoordinatorFailure.message("本地传输项目来源无效")
                 }
                 try await prepare(descriptor, store: store, batch: item.batch, item: item.item, drain: drain)
+            } catch is InactiveUpload {
+                continue
             } catch CoordinatorFailure.windowComplete {
                 // A run-wide budget is not an asset failure. Keep this item pending so
                 // the next run links completed originals and prepares the remainder.

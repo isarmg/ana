@@ -9,11 +9,6 @@ struct PhotoAlbum: Identifiable, Hashable {
     let count: Int
 }
 
-struct PhotoScanResult {
-    let queued: Int
-    let albums: [String: (name: String, assetIds: Set<String>)]
-}
-
 struct PhotoScanner {
     func requestAccess() async -> PHAuthorizationStatus {
         await PHPhotoLibrary.requestAuthorization(for: .readWrite)
@@ -38,8 +33,8 @@ struct PhotoScanner {
     }
 
     func scan(store: TransferStore, selectedAlbumIds: Set<String>, includePhotos: Bool, includeVideos: Bool,
-        drain: () async throws -> Void) async throws -> PhotoScanResult {
-        guard !selectedAlbumIds.isEmpty else { return PhotoScanResult(queued: 0, albums: [:]) }
+        drain: () async throws -> Void) async throws -> [String: (name: String, assetIds: Set<String>)] {
+        guard !selectedAlbumIds.isEmpty else { return [:] }
         let collections = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: Array(selectedAlbumIds), options: nil)
         var assetsById: [String: PHAsset] = [:]
         var membership: [String: (name: String, assetIds: Set<String>)] = [:]
@@ -72,7 +67,7 @@ struct PhotoScanner {
             queued += try await enqueue(asset: asset, store: store, drain: drain)
             if queued >= 40 { break }
         }
-        return PhotoScanResult(queued: queued, albums: membership)
+        return membership
     }
 
     func enqueue(asset: PHAsset, store: TransferStore, batch: String? = nil, item: String? = nil,
@@ -83,6 +78,34 @@ struct PhotoScanner {
         try Task.checkCancellation()
         let modifiedMs = Int64((asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000)
         let createdMs = Int64((asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000)
+        let mediaKind = asset.mediaType == .video ? "video" : "photo"
+        let assetId = asset.localIdentifier
+
+        func checkBatch() throws {
+            try Task.checkCancellation()
+            if let batch, try !store.batchActive(batch) { throw InactiveUpload() }
+        }
+
+        func enqueueResource(id: String, role: String, filename: String, mimeType: String, metadata: String,
+            write: (URL) async throws -> UInt64) async throws {
+            let output = sourceRoot.appendingPathComponent(UUID().uuidString)
+            do {
+                let size = try await write(output)
+                try checkBatch()
+                try client.enqueue(EnqueueInput(product: MobileContractV1.product,
+                    applicationVersion: MobileContractV1.applicationVersion, revision: MobileContractV1.revision,
+                    stateEpoch: MobileContractV1.stateEpoch, sourceAssetId: assetId, sourceResourceId: id,
+                    mediaKind: mediaKind, role: role, filePath: output.path, filename: filename, mimeType: mimeType,
+                    sourceCreatedAtMs: createdMs, modifiedMs: modifiedMs, sourceSize: size,
+                    metadataJson: metadata, removeSourceAfterPrepare: true, batchId: batch, batchItemId: item))
+            } catch {
+                try? FileManager.default.removeItem(at: output)
+                throw error
+            }
+            queued += 1
+            try await drain()
+        }
+
         var fields: [String: Any] = [
             "pixel_width": asset.pixelWidth,
             "pixel_height": asset.pixelHeight,
@@ -95,12 +118,12 @@ struct PhotoScanner {
             fields["capture_latitude"] = place.latitude
             fields["capture_longitude"] = place.longitude
         }
-        let metadata = try JSONSerialization.data(withJSONObject: fields)
+        let metadata = String(decoding: try JSONSerialization.data(withJSONObject: fields), as: UTF8.self)
         let resources = PHAssetResource.assetResources(for: asset)
-        try store.gallery(["op": "declare_resources", "source_id": asset.localIdentifier, "modified_ms": modifiedMs, "originals": resources.count])
+        try store.gallery(["op": "declare_resources", "source_id": assetId, "modified_ms": modifiedMs, "originals": resources.count])
         var resourceOccurrences: [String: Int] = [:]
         for resource in resources {
-            if let batch, try !store.batchActive(batch) { throw CancellationError() }
+            try checkBatch()
             let baseResourceId = "\(resource.type.rawValue):\(resource.originalFilename)"
             let occurrence = (resourceOccurrences[baseResourceId] ?? 0) + 1
             resourceOccurrences[baseResourceId] = occurrence
@@ -108,75 +131,26 @@ struct PhotoScanner {
             // Keep the first ID unchanged for existing backups, and give later ones
             // separate durable jobs so declared resource counts can complete.
             let resourceId = occurrence == 1 ? baseResourceId : "\(baseResourceId)#\(occurrence)"
-            guard try !store.link(batch: batch, item: item, asset: asset.localIdentifier, resource: resourceId, modified: modifiedMs) else { continue }
-            let output = sourceRoot.appendingPathComponent(UUID().uuidString)
-            do {
-                try await export(resource, to: output)
-                let size = ((try FileManager.default.attributesOfItem(atPath: output.path)[.size]) as? NSNumber)?.uint64Value ?? 0
-                try client.enqueue(EnqueueInput(
-                product: MobileContractV1.product,
-                applicationVersion: MobileContractV1.applicationVersion,
-                revision: MobileContractV1.revision,
-                stateEpoch: MobileContractV1.stateEpoch,
-                sourceAssetId: asset.localIdentifier,
-                sourceResourceId: resourceId,
-                mediaKind: asset.mediaType == .video ? "video" : "photo",
-                role: resource.type == .photo || resource.type == .video ? "primary" : "resource-\(resource.type.rawValue)",
-                filePath: output.path,
-                filename: resource.originalFilename,
-                mimeType: UTType(resource.uniformTypeIdentifier)?.preferredMIMEType ?? "application/octet-stream",
-                sourceCreatedAtMs: createdMs,
-                modifiedMs: modifiedMs,
-                sourceSize: size,
-                metadataJson: String(decoding: metadata, as: UTF8.self),
-                removeSourceAfterPrepare: true, batchId: batch, batchItemId: item
-                ))
-            } catch {
-                try? FileManager.default.removeItem(at: output)
-                throw error
+            guard try !store.link(batch: batch, item: item, asset: assetId, resource: resourceId, modified: modifiedMs) else { continue }
+            let role = resource.type == .photo || resource.type == .video ? "primary" : "resource-\(resource.type.rawValue)"
+            let mimeType = UTType(resource.uniformTypeIdentifier)?.preferredMIMEType ?? "application/octet-stream"
+            try await enqueueResource(id: resourceId, role: role, filename: resource.originalFilename,
+                mimeType: mimeType, metadata: metadata) { output in
+                try await BoundedPhotoExport(url: output).run(resource)
             }
-            queued += 1
-            try await drain()
         }
-        let thumbnailId = "\(asset.localIdentifier)#thumbnail-v1"
-        let needsThumbnail = try !store.link(batch: batch, item: item, asset: asset.localIdentifier, resource: thumbnailId, modified: modifiedMs)
-        let thumbnailData = needsThumbnail ? (try await thumbnail(for: asset)) : nil
-        if let thumbnail = thumbnailData {
-            let output = sourceRoot.appendingPathComponent("\(UUID().uuidString).thumbnail.jpg")
-            try thumbnail.write(to: output, options: .atomic)
-            do {
-                try client.enqueue(EnqueueInput(
-                product: MobileContractV1.product,
-                applicationVersion: MobileContractV1.applicationVersion,
-                revision: MobileContractV1.revision,
-                stateEpoch: MobileContractV1.stateEpoch,
-                sourceAssetId: asset.localIdentifier,
-                sourceResourceId: thumbnailId,
-                mediaKind: asset.mediaType == .video ? "video" : "photo",
-                role: "thumbnail",
-                filePath: output.path,
-                filename: "thumbnail.jpg",
-                mimeType: "image/jpeg",
-                sourceCreatedAtMs: createdMs,
-                modifiedMs: modifiedMs,
-                sourceSize: UInt64(thumbnail.count),
-                metadataJson: String(data: try JSONSerialization.data(withJSONObject: ["thumbnail_of": asset.localIdentifier]),
-                    encoding: .utf8),
-                removeSourceAfterPrepare: true, batchId: batch, batchItemId: item
-                ))
-            } catch {
-                try? FileManager.default.removeItem(at: output)
-                throw error
+        try checkBatch()
+        let thumbnailId = "\(assetId)#thumbnail-v1"
+        if try !store.link(batch: batch, item: item, asset: assetId, resource: thumbnailId, modified: modifiedMs),
+            let thumbnailData = try await thumbnail(for: asset) {
+            let metadata = String(decoding: try JSONSerialization.data(withJSONObject: ["thumbnail_of": assetId]), as: UTF8.self)
+            try await enqueueResource(id: thumbnailId, role: "thumbnail", filename: "thumbnail.jpg",
+                mimeType: "image/jpeg", metadata: metadata) { output in
+                try thumbnailData.write(to: output, options: .atomic)
+                return UInt64(thumbnailData.count)
             }
-            queued += 1
-            try await drain()
         }
         return queued
-    }
-
-    private func export(_ resource: PHAssetResource, to url: URL) async throws {
-        do { try await BoundedPhotoExport(url: url).run(resource) }
-        catch { try? FileManager.default.removeItem(at: url); throw error }
     }
 
     private func thumbnail(for asset: PHAsset) async throws -> Data? {

@@ -22,21 +22,21 @@ import kotlinx.coroutines.CancellationException
 @Composable
 internal fun RemoteImage(context: Context, api: BackupApi?, profile: String, asset: RemoteAsset, preview: Boolean, modifier: Modifier, showPlaceholderMessage: Boolean = true) {
     val thumbnail = asset.resources.firstOrNull { it.role == "thumbnail" }
-    val resource = if (preview && asset.mediaKind != "video") asset.resources.firstOrNull { it.role == "primary" }
-        ?: asset.resources.firstOrNull { it.role != "thumbnail" } else thumbnail
-    var bitmap by remember(profile, resource?.cacheIdentity, thumbnail?.cacheIdentity, preview) { mutableStateOf<Bitmap?>(null) }
-    var error by remember(profile, resource?.cacheIdentity, thumbnail?.cacheIdentity, preview) { mutableStateOf("") }
-    LaunchedEffect(profile, resource?.cacheIdentity, thumbnail?.cacheIdentity, preview, api) {
+    val loadPreview = preview && asset.mediaKind != "video"
+    val resource = if (loadPreview) asset.original else thumbnail
+    var bitmap by remember(profile, resource?.cacheIdentity, thumbnail?.cacheIdentity, loadPreview) { mutableStateOf<Bitmap?>(null) }
+    var error by remember(profile, resource?.cacheIdentity, thumbnail?.cacheIdentity, loadPreview) { mutableStateOf("") }
+    LaunchedEffect(profile, resource?.cacheIdentity, thumbnail?.cacheIdentity, loadPreview, api) {
         if (resource != null && api != null) {
             try {
-                if (preview && asset.mediaKind != "video") thumbnail?.let {
+                if (loadPreview) thumbnail?.let {
                     // A thumbnail is only a progressive placeholder. Its failure
                     // must not prevent loading the independently stored preview.
                     try { bitmap = RemoteImageCache.load(context, api, profile, it, false) }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { }
                 }
-                val loaded = RemoteImageCache.load(context, api, profile, resource, preview)
+                val loaded = RemoteImageCache.load(context, api, profile, resource, loadPreview)
                 if (loaded != null) bitmap = loaded
             }
             catch (e: CancellationException) { throw e }

@@ -34,4 +34,18 @@ class MediaAccessTest {
         assertFalse(access.allows(photos = true, videos = true, allowPartial = false))
         assertFalse(MediaAccess.resolve(33) { it == permission.READ_MEDIA_VISUAL_USER_SELECTED }.any)
     }
+
+    @Test fun automaticScanUsesTheIntersectionOfPreferencesAndPermissions() {
+        val bothTypes = ScanOptions(includePhotos = true, includeVideos = true, cameraOnly = true)
+        val photosOnly = MediaAccess(photos = true, videos = false, selected = false)
+        val videosOnly = MediaAccess(photos = false, videos = true, selected = false)
+        val partial = MediaAccess(photos = false, videos = false, selected = true)
+
+        assertTrue(bothTypes.withAccess(photosOnly).includePhotos)
+        assertFalse(bothTypes.withAccess(photosOnly).includeVideos)
+        assertFalse(bothTypes.withAccess(videosOnly).includePhotos)
+        assertTrue(bothTypes.withAccess(videosOnly).includeVideos)
+        assertTrue(bothTypes.withAccess(partial).includeVideos)
+        assertFalse(bothTypes.copy(includePhotos = false).withAccess(partial).includePhotos)
+    }
 }

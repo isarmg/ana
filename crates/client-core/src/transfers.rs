@@ -172,51 +172,58 @@ impl Client {
             request.revision,
             &request.state_epoch,
         )?;
-        if let TransferCommand::Gallery { command } = request.command {
-            return self.gallery(command);
+        let query_flag = |sql, args| {
+            let value = self
+                .lock_connection()?
+                .query_row(sql, args, |row| row.get(0))?;
+            Ok(Value::Bool(value))
+        };
+        match request.command {
+            TransferCommand::Gallery { command } => self.gallery(command),
+            TransferCommand::HasPendingUpload {} => query_flag(HAS_PENDING_UPLOAD, params![]),
+            TransferCommand::Active { job_id } => query_flag(UPLOAD_ACTIVE, params![job_id]),
+            TransferCommand::BatchActive { batch_id } => {
+                query_flag(BATCH_ACTIVE, params![batch_id])
+            }
+            TransferCommand::FailUpload {
+                job_id,
+                error,
+                retryable,
+                retry_after_ms,
+            } => {
+                self.record_job_failure(&job_id, &error, retryable, retry_after_ms)?;
+                Ok(Value::Null)
+            }
+            TransferCommand::Receipt {
+                job_id,
+                asset_id,
+                resource_id,
+                content_blake3,
+            } => {
+                self.save_receipt(&job_id, &asset_id, &resource_id, &content_blake3)?;
+                Ok(Value::Null)
+            }
+            TransferCommand::PresentationSnapshotIfChanged {
+                known_revision,
+                cursor,
+            } => {
+                self.presentation_snapshot_if_changed(known_revision.as_deref(), cursor.as_deref())
+            }
+            command => self.transfer_transaction(command),
         }
-        if let TransferCommand::HasPendingUpload {} = request.command {
-            let exists =
-                self.lock_connection()?
-                    .query_row(HAS_PENDING_UPLOAD, params![], |row| row.get::<_, bool>(0))?;
-            return Ok(Value::Bool(exists));
-        }
-        if let TransferCommand::FailUpload {
-            job_id,
-            error,
-            retryable,
-            retry_after_ms,
-        } = request.command
-        {
-            self.record_job_failure(&job_id, &error, retryable, retry_after_ms)?;
-            return Ok(Value::Null);
-        }
-        if let TransferCommand::Receipt {
-            job_id,
-            asset_id,
-            resource_id,
-            content_blake3,
-        } = request.command
-        {
-            self.save_receipt(&job_id, &asset_id, &resource_id, &content_blake3)?;
-            return Ok(Value::Null);
-        }
-        if let TransferCommand::PresentationSnapshotIfChanged {
-            known_revision,
-            cursor,
-        } = request.command
-        {
-            return self
-                .presentation_snapshot_if_changed(known_revision.as_deref(), cursor.as_deref());
-        }
+    }
+
+    fn transfer_transaction(&self, command: TransferCommand) -> Result<Value, ClientError> {
         let mut connection = self.lock_connection()?;
         let mut tx = connection.transaction()?;
-        let result = match request.command {
-            TransferCommand::Gallery { .. } => unreachable!(),
-            TransferCommand::HasPendingUpload {} => unreachable!(),
-            TransferCommand::FailUpload { .. } => unreachable!(),
-            TransferCommand::Receipt { .. } => unreachable!(),
-            TransferCommand::PresentationSnapshotIfChanged { .. } => unreachable!(),
+        let result = match command {
+            TransferCommand::Gallery { .. }
+            | TransferCommand::HasPendingUpload {}
+            | TransferCommand::Active { .. }
+            | TransferCommand::BatchActive { .. }
+            | TransferCommand::FailUpload { .. }
+            | TransferCommand::Receipt { .. }
+            | TransferCommand::PresentationSnapshotIfChanged { .. } => unreachable!(),
             TransferCommand::Binding {} => {
                 profile_binding(&mut tx)?.map_or(Value::Null, |(server, account_id, device_id)|
                     json!({"server":server,"account_id":account_id,"device_id":device_id}))
@@ -266,10 +273,6 @@ impl Client {
                         params![id, item.id, item.source])?;
                 }
                 json!(id)
-            }
-            TransferCommand::BatchActive { batch_id } => {
-                let active = tx.query_row(BATCH_ACTIVE, params![batch_id], |row| row.get::<_, bool>(0))?;
-                Value::Bool(active)
             }
             TransferCommand::NextPendingItem {} => {
                 tx.query_row("SELECT i.batch_id,i.id,i.source FROM backup_batch_items i
@@ -379,10 +382,6 @@ impl Client {
                 }
                 json!(id.is_some())
             }
-            TransferCommand::Active { job_id } => {
-                let active: bool = tx.query_row(UPLOAD_ACTIVE, params![job_id], |r| r.get(0))?;
-                json!(active)
-            }
         };
         tx.commit()?;
         Ok(result)
@@ -417,7 +416,7 @@ impl Client {
         let inserted = tx.execute(
             "INSERT INTO backup_receipts(job_id,asset_id,resource_id,content_blake3,confirmed_at_ms,server,account_id,device_id)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(job_id) DO NOTHING",
-            params![job_id, asset_id, resource_id, content_blake3, now, server, account, device],
+            params![job_id, asset.to_string(), resource.to_string(), content_blake3, now, server, account, device],
         )?;
         if inserted == 0 {
             let (saved_asset, saved_resource): (String, String) = tx.query_row(

@@ -100,6 +100,13 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
         val label = (if (mode == PhotoDiscovery.TIMELINE && timelineByDay) dayFormat else monthFormat).format(captured)
         return if (mode == PhotoDiscovery.MEMORIES) "$label · 往年本月" else label
     }
+    val groups by remember(assets, mode, timelineByDay, monthFormat, dayFormat) {
+        derivedStateOf {
+            assets.withIndex().groupBy { groupLabel(it.value) }.entries
+                .filter { it.key.isNotEmpty() }
+                .sortedByDescending { group -> group.value.maxOf { it.value.createdAtMs } }
+        }
+    }
     fun resetSelection(end: Boolean = false) {
         selectionGeneration++; selectAllJob?.cancel(); selectingAll = false; selection = emptySet()
         if (end) selecting = false
@@ -303,9 +310,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
                         }) { Text(if (loadError != null) "重试" else "返回全部照片") }
                     }
                 }
-                assets.withIndex().groupBy { groupLabel(it.value) }.entries.filter { it.key.isNotEmpty() }.sortedByDescending { group ->
-                    group.value.maxOf { it.value.createdAtMs }
-                }.forEach { (month, group) ->
+                groups.forEach { (month, group) ->
                     item(key = "month-$month", span = { GridItemSpan(maxLineSpan) }) {
                         Row(Modifier.fillMaxWidth().testTag("cloud.month.$month"), verticalAlignment = Alignment.CenterVertically) {
                             Text(month, Modifier.weight(1f).padding(vertical = 10.dp), style = MaterialTheme.typography.titleSmall)

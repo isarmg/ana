@@ -51,7 +51,7 @@ struct UploadHTTPFailure: LocalizedError {
 
     static func policy(for error: Error) -> (retryable: Bool, retryAfterMs: UInt64?) {
         if let failure = error as? UploadHTTPFailure { return (failure.retryable, failure.retryAfterMs) }
-        if error is CancellationError { return (true, nil) }
+        if error is CancellationError || error is InactiveUpload { return (true, nil) }
         let native = error as NSError
         if native.domain == NSURLErrorDomain {
             let permanent = [NSURLErrorBadURL, NSURLErrorUnsupportedURL,

@@ -31,10 +31,9 @@ def block(source, marker):
 class Contract:
     def __init__(self, platform):
         self.platform = platform
-        path = args.root / ('clients/ios/Ana/Gallery/Cloud/CloudImage.swift' if platform == 'ios'
-                           else 'clients/android/app/src/main/java/org/sarmg/ana/gallery/cloud/RemoteImage.kt')
-        if args.before_dir:
-            path = args.before_dir / f'before-{platform}.{"swift" if platform == "ios" else "kt"}'
+        production = args.root / ('clients/ios/Ana/Gallery/Cloud/CloudImage.swift' if platform == 'ios'
+                                 else 'clients/android/app/src/main/java/org/sarmg/ana/gallery/cloud/RemoteImage.kt')
+        path = (args.before_dir / f'before-{platform}.{production.suffix[1:]}' if args.before_dir else production)
         self.source = path.read_text()
         if platform == 'ios':
             view = block(self.source, 'struct CloudImage: View')
@@ -50,10 +49,20 @@ class Contract:
             assert guard, 'Missing progressive-thumbnail guard'
             self.progressive_guard = guard.group(1)
             assert 'if (resource != null && api != null)' in view
-            assert 'asset.resources.firstOrNull { it.role != "thumbnail" }' in view
-            assert 'if (preview && asset.mediaKind != "video") asset.resources.firstOrNull { it.role == "primary" }' in view
+            preview_mode = re.search(r'val loadPreview = ([^\n]+)', view)
+            if preview_mode:
+                library = production.with_name('RemoteLibrary.kt').read_text()
+                assert re.search(r'val original: .*firstOrNull \{ it.role == "primary" \}\s*'
+                                 r'\?: resources.firstOrNull \{ it.role != "thumbnail" \}', library)
+                assert 'if (loadPreview) asset.original else thumbnail' in view
+                self.progressive_guard = self.progressive_guard.replace('loadPreview', preview_mode.group(1))
+            else:
+                assert 'asset.resources.firstOrNull { it.role != "thumbnail" }' in view
+                assert 'if (preview && asset.mediaKind != "video") asset.resources.firstOrNull { it.role == "primary" }' in view
             self.thumbnail = block(view, 'thumbnail?.let' if 'thumbnail?.let' in view else '}?.let')
-            assert view.index('profile, resource, preview)') > view.index(self.thumbnail) + len(self.thumbnail)
+            mode = 'loadPreview' if preview_mode else 'preview'
+            self.primary_request = f'RemoteImageCache.load(context, api, profile, resource, {mode})'
+            assert view.index(self.primary_request) > view.index(self.thumbnail) + len(self.thumbnail)
             self.condition = None
 
     def continues(self, *, preview=True, video=False, primary=True, cancelled=False):
@@ -113,7 +122,7 @@ class PreviewFallback(unittest.TestCase):
 
     def test_android_outer_handler_propagates_cancellation_without_ui_error(self):
         contract = Contract('android')
-        tail = contract.view.split('RemoteImageCache.load(context, api, profile, resource, preview)', 1)[1]
+        tail = contract.view.split(contract.primary_request, 1)[1]
         self.assertRegex(tail, cancel_handler + r'\s*catch \(e: Exception\)')
 
     def test_normal_progressive_preview(self):

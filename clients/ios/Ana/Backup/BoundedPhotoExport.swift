@@ -33,9 +33,9 @@ final class BoundedPhotoExport: @unchecked Sendable {
         lock.unlock()
         if let cancelId { PHAssetResourceManager.default().cancelDataRequest(cancelId) }
     }
-    func run(_ resource: PHAssetResource) async throws {
+    func run(_ resource: PHAssetResource) async throws -> UInt64 {
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt64, Error>) in
                 let options = PHAssetResourceRequestOptions()
                 options.isNetworkAccessAllowed = true
                 let id = PHAssetResourceManager.default().requestData(for: resource, options: options,
@@ -43,8 +43,10 @@ final class BoundedPhotoExport: @unchecked Sendable {
                         lock.lock()
                         var finalError = failure ?? error
                         do { try file.synchronize(); try file.close() } catch { finalError = finalError ?? error }
+                        let size = UInt64(bytes)
                         lock.unlock()
-                        if let finalError { continuation.resume(throwing: finalError) } else { continuation.resume() }
+                        if let finalError { continuation.resume(throwing: finalError) }
+                        else { continuation.resume(returning: size) }
                     })
                 lock.lock(); requestId = id; let cancelled = failure != nil; lock.unlock()
                 if cancelled { PHAssetResourceManager.default().cancelDataRequest(id) }

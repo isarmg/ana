@@ -17,14 +17,14 @@ Android 最低支持 Android 11（API 30），正式 APK 适用于 arm64-v8a 设
 ## 快速部署
 
 1. 从 [GitHub Releases](https://github.com/isarmg/ana/releases) 获取同版 APK 或 IPA 和 `SHA256SUMS`，核对安装包 SHA-256。
-2. Android 安装 `ana-android-1.0.7-arm64.apk`。iOS 为 `ana-ios-1.0.7-unsigned.ipa` 签名后，通过 Xcode、Apple Configurator 或受管理部署系统安装。
+2. Android 安装 `ana-android-1.0.8-arm64.apk`。iOS 为 `ana-ios-1.0.8-unsigned.ipa` 签名后，通过 Xcode、Apple Configurator 或受管理部署系统安装。
 3. 请 ana-server 管理员开通备份账号。在应用中填写服务器根地址、账号和密码。反向代理入口可填 `https://backup.example.com`，WireGuard 隧道内可填 `http://10.112.0.1:8080`。
 4. 在系统界面授权照片/视频访问，设置备份范围与网络、电源条件；先手动备份少量媒体，在“传输”和“云端”确认完成，再启用自动备份。
 
 Android 开发机已配置 ADB、设备已授权 USB 调试时，也可安装并打开正式包：
 
 ```sh
-adb install -r ./ana-android-1.0.7-arm64.apk
+adb install -r ./ana-android-1.0.8-arm64.apk
 adb shell am start -n org.sarmg.ana/.MainActivity
 ```
 

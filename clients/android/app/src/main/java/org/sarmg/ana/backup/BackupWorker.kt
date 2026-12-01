@@ -17,20 +17,18 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.File
 
 class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
-    override suspend fun doWork(): Result {
-        backupMutex.lock()
-        return try {
+    override suspend fun doWork(): Result = backupMutex.withLock {
+        try {
             withContext(Dispatchers.IO) { runBackup() }
         } catch (failure: ConfigStorageException) {
             // Configuration corruption or an unknown commit is not a transient network retry.
             Result.failure(workDataOf("failure_kind" to "local_config",
                 "message" to (failure.message ?: "本地配置不可用，原任务已保留").take(512)))
-        } finally {
-            backupMutex.unlock()
         }
     }
 
@@ -58,10 +56,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
             check(credentials.accountId.isNotBlank() && credentials.deviceId.isNotBlank()) {
                 "请重新输入用户名和密码登录"
             }
-            val accountId = credentials.accountId
-            val deviceId = credentials.deviceId
-            TransferStore.command(handle, "bind", JSONObject().put("server", credentials.server)
-                .put("account_id", accountId).put("device_id", deviceId))
+            TransferStore.bind(handle, credentials.server, credentials.accountId, credentials.deviceId)
             var resourceCount = 0
             suspend fun drain() {
                 while (isCurrent() && resourceCount < MAX_UPLOAD_ITEMS) {
@@ -108,30 +103,29 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                 drain()
             }
             var automaticMore = false
-            if (automatic) {
+            if (automatic && (preferences.camera || preferences.albums.isNotEmpty())) {
                 checkCurrent()
-                if ((!preferences.camera && preferences.albums.isEmpty()) || !hasMediaAccess(preferences)) {
-                    return Result.success()
+                val options = ScanOptions(preferences.photos, preferences.videos, preferences.camera,
+                    preferences.albums, MAX_SCAN_ITEMS).withAccess(MediaAccess.read(applicationContext))
+                if (options.includePhotos || options.includeVideos) {
+                    if (resourceCount >= MAX_UPLOAD_ITEMS) return Result.retry()
+                    // Walk each collection once, draining each staged asset before reading another.
+                    val scan = MediaScanner(applicationContext).scan(handle, staging, options,
+                        checkCurrent = ::checkCurrent, drain = {
+                            drain()
+                            if (resourceCount >= MAX_UPLOAD_ITEMS) throw RunWindowComplete()
+                        })
+                    if (scan.error == null) {
+                        val replaceMembers = !scan.limitReached && scan.libraryStable &&
+                            options.includePhotos && options.includeVideos &&
+                            MediaAccess.hasAccess(applicationContext, photos = true, videos = true, allowPartial = false)
+                        for ((id, album) in scan.albums) {
+                            checkCurrent()
+                            api.syncAlbum(id, album.name, album.sourceAssetIds, replaceMembers)
+                        }
+                        automaticMore = scan.limitReached
+                    }
                 }
-                if (resourceCount >= MAX_UPLOAD_ITEMS) return Result.retry()
-                // Walk each collection once, draining each staged asset before reading another.
-                val scan = MediaScanner(applicationContext).scan(handle, staging, ScanOptions(
-                    preferences.photos, preferences.videos, preferences.camera, preferences.albums, MAX_SCAN_ITEMS),
-                    checkCurrent = ::checkCurrent, drain = {
-                        drain()
-                        if (resourceCount >= MAX_UPLOAD_ITEMS) throw RunWindowComplete()
-                    })
-                if (scan.error != null) {
-                    checkCurrent()
-                    return Result.success()
-                }
-                val replaceMembers = !scan.limitReached && scan.libraryStable &&
-                    preferences.photos && preferences.videos && hasMediaAccess(preferences, allowPartial = false)
-                for ((id, album) in scan.albums) {
-                    checkCurrent()
-                    api.syncAlbum(id, album.name, album.sourceAssetIds, replaceMembers)
-                }
-                automaticMore = scan.limitReached
             }
             if (!isCurrent()) return Result.failure()
             val waiting = automaticMore || TransferStore.command(handle, "has_pending_upload") as Boolean
@@ -150,6 +144,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
     }
 
     private class RunWindowComplete : Exception()
+    private class InactiveUpload : CancellationException("本次上传已取消")
 
     private fun uploadJob(api: BackupApi, handle: Long, job: JSONObject, profile: String,
         telemetrySession: String, checkCurrent: () -> Unit) {
@@ -161,7 +156,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
         fun ensureActive() {
             checkCurrent()
             if (TransferStore.command(handle, "active", JSONObject().put("job_id", jobId)) != true) {
-                throw CancellationException("本次上传已取消或账户已切换")
+                throw InactiveUpload()
             }
         }
         try {
@@ -222,8 +217,8 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
             TransferStore.command(handle, "fail_upload", JSONObject().put("job_id", jobId)
                 .put("error", error.message ?: "上传失败").put("retryable", policy.retryable)
                 .put("retry_after_ms", policy.retryAfterMs ?: JSONObject.NULL))
-            if (policy.retryable) throw error
-            // Permanent refusal is visible per item; it must not block later work.
+            // A cancelled batch leaves the job retryable without stopping other batches.
+            if (policy.retryable && error !is InactiveUpload) throw error
         } finally { TransferTelemetry.uploads.resource(profile, telemetrySession, null) }
     }
 
@@ -236,10 +231,6 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
         } catch (error: IllegalStateException) {
             throw java.io.IOException("等待系统允许后台备份", error)
         }
-    }
-
-    private fun hasMediaAccess(preferences: SecureConfig.BackupPreferences, allowPartial: Boolean = true): Boolean {
-        return MediaAccess.hasAccess(applicationContext, preferences.photos, preferences.videos, allowPartial)
     }
 
     private fun createForegroundInfo(message: String): ForegroundInfo {

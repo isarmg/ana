@@ -45,10 +45,14 @@ internal object TransferStore {
             java.util.UUID.fromString(binding.getString("device_id")) == java.util.UUID.fromString(deviceId))) {
             "服务器、账户或设备与本地备份记录不符。原备份队列已保留"
         }
-        try { command(target.handle, "bind", JSONObject().put("server", server)
-            .put("account_id", accountId).put("device_id", deviceId)) }
+        try { bind(target.handle, server, accountId, deviceId) }
         catch (error: Exception) { throw IllegalStateException("服务器认证成功，但本地绑定失败：${error.message}", error) }
         return target
+    }
+
+    fun bind(handle: Long, server: String, accountId: String, deviceId: String) {
+        command(handle, "bind", JSONObject().put("server", server)
+            .put("account_id", accountId).put("device_id", deviceId))
     }
 
     fun command(handle: Long, op: String, fields: JSONObject = JSONObject()): Any? {

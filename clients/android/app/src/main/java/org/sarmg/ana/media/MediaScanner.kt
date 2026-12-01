@@ -22,12 +22,14 @@ data class ScanOptions(
     val cameraOnly: Boolean,
     val selectedAlbumIds: Set<String> = emptySet(),
     val maxItems: Int = 40,
-)
+) {
+    internal fun withAccess(access: MediaAccess): ScanOptions = copy(
+        includePhotos = includePhotos && access.allows(photos = true, videos = false),
+        includeVideos = includeVideos && access.allows(photos = false, videos = true),
+    )
+}
 
 data class ScanResult(
-    val discovered: Int,
-    val discoveredBytes: Long,
-    val skipped: Int,
     val limitReached: Boolean,
     val libraryStable: Boolean,
     val albums: Map<String, ScannedAlbum>,
@@ -92,36 +94,20 @@ class MediaScanner(private val context: Context) {
     suspend fun scan(handle: Long, stagingRoot: File, options: ScanOptions,
         checkCurrent: () -> Unit, drain: suspend () -> Unit): ScanResult {
         val sourceDir = File(stagingRoot, "sources").also { check(it.mkdirs() || it.isDirectory) }
-        var discovered = 0
         var stagedAssets = 0
-        var discoveredBytes = 0L
-        var skipped = 0
         var failure: String? = null
         val albums = mutableMapOf<String, MutableAlbum>()
         val generation = if (options.cameraOnly) null else mediaGeneration()
-        if (options.includePhotos) {
-            val result = scanCollection(
-                handle,
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                "photo",
-                sourceDir,
-                options,
-                albums,
-                options.maxItems,
-                checkCurrent,
-                drain,
-            )
-            discovered += result.discovered
-            stagedAssets += result.stagedAssets
-            discoveredBytes += result.bytes
-            skipped += result.skipped
-            failure = failure ?: result.error
+        val collections = buildList {
+            if (options.includePhotos) add(MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "photo")
+            if (options.includeVideos) add(MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "video")
         }
-        if (options.includeVideos && stagedAssets < options.maxItems) {
+        for ((collection, kind) in collections) {
+            if (stagedAssets >= options.maxItems) break
             val result = scanCollection(
                 handle,
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                "video",
+                collection,
+                kind,
                 sourceDir,
                 options,
                 albums,
@@ -129,16 +115,10 @@ class MediaScanner(private val context: Context) {
                 checkCurrent,
                 drain,
             )
-            discovered += result.discovered
             stagedAssets += result.stagedAssets
-            discoveredBytes += result.bytes
-            skipped += result.skipped
             failure = failure ?: result.error
         }
         return ScanResult(
-            discovered,
-            discoveredBytes,
-            skipped,
             stagedAssets >= options.maxItems,
             generation != null && generation == mediaGeneration(),
             albums.mapValues { ScannedAlbum(it.value.name, it.value.sourceAssetIds) },
@@ -177,10 +157,7 @@ class MediaScanner(private val context: Context) {
             MediaStore.MediaColumns.RELATIVE_PATH,
             MediaStore.MediaColumns.GENERATION_MODIFIED,
         )
-        var queued = 0
         var stagedAssets = 0
-        var bytes = 0L
-        var skipped = 0
         var failure: String? = null
         try {
             val cursor = context.contentResolver.query(
@@ -189,7 +166,7 @@ class MediaScanner(private val context: Context) {
                 null,
                 null,
                 "${MediaStore.MediaColumns.DATE_ADDED} ASC",
-            ) ?: return CollectionResult(0, 0, 0, 1, "无法读取系统媒体库，请稍后重试")
+            ) ?: return CollectionResult(0, "无法读取系统媒体库，请稍后重试")
             cursor.use {
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
             val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
@@ -226,9 +203,9 @@ class MediaScanner(private val context: Context) {
                 var needsThumbnail = NativeBridgeV1.needs(handle, sourceId, thumbnailId, modifiedMs)
                 if (!needsPrimary && !needsThumbnail) continue
                 checkCurrent()
-                val before = queued
                 val output = File(sourceDir, UUID.randomUUID().toString())
                 var primaryEnqueued = false
+                var thumbnailEnqueued = false
                 try {
                     check(!cursor.isNull(modifiedColumn) && !cursor.isNull(generationColumn)) { "无法读取媒体版本，请重试" }
                     val version = MediaSourceVersion(modifiedMs, cursor.getLong(generationColumn))
@@ -274,12 +251,9 @@ class MediaScanner(private val context: Context) {
                             true,
                         )
                         primaryEnqueued = true
-                        queued++
-                        bytes += output.length()
                     }
                     if (needsThumbnail) {
                         createThumbnail(output, mediaKind, sourceDir)?.let { thumbnail ->
-                            var thumbnailEnqueued = false
                             try {
                                 operation.ensureActive()
                                 checkCurrent()
@@ -301,8 +275,6 @@ class MediaScanner(private val context: Context) {
                                         true,
                                     )
                                     thumbnailEnqueued = true
-                                    queued++
-                                    bytes += thumbnail.length()
                                 }
                             } finally {
                                 if (!thumbnailEnqueued) thumbnail.delete()
@@ -312,11 +284,10 @@ class MediaScanner(private val context: Context) {
                 } catch (error: Exception) {
                     if (error is CancellationException || error is ConfigStorageException) throw error
                     failure = failure ?: error.message ?: "无法准备媒体"
-                    skipped++
                 } finally {
                     if (!primaryEnqueued) output.delete()
                 }
-                if (queued != before) {
+                if (primaryEnqueued || thumbnailEnqueued) {
                     stagedAssets++
                     drain()
                 }
@@ -324,9 +295,8 @@ class MediaScanner(private val context: Context) {
         }
         } catch (error: SecurityException) {
             failure = "需要重新授权访问照片或视频"
-            skipped++
         }
-        return CollectionResult(queued, stagedAssets, bytes, skipped, failure)
+        return CollectionResult(stagedAssets, failure)
     }
 
     private fun isCameraMedia(bucketName: String?, relativePath: String?): Boolean {
@@ -396,10 +366,7 @@ class MediaScanner(private val context: Context) {
 
     private data class MutableAlbum(val name: String, val sourceAssetIds: MutableSet<String> = mutableSetOf())
     private data class CollectionResult(
-        val discovered: Int,
         val stagedAssets: Int,
-        val bytes: Long,
-        val skipped: Int,
         val error: String?,
     )
 }
