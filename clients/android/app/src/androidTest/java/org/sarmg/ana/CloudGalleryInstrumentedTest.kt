@@ -122,6 +122,36 @@ class CloudGalleryInstrumentedTest {
         compose.onNodeWithText("取消").performClick()
         compose.onNodeWithText("日期范围").assertDoesNotExist()
     }
+    @Test fun selectAllRetriesFailedContinuationWithoutDroppingExistingSelection() {
+        val online = AtomicBoolean(false)
+        val continuations = AtomicInteger()
+        val source = object : CloudGallerySource {
+            override suspend fun page(cursor: String?, trash: Boolean, favorite: Boolean,
+                album: String?, filters: CloudFilters): RemoteLibrary.Page {
+                if (cursor == null) return RemoteLibrary.Page((0 until 90).map(::cloudFixture), "next")
+                assertEquals("next", cursor)
+                continuations.incrementAndGet()
+                if (!online.get()) throw java.io.IOException("fixture continuation timed out")
+                return RemoteLibrary.Page(listOf(cloudFixture(90)), null)
+            }
+        }
+        show(source)
+        compose.onNodeWithTag("cloud.select").performClick()
+        compose.onNodeWithTag("cloud.photo.fixture-0").performClick()
+        compose.onNodeWithTag("cloud.select-all").performClick()
+        compose.onNodeWithText("fixture continuation timed out").assertIsDisplayed()
+        compose.onNodeWithText("已选 1 项").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(1, continuations.get())
+            online.set(true)
+        }
+
+        compose.onNodeWithTag("cloud.select-all").performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("已选 91 项").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("fixture continuation timed out").assertDoesNotExist()
+        assertEquals(2, continuations.get())
+    }
+
     @Test fun cancelledAllSelectionCannotReappearAfterLatePage() {
         val gate = CompletableDeferred<Unit>(); val pages = Pages(gate); show(pages)
         compose.onNodeWithTag("cloud.select").performClick()

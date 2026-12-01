@@ -155,8 +155,10 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
             try {
                 while (loading) delay(100)
                 if (stamp != selectionGeneration) return@launch
-                if (!started) loadPage(true)
-                check(loadError == null) { loadError.orEmpty() }
+                if (!started) {
+                    loadPage(true)
+                    check(loadError == null) { loadError.orEmpty() }
+                }
                 while (cursor != null) {
                     if (stamp != selectionGeneration) return@launch
                     val previous = cursor
