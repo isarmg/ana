@@ -1,11 +1,10 @@
 package org.sarmg.ana
 
-import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.time.Instant
 import java.time.ZoneOffset
@@ -61,39 +60,43 @@ internal data class LocalGalleryDirectory(
     }
 }
 
-internal class LocalGalleryDetails {
+internal class LocalGalleryDetails<T : Any>(
+    private val sourceId: (T) -> String,
+    private val read: suspend (List<String>) -> List<T>,
+) {
     companion object {
         const val LIMIT = 768
         const val PRELOAD = 96
     }
-    var rows by mutableStateOf<Map<String, JSONObject>>(emptyMap())
+    var rows by mutableStateOf<Map<String, T>>(emptyMap())
         private set
-    private val cache = LinkedHashMap<String, JSONObject>(LIMIT, 0.75f, true)
+    private val cache = LinkedHashMap<String, T>(LIMIT, 0.75f, true)
     private var revision = 0
     fun clear() { revision++; cache.clear(); rows = emptyMap() }
 
-    suspend fun warm(context: Context, profile: String, directory: LocalGalleryDirectory, first: Int, last: Int) {
+    suspend fun warm(directory: LocalGalleryDirectory, first: Int, last: Int) {
         if (directory.entries.isEmpty()) return
         val generation = revision
         val start = (first - PRELOAD).coerceAtLeast(0)
         val end = (last + PRELOAD + 1).coerceAtMost(directory.entries.size).coerceAtMost(start + LIMIT)
         val wanted = directory.entries.subList(start, end)
-        val missing = wanted.map { it.id }.filter { cache[it] == null }
-        val fetched = if (missing.isEmpty()) emptyList() else withContext(Dispatchers.IO) {
-            LocalCatalog.items(TransferStore.open(context, profile).handle, missing)
+        val missing = buildList {
+            for (entry in wanted) {
+                if (cache[entry.id] == null) add(entry.id)
+            }
         }
-        if (generation != revision) return
-        fetched.forEach { cache[it.getString("source_id")] = it }
+        // The lookups already refreshed recency. Reuse the published rows for a warm viewport.
+        if (missing.isEmpty()) return
+        val fetched = read(missing)
+        currentCoroutineContext().ensureActive()
+        if (generation != revision || fetched.isEmpty()) return
+        fetched.forEach { cache[sourceId(it)] = it }
         wanted.forEach { cache[it.id] }
         while (cache.size > LIMIT) cache.remove(cache.keys.first())
         rows = cache.toMap()
     }
 
-    suspend fun resolve(context: Context, profile: String, entry: LocalGalleryEntry): JSONObject {
-        rows[entry.id]?.let { return it }
-        return withContext(Dispatchers.IO) {
-            LocalCatalog.items(TransferStore.open(context, profile).handle, listOf(entry.id)).firstOrNull()
-                ?: error("此项目已不可访问，请刷新图库")
-        }
-    }
+    suspend fun resolve(entry: LocalGalleryEntry): T = rows[entry.id]
+        ?: read(listOf(entry.id)).firstOrNull()
+        ?: error("此项目已不可访问，请刷新图库")
 }

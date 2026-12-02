@@ -2,6 +2,7 @@
 //! SQL strings remain SQLx-checked shapes; values are always bound arguments.
 use crate::platform::worker_future::block_on_worker_future;
 use sqlx::{
+    query::Query,
     sqlite::{SqliteArguments, SqliteConnectOptions, SqliteRow},
     Arguments, Connection as _, Row as _, SqlSafeStr, SqlStr, Sqlite, SqliteConnection,
 };
@@ -87,11 +88,17 @@ impl<T: Binding> Binding for Option<T> {
 }
 macro_rules! checked_integer_binding {
     ($($kind:ty),*) => { $(impl Binding for $kind { fn bind(&self, arguments: &mut SqliteArguments) -> Result<()> {
-        let value = i64::try_from(*self).map_err(|_| sqlx::Error::Encode("integer exceeds SQLite signed range".into()))?;
+        let value = signed_integer(*self)?;
         arguments.add(value).map_err(sqlx::Error::Encode)
     } })* };
 }
 checked_integer_binding!(u64, usize, u32);
+pub(crate) fn signed_integer(value: impl TryInto<i64>) -> Result<i64> {
+    value
+        .try_into()
+        .map_err(|_| sqlx::Error::Encode("integer exceeds SQLite signed range".into()))
+}
+
 pub(crate) trait Parameters {
     fn arguments(self) -> Result<SqliteArguments>;
 }
@@ -225,6 +232,12 @@ impl Transaction<'_> {
         parameters: impl Parameters,
     ) -> Result<u64> {
         execute(self.connection(), sql, parameters)
+    }
+    pub(crate) fn execute_query(
+        &mut self,
+        query: Query<'_, Sqlite, SqliteArguments>,
+    ) -> Result<()> {
+        block_on_worker_future(query.execute(self.connection())).map(|_| ())
     }
     pub(crate) fn query_row<T>(
         &mut self,

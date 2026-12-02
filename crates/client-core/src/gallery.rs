@@ -1,16 +1,21 @@
 use crate::{
-    database::connection::{params, Connection, OptionalExtension, Row, Transaction},
+    database::connection::{
+        params, signed_integer, Connection, OptionalExtension, Row, Transaction,
+    },
     queue::has_upload_owner,
     Client, ClientError,
 };
 use ana_protocol::{AssetSummary, SyncPage, TimelinePage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sqlx::{QueryBuilder, Sqlite};
 use std::{collections::BTreeSet, sync::LazyLock};
 
 mod index;
 
 const MAX_LOOKUP_IDS: usize = 1000;
+// Match the mobile catalog page size and bound transient bind arguments.
+const WRITE_PAGE_ROWS: usize = 200;
 const MAX_SOURCE_ID_BYTES: usize = 4096;
 const SOURCE_IDS_PAGE_BYTES: usize = 8 * 1024 * 1024;
 // Reserve room for the array and the native JSON envelope.
@@ -119,14 +124,22 @@ pub struct LocalAsset {
     pub descriptor: String,
 }
 fn save_assets(tx: &mut Transaction<'_>, items: &[AssetSummary]) -> Result<(), ClientError> {
-    for asset in items {
-        // An identical cache save must not invalidate active readers on this connection.
-        tx.execute(
-            "INSERT INTO gallery_assets(asset_id,summary) VALUES (?1,?2)
-             ON CONFLICT(asset_id) DO UPDATE SET summary=excluded.summary
-             WHERE gallery_assets.summary IS NOT excluded.summary",
-            params![asset.asset_id.to_string(), serde_json::to_string(asset)?],
-        )?;
+    for chunk in items.chunks(WRITE_PAGE_ROWS) {
+        let rows = chunk
+            .iter()
+            .map(|asset| Ok((asset.asset_id.to_string(), serde_json::to_string(asset)?)))
+            .collect::<Result<Vec<_>, serde_json::Error>>()?;
+        let mut query =
+            QueryBuilder::<Sqlite>::new("INSERT INTO gallery_assets(asset_id,summary) ");
+        query.push_values(rows, |mut values, (id, summary)| {
+            values.push_bind(id).push_bind(summary);
+        });
+        // An identical cache save keeps active readers pinned.
+        query.push(
+            " ON CONFLICT(asset_id) DO UPDATE SET summary=excluded.summary
+              WHERE gallery_assets.summary IS NOT excluded.summary",
+        );
+        tx.execute_query(query.build())?;
     }
     Ok(())
 }
@@ -177,6 +190,8 @@ fn apply_sync_page(
             "sync assets do not match event IDs".into(),
         ));
     }
+    let mut upserts = Vec::new();
+    let mut deletions = Vec::new();
     for (id, summary) in assets {
         if let Some(summary) = summary {
             let canonical: &str = summary
@@ -186,10 +201,17 @@ fn apply_sync_page(
             if id.as_str() != canonical {
                 return Err(ClientError::InvalidContract("event asset mismatch".into()));
             }
-            save_assets(tx, std::slice::from_ref(&summary))?;
+            upserts.push(summary);
         } else {
-            tx.execute("DELETE FROM gallery_assets WHERE asset_id=?1", params![id])?;
+            deletions.push(id);
         }
+    }
+    save_assets(tx, &upserts)?;
+    if !deletions.is_empty() {
+        tx.execute(
+            "DELETE FROM gallery_assets WHERE asset_id IN (SELECT value FROM json_each(?1))",
+            params![serde_json::to_string(&deletions)?],
+        )?;
     }
     if page.next_sequence > saved {
         tx.execute(
@@ -209,17 +231,37 @@ enum CatalogWrite {
 
 fn save_local_assets(
     tx: &mut Transaction<'_>,
-    items: Vec<LocalAsset>,
+    items: &[LocalAsset],
     mode: CatalogWrite,
 ) -> Result<(), ClientError> {
+    let sizes = items
+        .iter()
+        .map(|asset| signed_integer(asset.size))
+        .collect::<Result<Vec<_>, _>>()?;
     let availability = mode as i32;
     // Full scans still stage each observed asset. Visible patches can be repeated
     // when the platform reports a change that does not affect the saved metadata.
-    for asset in items {
-        tx.execute(
-            "INSERT INTO local_catalog(source_id,name,media_kind,album_id,created_ms,modified_ms,size,descriptor,available)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-                ON CONFLICT(source_id) DO UPDATE SET name=excluded.name,media_kind=excluded.media_kind,
+    for (chunk, sizes) in items
+        .chunks(WRITE_PAGE_ROWS)
+        .zip(sizes.chunks(WRITE_PAGE_ROWS))
+    {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO local_catalog(source_id,name,media_kind,album_id,created_ms,modified_ms,size,descriptor,available) ",
+        );
+        query.push_values(chunk.iter().zip(sizes), |mut values, (asset, &size)| {
+            values
+                .push_bind(asset.source_id.as_str())
+                .push_bind(asset.name.as_str())
+                .push_bind(asset.media_kind.as_str())
+                .push_bind(asset.album_id.as_str())
+                .push_bind(asset.created_ms)
+                .push_bind(asset.modified_ms)
+                .push_bind(size)
+                .push_bind(asset.descriptor.as_str())
+                .push_bind(availability);
+        });
+        query.push(
+            " ON CONFLICT(source_id) DO UPDATE SET name=excluded.name,media_kind=excluded.media_kind,
                     album_id=excluded.album_id,created_ms=excluded.created_ms,modified_ms=excluded.modified_ms,
                     size=excluded.size,descriptor=excluded.descriptor,
                     available=CASE WHEN excluded.available=2 AND local_catalog.available IN (1,3)
@@ -229,9 +271,8 @@ fn save_local_assets(
                         local_catalog.created_ms,local_catalog.modified_ms,local_catalog.size,local_catalog.descriptor)
                     IS NOT (excluded.name,excluded.media_kind,excluded.album_id,
                         excluded.created_ms,excluded.modified_ms,excluded.size,excluded.descriptor)",
-            params![asset.source_id,asset.name,asset.media_kind,asset.album_id,asset.created_ms,
-                asset.modified_ms,asset.size,asset.descriptor,availability],
-        )?;
+        );
+        tx.execute_query(query.build())?;
     }
     Ok(())
 }
@@ -518,7 +559,7 @@ impl Client {
                         "catalog page exceeds 1000".into(),
                     ));
                 }
-                save_local_assets(&mut tx, items, CatalogWrite::Scan)?;
+                save_local_assets(&mut tx, &items, CatalogWrite::Scan)?;
                 Value::Null
             }
             GalleryCommand::PatchCatalog {
@@ -537,11 +578,11 @@ impl Client {
                     ));
                 }
                 // Availability changes retain backup jobs, receipts and exclusions.
+                save_local_assets(&mut tx, &items, CatalogWrite::Visible)?;
                 if !removed_source_ids.is_empty() {
                     tx.execute("UPDATE local_catalog SET available=0 WHERE available<>0 AND source_id IN (SELECT value FROM json_each(?1))",
                         params![serde_json::to_string(&removed_source_ids)?])?;
                 }
-                save_local_assets(&mut tx, items, CatalogWrite::Visible)?;
                 Value::Null
             }
             GalleryCommand::Exclude {

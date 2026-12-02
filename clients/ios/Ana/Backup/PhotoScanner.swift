@@ -1,6 +1,5 @@
 import Foundation
 import Photos
-import UIKit
 import UniformTypeIdentifiers
 
 struct PhotoAlbum: Identifiable, Hashable {
@@ -142,7 +141,7 @@ struct PhotoScanner {
         try checkBatch()
         let thumbnailId = "\(assetId)#thumbnail-v1"
         if try !store.link(batch: batch, item: item, asset: assetId, resource: thumbnailId, modified: modifiedMs),
-            let thumbnailData = try await thumbnail(for: asset) {
+            let thumbnailData = try await PhotoThumbnailRequest.load(for: asset) {
             let metadata = String(decoding: try JSONSerialization.data(withJSONObject: ["thumbnail_of": assetId]), as: UTF8.self)
             try await enqueueResource(id: thumbnailId, role: "thumbnail", filename: "thumbnail.jpg",
                 mimeType: "image/jpeg", metadata: metadata) { output in
@@ -151,23 +150,5 @@ struct PhotoScanner {
             }
         }
         return queued
-    }
-
-    private func thumbnail(for asset: PHAsset) async throws -> Data? {
-        let options = PHImageRequestOptions()
-        options.isNetworkAccessAllowed = true
-        options.deliveryMode = .highQualityFormat
-        return try await withCheckedThrowingContinuation { continuation in
-            PHImageManager.default().requestImage(
-                for: asset,
-                targetSize: CGSize(width: 512, height: 512),
-                contentMode: .aspectFit,
-                options: options
-            ) { image, info in
-                if (info?[PHImageResultIsDegradedKey] as? Bool) == true { return }
-                if let error = info?[PHImageErrorKey] as? Error { continuation.resume(throwing: error) }
-                else { continuation.resume(returning: image?.jpegData(compressionQuality: 0.82)) }
-            }
-        }
     }
 }

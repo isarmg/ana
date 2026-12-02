@@ -61,7 +61,11 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
     val profile = connection.profile
     val scope = rememberCoroutineScope()
     var directory by remember(profile) { mutableStateOf(LocalGalleryDirectory()) }
-    val details = remember(profile) { LocalGalleryDetails() }
+    val details = remember(context, profile) {
+        LocalGalleryDetails<JSONObject>({ it.getString("source_id") }) { ids ->
+            withContext(Dispatchers.IO) { LocalCatalog.items(TransferStore.open(context, profile).handle, ids) }
+        }
+    }
     val gridState = rememberLazyGridState()
     val interactions = remember(profile) { LocalGalleryInteractions<JSONObject> { it.getString("source_id") } }
     val operations = remember(profile) { LocalGalleryOperations() }
@@ -207,7 +211,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
         if (loadedQuery != query) return
         interactions.openEntry(scope, select,
             isCurrent = { query == currentQuery() && entry.id in directory.positions && LocalCatalog.hasAccess(context) },
-            read = { details.resolve(context, profile, entry) },
+            read = { details.resolve(entry) },
             onFailure = { notice = it.message ?: "读取失败" })
     }
     fun submitBackup() {
@@ -257,7 +261,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
             permission.launch(MediaAccess.permissions())
         } else load(scan = true)
     }
-    LaunchedEffect(directory, gridState, thumbnailSize) {
+    LaunchedEffect(directory, details, gridState, thumbnailSize) {
         val effectDirectory = directory
         snapshotFlow { gridState.layoutInfo.visibleItemsInfo.mapNotNull { effectDirectory.positions[it.key] } }
             .distinctUntilChanged().collectLatest { visible ->
@@ -265,7 +269,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                 val first = visible.minOrNull() ?: 0
                 val last = visible.maxOrNull() ?: minOf(23, effectDirectory.entries.lastIndex)
                 try {
-                    details.warm(context, profile, effectDirectory, first, last)
+                    details.warm(effectDirectory, first, last)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {

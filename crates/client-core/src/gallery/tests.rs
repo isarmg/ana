@@ -105,11 +105,12 @@ fn cached_page_returns_saved_order_and_rejects_digestless_rows_without_writing()
     let missing = Uuid::from_u128(2);
     let last = Uuid::from_u128(1);
     let first_summary = resource_asset(first, false, "a".repeat(64));
+    let updated_first = resource_asset(first, true, "a".repeat(64));
     let last_summary = resource_asset(last, false, "b".repeat(64));
     call(
         &client,
         json!({"op":"save_page","query_key":"photos","cursor":null,"next_cursor":"next",
-        "items":[first_summary,asset(missing,false),last_summary,first_summary]}),
+        "items":[first_summary,asset(missing,false),last_summary,updated_first]}),
     )
     .unwrap();
     client
@@ -129,10 +130,10 @@ fn cached_page_returns_saved_order_and_rejects_digestless_rows_without_writing()
     };
     assert_eq!(
         read().unwrap(),
-        json!({"items":[first_summary,last_summary,first_summary],"next_cursor":"next"})
+        json!({"items":[updated_first,last_summary,updated_first],"next_cursor":"next"})
     );
 
-    let mut digestless = first_summary.clone();
+    let mut digestless = updated_first;
     digestless["resources"][0]
         .as_object_mut()
         .unwrap()
@@ -386,8 +387,9 @@ fn snapshot_and_event_application_are_atomic_and_restartable() {
     )
     .unwrap();
     call(&c,json!({"op":"save_page","query_key":"all","cursor":null,"next_cursor":null,"items":[asset(id,false)]})).unwrap();
-    // A mismatched second summary rolls back the first and retains the cursor.
+    // Validate every summary before changing the cached rows or their revision.
     let events = vec![event(11, id), event(12, second_id)];
+    let revision = transfer_snapshot(&c, None)["revision"].clone();
     for assets in [
         json!({(id.to_string()):asset(id,true),(second_id.to_string()):asset(id,true)}),
         json!({(id.to_string()):asset(id,true)}),
@@ -397,6 +399,10 @@ fn snapshot_and_event_application_are_atomic_and_restartable() {
     ] {
         assert!(call(&c, sync_page(10, 12, events.clone(), assets)).is_err());
     }
+    assert_eq!(
+        transfer_snapshot(&c, revision.as_str()),
+        json!({"revision":revision})
+    );
     assert_eq!(call(&c, json!({"op":"state"})).unwrap()["sequence"], 10);
     assert_eq!(
         call(
@@ -502,6 +508,56 @@ fn sync_compares_canonical_keys_in_uuid_byte_order() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(stored, [lower.to_string(), higher.to_string()]);
+}
+
+#[test]
+fn sync_applies_upserts_and_deletions_across_write_pages() {
+    let root = tempfile::tempdir().unwrap();
+    let client = open(&root.path().join("client.sqlite"));
+    call(&client, json!({"op":"begin_snapshot","sequence":0})).unwrap();
+    let total = WRITE_PAGE_ROWS * 2 + 2;
+    let ids: Vec<_> = (1..=total).map(|i| Uuid::from_u128(i as u128)).collect();
+    let initial: Vec<_> = ids.iter().map(|&id| asset(id, false)).collect();
+    call(
+        &client,
+        json!({"op":"snapshot_page","items":initial,"cursor":null,"next_cursor":null}),
+    )
+    .unwrap();
+
+    let mut summaries = serde_json::Map::new();
+    let mut kept = Vec::new();
+    let mut events = Vec::new();
+    for (i, &id) in ids.iter().enumerate() {
+        let mut change = event((i + 1) as i64, id);
+        let summary = if i % 2 == 0 {
+            let summary = asset(id, true);
+            kept.push(summary.clone());
+            summary
+        } else {
+            change["operation"] = json!("delete");
+            Value::Null
+        };
+        summaries.insert(id.to_string(), summary);
+        events.push(change);
+    }
+    call(
+        &client,
+        sync_page(0, total as i64, events, Value::Object(summaries)),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&client, json!({"op":"state"})).unwrap()["sequence"],
+        total
+    );
+    let mut connection = client.lock_connection().unwrap();
+    let stored = connection
+        .prepare("SELECT summary FROM gallery_assets ORDER BY asset_id")
+        .unwrap()
+        .query_map(params![], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(|value| serde_json::from_str::<Value>(&value.unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(stored, kept);
 }
 
 #[test]
@@ -884,6 +940,29 @@ fn identical_visible_patches_keep_revision_but_changes_are_visible_on_both_handl
     assert_unchanged(&removed);
     update(vec![renamed], vec![]);
     assert_eq!(directory(&reader, None, None, false)[0]["name"], "renamed");
+
+    let before_rejected = revisions();
+    let mut items: Vec<_> = (2..=WRITE_PAGE_ROWS + 2).map(local_asset).collect();
+    items.last_mut().unwrap()["size"] = json!(u64::MAX);
+    assert!(matches!(
+        call(
+            &writer,
+            json!({"op":"patch_catalog","items":items,"removed_source_ids":[source_id]})
+        ),
+        Err(ClientError::Database(sqlx::Error::Encode(_)))
+    ));
+    assert_unchanged(&before_rejected);
+    assert_eq!(
+        directory(&reader, None, None, false)
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        directory(&reader, None, None, false)[0]["source_id"],
+        source_id
+    );
 }
 
 #[test]

@@ -668,6 +668,46 @@ fn conditional_revision_does_not_reuse_a_snapshot_across_clients() {
 }
 
 #[test]
+fn duplicate_exports_keep_revision_while_new_ownership_invalidates_it() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("client.sqlite");
+    let source = root.path().join("photo.jpg");
+    let client = Client::open(&db, config()).unwrap();
+    let reader = Client::open(&db, config()).unwrap();
+    let clients = [&client, &reader];
+    let batch = batch(&client);
+    let id = client.enqueue(resource(&source, Some(&batch))).unwrap();
+    let revisions = || {
+        clients.map(|client| {
+            client.presentation_snapshot_if_changed(None, None).unwrap()["revision"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+    };
+    let assert_pinned = |known: &[String; 2]| {
+        for (client, revision) in clients.into_iter().zip(known) {
+            assert_eq!(
+                client
+                    .presentation_snapshot_if_changed(Some(revision), None)
+                    .unwrap(),
+                json!({"revision":revision})
+            );
+        }
+    };
+    let manual = revisions();
+    assert_eq!(client.enqueue(resource(&source, Some(&batch))).unwrap(), id);
+    assert_pinned(&manual);
+
+    assert_eq!(client.enqueue(resource(&source, None)).unwrap(), id);
+    let automatic = revisions();
+    assert_ne!(manual[0], automatic[0]);
+    assert_ne!(manual[1], automatic[1]);
+    assert_eq!(client.enqueue(resource(&source, None)).unwrap(), id);
+    assert_pinned(&automatic);
+}
+
+#[test]
 fn clearing_completed_batch_preserves_receipts_originals_and_other_batches_after_restart() {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("client.sqlite");

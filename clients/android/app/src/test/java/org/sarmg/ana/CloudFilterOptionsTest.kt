@@ -8,20 +8,23 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
 import java.io.Closeable
 import java.io.IOException
 
 class CloudFilterOptionsTest {
-    private class Source(private val option: suspend (String) -> String = { "Updated $it" }) : CloudGallerySource {
+    private class Source : CloudGallerySource {
         val photoRequests = mutableListOf<String?>()
         val optionRequests = mutableListOf<String>()
+        var option: suspend (String) -> String = { "Updated $it" }
+        var photoFailure: IOException? = null
 
         override suspend fun page(cursor: String?, trash: Boolean, favorite: Boolean,
             album: String?, filters: CloudFilters): RemoteLibrary.Page {
             photoRequests += cursor
+            photoFailure?.let { throw it }
             val photo = RemoteAsset(cursor ?: "first", 0L, "photo", false, false, false, emptyList(), emptyList())
             return RemoteLibrary.Page(listOf(photo), if (cursor == null) "next" else null)
         }
@@ -38,16 +41,13 @@ class CloudFilterOptionsTest {
 
     private class Fixture : Closeable {
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val source = Source()
         val options = CloudFilterOptions(scope)
-        val photos = mutableListOf<String>()
-        var generation = 0
+        val pagination = CloudGalleryPagination(source, options)
+        val photos get() = pagination.assets.map(RemoteAsset::id)
+        private val query = CloudGalleryQuery(false, false, null, PhotoDiscovery.TIMELINE, CloudFilters())
 
-        suspend fun load(source: Source, cursor: String? = null) {
-            val requestGeneration = generation
-            options.loadPage(source, firstPage = cursor == null, isCurrent = { requestGeneration == generation }, fetch = {
-                page(cursor, trash = false, favorite = false, album = null, filters = CloudFilters())
-            }) { page -> photos += page.items.map(RemoteAsset::id) }
-        }
+        suspend fun load(reset: Boolean = true) = pagination.load(query, reset)
 
         fun labels() = (options.albums + options.devices + options.tags).toMap()
         override fun close() = scope.cancel()
@@ -57,7 +57,8 @@ class CloudFilterOptionsTest {
         Fixture().use { fixture ->
             val album = CompletableDeferred<String>()
             val device = CompletableDeferred<String>()
-            val source = Source { kind ->
+            val source = fixture.source
+            source.option = { kind ->
                 assertEquals("first", fixture.photos.firstOrNull())
                 when (kind) {
                     "albums" -> album.await()
@@ -67,9 +68,9 @@ class CloudFilterOptionsTest {
             }
 
             withTimeout(5_000) {
-                fixture.load(source)
+                assertTrue(fixture.load())
                 assertEquals(listOf("first"), fixture.photos)
-                fixture.load(source, cursor = "next")
+                assertTrue(fixture.load(reset = false))
             }
 
             assertEquals(listOf("first", "next"), fixture.photos)
@@ -87,51 +88,49 @@ class CloudFilterOptionsTest {
     @Test fun eachUnavailableEndpointKeepsItsPriorChoicesAndOtherChoicesRefresh() = runBlocking {
         val kinds = listOf("albums", "devices", "tags")
         for (unavailable in kinds) Fixture().use { fixture ->
-            fixture.load(Source { "Old $it" })
-            val source = Source {
+            val source = fixture.source
+            source.option = { "Old $it" }
+            fixture.load()
+            source.optionRequests.clear()
+            source.option = {
                 if (it == unavailable) throw IOException("Unavailable: $it")
                 "New $it"
             }
 
-            fixture.load(source)
+            fixture.load()
 
             assertEquals(kinds, source.optionRequests)
             assertEquals(kinds.associateWith { if (it == unavailable) "Old $it" else "New $it" }, fixture.labels())
-            assertEquals(listOf("first", "first"), fixture.photos)
+            assertEquals(listOf("first"), fixture.photos)
         }
     }
 
     @Test fun choicesFromAReplacedQueryCannotOverwriteNewerChoices() = runBlocking {
         Fixture().use { fixture ->
             val oldAlbum = CompletableDeferred<String>()
-            val old = Source { if (it == "albums") oldAlbum.await() else "Obsolete $it" }
-            fixture.load(old)
-            assertEquals(listOf("albums"), old.optionRequests)
+            val source = fixture.source
+            source.option = { if (it == "albums") oldAlbum.await() else "Obsolete $it" }
+            fixture.load()
+            assertEquals(listOf("albums"), source.optionRequests)
 
-            fixture.generation++
-            val current = Source()
-            fixture.load(current)
+            source.option = { "Updated $it" }
+            fixture.load()
             val expected = mapOf("albums" to "Updated albums", "devices" to "Updated devices", "tags" to "Updated tags")
             assertEquals(expected, fixture.labels())
             oldAlbum.complete("Obsolete albums")
 
             assertEquals(expected, fixture.labels())
-            assertEquals(listOf("albums"), old.optionRequests)
+            assertEquals(listOf("albums", "albums", "devices", "tags"), source.optionRequests)
         }
     }
 
     @Test fun aPageFailureDoesNotStartFilterRequests() = runBlocking {
         Fixture().use { fixture ->
-            val source = Source()
-            try {
-                fixture.options.loadPage(source, firstPage = true, isCurrent = { true }, fetch = {
-                    throw IOException("Photo page failed")
-                }) { fail("Failed pages must not publish") }
-                fail("The page error must reach the gallery")
-            } catch (failure: IOException) {
-                assertEquals("Photo page failed", failure.message)
-            }
-            assertTrue(source.optionRequests.isEmpty())
+            fixture.source.photoFailure = IOException("Photo page failed")
+            assertFalse(fixture.load())
+            assertEquals("Photo page failed", fixture.pagination.loadError)
+            assertTrue(fixture.photos.isEmpty())
+            assertTrue(fixture.source.optionRequests.isEmpty())
         }
     }
 }

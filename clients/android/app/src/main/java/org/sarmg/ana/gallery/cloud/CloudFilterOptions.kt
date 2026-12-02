@@ -16,20 +16,7 @@ internal class CloudFilterOptions(private val scope: CoroutineScope) {
     var tags by mutableStateOf<List<Pair<String, String>>>(emptyList())
         private set
 
-    suspend fun loadPage(
-        source: CloudGallerySource,
-        firstPage: Boolean,
-        isCurrent: () -> Boolean,
-        fetch: suspend CloudGallerySource.() -> RemoteLibrary.Page,
-        publish: (RemoteLibrary.Page) -> Unit,
-    ) {
-        val page = source.fetch()
-        if (!isCurrent()) return
-        publish(page)
-        if (firstPage) scope.launch { refresh(source, isCurrent) }
-    }
-
-    private suspend fun refresh(source: CloudGallerySource, isCurrent: () -> Boolean) {
+    fun refresh(source: CloudGallerySource, isCurrent: () -> Boolean) = scope.launch {
         suspend fun update(read: suspend () -> List<Pair<String, String>>, apply: (List<Pair<String, String>>) -> Unit) {
             if (!isCurrent()) return
             try {

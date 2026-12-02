@@ -26,7 +26,8 @@ final class BackupCoordinator: ObservableObject {
     var profile: String { accounts.profile }
 
     @Published var status = "请配置备份账户，或选择要备份的媒体"
-    @Published private(set) var running = false
+    @Published private var backupTask: Task<Bool, Never>?
+    var running: Bool { backupTask != nil }
     @Published private(set) var backupPreferences: BackupPreferences
     @Published var albums: [PhotoAlbum] = []
     @Published var showingTrash = false
@@ -91,6 +92,7 @@ final class BackupCoordinator: ObservableObject {
         transferRefreshPending = false
         transferRefreshTask?.cancel(); transferRefreshTask = nil
         pendingForegroundRun = nil
+        backupTask?.cancel()
         galleryPages.reset()
         uploader?.cancel(); uploader = nil
         downloadTask?.cancel(); downloadTask = nil
@@ -489,19 +491,18 @@ final class BackupCoordinator: ObservableObject {
     }
     func runBackup(automatic: Bool = false) async {
         pendingForegroundRun = automatic ? .foregroundAutomatic : (pendingForegroundRun ?? .manual)
-        await startPendingForegroundRun()?.value
+        _ = await startPendingForegroundRun()?.value
     }
 
     @discardableResult
-    private func startPendingForegroundRun() -> Task<Void, Never>? {
+    private func startPendingForegroundRun() -> Task<Bool, Never>? {
         guard !running, pendingForegroundRun != nil else { return nil }
-        running = true
-        return Task {
-            defer { finishBackupRun() }
-            while let run = pendingForegroundRun {
+        return startBackup { [self] in
+            while !Task.isCancelled, let run = pendingForegroundRun {
                 pendingForegroundRun = nil
                 _ = await performBackupRun(run)
             }
+            return !Task.isCancelled
         }
     }
 
@@ -510,13 +511,26 @@ final class BackupCoordinator: ObservableObject {
         let eligible = scheduleBackgroundRun()
         guard !Task.isCancelled else { return false }
         guard eligible, !running else { return true }
-        running = true
-        defer { finishBackupRun() }
-        return await performBackupRun(.background)
+        let task = startBackup { await self.performBackupRun(.background) }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func startBackup(_ work: @escaping @MainActor () async -> Bool) -> Task<Bool, Never> {
+        let task = Task {
+            defer { finishBackupRun() }
+            guard !Task.isCancelled else { return false }
+            return await work()
+        }
+        backupTask = task
+        return task
     }
 
     private func finishBackupRun() {
-        running = false
+        backupTask = nil
         startPendingForegroundRun()
     }
 

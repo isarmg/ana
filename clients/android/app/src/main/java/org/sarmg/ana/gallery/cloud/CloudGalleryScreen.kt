@@ -25,7 +25,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.*
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -50,23 +49,17 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     onConfigFailure: (String) -> Unit, onDownload: (List<RemoteAsset>) -> Int) {
     val scope = rememberCoroutineScope()
     val api = source.api
-    val assets = remember(profile) { mutableStateListOf<RemoteAsset>() }
-    val assetIds = remember(profile) { HashSet<String>() }
-    var cursor by remember(profile) { mutableStateOf<String?>(null) }
-    var started by remember(profile) { mutableStateOf(false) }
-    var loading by remember(profile) { mutableStateOf(false) }
-    var notice by remember(profile) { mutableStateOf("") }
-    var loadError by remember(profile) { mutableStateOf<String?>(null) }
+    val pagination = remember(profile, source) { CloudGalleryPagination(source, CloudFilterOptions(scope)) }
+    val assets = pagination.assets
     var trash by remember(profile) { mutableStateOf(false) }
     var discovery by rememberSaveable(profile) { mutableStateOf(PhotoDiscovery.TIMELINE) }
-    var today by remember(profile) { mutableStateOf(LocalDate.now(ZoneOffset.UTC)) }
     val mode = if (trash) PhotoDiscovery.TIMELINE else discovery
     var locationAccess by remember { mutableStateOf(hasMediaLocationAccess(context)) }
     val locationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         locationAccess = it
     }
     var favorites by remember(profile) { mutableStateOf(false) }
-    val filterOptions = remember(profile, scope) { CloudFilterOptions(scope) }
+    val filterOptions = pagination.options
     var albumId by remember(profile) { mutableStateOf<String?>(null) }
     var filterMenu by remember { mutableStateOf<String?>(null) }
     var optionsMenu by remember { mutableStateOf(false) }
@@ -76,7 +69,6 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     var filters by remember(profile) { mutableStateOf(CloudFilters()) }
     var downloadConfirmation by remember(profile) { mutableStateOf<List<RemoteAsset>?>(null) }
     var dateRange by remember { mutableStateOf(false) }
-    var generation by remember(profile) { mutableIntStateOf(0) }
     var selectionGeneration by remember(profile) { mutableIntStateOf(0) }
     var selecting by remember(profile) { mutableStateOf(false) }
     var selectingAll by remember(profile) { mutableStateOf(false) }
@@ -110,33 +102,12 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
         if (end) selecting = false
     }
     fun toggle(asset: RemoteAsset) { if (selectingAll) return; selection = if (asset.id in selection) selection - asset.id else selection + asset.id }
-    val seen = remember(profile) { mutableSetOf<String>() }
+    fun currentQuery() = CloudGalleryQuery(trash, favorites, albumId,
+        if (trash) PhotoDiscovery.TIMELINE else discovery, filters)
     suspend fun loadPage(reset: Boolean) {
-        if (!reset && (loading || (started && cursor == null))) return
-        if (reset) {
-            generation++; seen.clear(); assetIds.clear(); assets.clear(); cursor = null; started = false; loadError = null
-            today = LocalDate.now(ZoneOffset.UTC)
-        }
-        val requestGeneration = generation
-        val requestCursor = cursor
-        val requestTrash = trash; val requestFavorites = favorites; val requestAlbum = albumId
-        val requestFilters = (if (requestTrash) PhotoDiscovery.TIMELINE else discovery).filters(filters, today)
-        loading = true
         try {
-            filterOptions.loadPage(source, firstPage = reset, isCurrent = { requestGeneration == generation }, fetch = {
-                page(requestCursor, requestTrash, requestFavorites, requestAlbum, requestFilters)
-            }) { page ->
-                check(page.nextCursor == null || (page.nextCursor != requestCursor && page.nextCursor !in seen)) { "分页游标重复，请重试" }
-                page.nextCursor?.let { seen.add(it) }
-                assets.addAll(page.items.filter { assetIds.add(it.id) })
-                cursor = page.nextCursor; started = true; loadError = null
-                notice = if (page.cached) "正在显示离线缓存" else ""
-            }
-        } catch (error: CancellationException) { throw error }
-        catch (error: ConfigStorageException) { onConfigFailure(error.message ?: "本地配置不可用") }
-        catch (error: Exception) {
-            if (requestGeneration == generation) { loadError = error.message ?: "加载失败"; notice = loadError.orEmpty() }
-        } finally { if (requestGeneration == generation) loading = false }
+            pagination.load(currentQuery(), reset)
+        } catch (error: ConfigStorageException) { onConfigFailure(error.message ?: "本地配置不可用") }
     }
     fun load(reset: Boolean) {
         scope.launch { loadPage(reset) }
@@ -148,21 +119,12 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
         selecting = true; selectingAll = true
         selectAllJob = scope.launch {
             try {
-                while (loading) delay(100)
-                if (stamp != selectionGeneration) return@launch
-                if (!started) {
-                    loadPage(true)
-                    check(loadError == null) { loadError.orEmpty() }
+                if (pagination.loadRemaining(currentQuery()) && stamp == selectionGeneration) {
+                    selection = selection + assets.filter { group == null || groupLabel(it) == group }.map { it.id }
                 }
-                while (cursor != null) {
-                    if (stamp != selectionGeneration) return@launch
-                    val previous = cursor
-                    loadPage(false)
-                    check(loadError == null && cursor != previous) { loadError ?: "分页游标未前进" }
-                }
-                if (stamp == selectionGeneration) selection = selection + assets.filter { group == null || groupLabel(it) == group }.map { it.id }
             } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { if (stamp == selectionGeneration) notice = error.message ?: "全选失败" }
+            catch (error: ConfigStorageException) { onConfigFailure(error.message ?: "本地配置不可用") }
+            catch (error: Exception) { if (stamp == selectionGeneration) pagination.notice = error.message ?: "全选失败" }
             finally { if (stamp == selectionGeneration) selectingAll = false }
         }
     }
@@ -193,7 +155,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
                 val message = error.message ?: "更新失败"
-                if (requestPreview == previewGeneration) previewError = message else notice = message
+                if (requestPreview == previewGeneration) previewError = message else pagination.notice = message
             }
         }
     }
@@ -207,7 +169,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
             if (event == Lifecycle.Event.ON_RESUME) {
                 foreground = true
                 locationAccess = hasMediaLocationAccess(context)
-                if (started && !loading && selected == null && !selecting) load(true)
+                if (pagination.started && !pagination.loading && selected == null && !selecting) load(true)
             } else if (event == Lifecycle.Event.ON_PAUSE) foreground = false
         }
         lifecycle.addObserver(observer)
@@ -215,8 +177,8 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     }
     // Synchronization can finish after a preview/selection opens. Preserve the
     // change until the gallery is idle instead of clearing an active pager.
-    LaunchedEffect(refreshPending, foreground, loading, selected, selecting) {
-        if (refreshPending && foreground && !loading && selected == null && !selecting) {
+    LaunchedEffect(refreshPending, foreground, pagination.loading, selected, selecting) {
+        if (refreshPending && foreground && !pagination.loading && selected == null && !selecting) {
             refreshPending = false
             load(true)
         }
@@ -224,18 +186,18 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     LaunchedEffect(source, profile) {
         while (true) {
             delay(30_000)
-            if (foreground && !loading && selected == null && !selecting) {
+            if (foreground && !pagination.loading && selected == null && !selecting) {
                 try {
                     source.synchronize { withContext(Dispatchers.Main.immediate) { refreshPending = true } }
                 }
                 catch (error: CancellationException) { throw error }
                 catch (error: ConfigStorageException) { onConfigFailure(error.message ?: "本地配置不可用") }
-                catch (error: Exception) { notice = "图库缓存待同步：${error.message}" }
+                catch (error: Exception) { pagination.notice = "图库缓存待同步：${error.message}" }
             }
         }
     }
     Box(Modifier.fillMaxSize()) {
-        PullToRefreshBox(isRefreshing = loading && assets.isEmpty(), onRefresh = { if (!selecting) load(true) }) {
+        PullToRefreshBox(isRefreshing = pagination.loading && assets.isEmpty(), onRefresh = { if (!selecting) load(true) }) {
             LazyVerticalGrid(columns = GridCells.Fixed(gridColumns), modifier = Modifier.fillMaxSize().testTag("cloud.grid")
                 .galleryGridPinch(gridColumns) { gridColumns = it; preferences.edit().putInt("columns", it).apply() },
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 64.dp, bottom = if (selecting) 56.dp else 12.dp),
@@ -271,14 +233,14 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
                         if (hasFilters) TextButton(shape = AppShapes.control, onClick = { favorites = false; albumId = null; filters = CloudFilters(); resetSelection(); load(true) }) { Text("清除筛选") }
                     }
                 }
-                if (trash || notice.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
-                    Text(if (notice.isNotEmpty()) notice else "回收站", style = MaterialTheme.typography.bodySmall)
+                if (trash || pagination.notice.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                    Text(if (pagination.notice.isNotEmpty()) pagination.notice else "回收站", style = MaterialTheme.typography.bodySmall)
                 }
-                if (assets.isEmpty() && !loading) item(span = { GridItemSpan(maxLineSpan) }) {
+                if (assets.isEmpty() && !pagination.loading) item(span = { GridItemSpan(maxLineSpan) }) {
                     Column(Modifier.fillMaxWidth().padding(vertical = 36.dp), horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         val empty = when {
-                            loadError != null -> "云端图库加载失败"
+                            pagination.loadError != null -> "云端图库加载失败"
                             trash -> "回收站为空"
                             hasFilters -> "没有符合条件的照片"
                             mode == PhotoDiscovery.MEMORIES -> "往年这个月没有备份的照片或视频"
@@ -286,10 +248,10 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
                             else -> "云端还没有照片"
                         }
                         Text(empty, style = MaterialTheme.typography.titleMedium)
-                        if (loadError != null || trash || hasFilters) Button(shape = AppShapes.control, onClick = {
-                            if (loadError == null) { trash = false; favorites = false; albumId = null; filters = CloudFilters(); resetSelection() }
+                        if (pagination.loadError != null || trash || hasFilters) Button(shape = AppShapes.control, onClick = {
+                            if (pagination.loadError == null) { trash = false; favorites = false; albumId = null; filters = CloudFilters(); resetSelection() }
                             load(true)
-                        }) { Text(if (loadError != null) "重试" else "返回全部照片") }
+                        }) { Text(if (pagination.loadError != null) "重试" else "返回全部照片") }
                     }
                 }
                 groups.forEach { (month, group) ->
@@ -314,7 +276,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
                             RemoteImage(context, api, profile, asset, false, Modifier.fillMaxSize().clip(AppShapes.photo)
                                 .then(if (checked) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, AppShapes.photo) else Modifier))
                             if (mode == PhotoDiscovery.MEMORIES &&
-                                cloudCaptureInstant(asset.createdAtMs)?.atZone(ZoneOffset.UTC)?.dayOfMonth == today.dayOfMonth) {
+                                cloudCaptureInstant(asset.createdAtMs)?.atZone(ZoneOffset.UTC)?.dayOfMonth == pagination.today.dayOfMonth) {
                                 Text("往年今日", Modifier.align(Alignment.TopStart).padding(5.dp)
                                     .background(Color.Black.copy(alpha = 0.6f), AppShapes.control).padding(horizontal = 7.dp, vertical = 3.dp),
                                     color = Color.White, style = MaterialTheme.typography.labelSmall)
@@ -327,9 +289,9 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
                         }
                     }
                 }
-                if (cursor != null) item(span = { GridItemSpan(maxLineSpan) }) {
-                    LaunchedEffect(cursor, selectingAll) { if (!selectingAll && !loading) load(false) }
-                    TextButton(shape = AppShapes.control, onClick = { load(false) }, enabled = !loading && !selectingAll) { Text("加载更多") }
+                if (pagination.cursor != null) item(span = { GridItemSpan(maxLineSpan) }) {
+                    LaunchedEffect(pagination.cursor, selectingAll) { if (!selectingAll && !pagination.loading) load(false) }
+                    TextButton(shape = AppShapes.control, onClick = { load(false) }, enabled = !pagination.loading && !selectingAll) { Text("加载更多") }
                 }
             }
         }
@@ -393,7 +355,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
                             if (api != null) scope.launch {
                                 try { duplicateGroups = withContext(Dispatchers.IO) { api.duplicateGroups() } }
                                 catch (error: CancellationException) { throw error }
-                                catch (error: Exception) { notice = error.message ?: "重复项加载失败" }
+                                catch (error: Exception) { pagination.notice = error.message ?: "重复项加载失败" }
                             }
                         })
                     }
@@ -401,7 +363,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
                 GalleryToolbarButton("选择", onClick = { selecting = true }, enabled = assets.isNotEmpty(), modifier = Modifier.testTag("cloud.select"))
             }
         }
-        if (loading || selectingAll) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(start = 16.dp, end = 16.dp, top = 56.dp))
+        if (pagination.loading || selectingAll) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(start = 16.dp, end = 16.dp, top = 56.dp))
         if (selecting) Row(Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically) {
             Text("已选 ${selection.size} 项", modifier = Modifier.testTag("cloud.selection-count"), style = MaterialTheme.typography.titleSmall)
@@ -432,7 +394,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     }
     selected?.let { index ->
         api?.let { connection ->
-            PhotoViewerScreen(context, connection, profile, assets.toList(), index, onClose = { setPreview(null) },
+            PhotoViewerScreen(context, connection, profile, pagination.snapshot(), index, onClose = { setPreview(null) },
                 errorMessage = previewError, onErrorDismiss = { previewError = null },
                 onSave = { asset -> download(listOf(asset)) },
                 onFavorite = { asset -> updatePreview { connection.updateAsset(asset.id, favorite = !asset.favorite) } },

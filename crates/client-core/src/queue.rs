@@ -168,13 +168,15 @@ impl Client {
             .as_ref()
             .map_or_else(|| Uuid::new_v4().to_string(), |row| row.id.clone());
         let now = now_ms();
+        // Re-enqueueing an unchanged export must not invalidate revision pins.
         tx.execute(
             "INSERT INTO jobs (id, source_asset_id, source_resource_id, media_kind, role, file_path,
                 filename, mime_type, source_created_at_ms, modified_ms, source_size, metadata_json,
                 remove_source_after_prepare, state, updated_at_ms, automatic)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'discovered', ?14, ?15)
              ON CONFLICT(source_asset_id, source_resource_id, modified_ms, source_size) DO UPDATE SET
-                automatic = CASE WHEN ?16 THEN 0 ELSE MAX(jobs.automatic, excluded.automatic) END",
+                automatic = NOT ?16
+             WHERE (?16 AND jobs.automatic=1) OR (excluded.automatic=1 AND jobs.automatic=0)",
             params![id, input.source_asset_id, input.source_resource_id, input.media_kind, input.role,
                 input.file_path, input.filename, input.mime_type, input.source_created_at_ms,
                 input.modified_ms, input.source_size, input.metadata_json, input.remove_source_after_prepare,

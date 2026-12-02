@@ -125,40 +125,56 @@ final class BackupSchedulingTests: XCTestCase {
         await coordinator.refreshTransfers().value
     }
 
-    @MainActor func testPendingForegroundRunDoesNotCrossCredentialChanges() async throws {
-        let old = account()
-        var new = old
-        let device = try XCTUnwrap(old.active?.device)
-        new.signIn(AccountSession(device: device, bearerToken: "replacement-token"))
-        defer { cleanUp(old) }
-        let started = expectation(description: "old account started")
-        var release: CheckedContinuation<Void, Never>?
-        defer { release?.resume() }
-        var generations: [Int] = []
-        var runs: [BackupRun] = []
-        let coordinator = BackupCoordinator(accounts: old, backupWork: { coordinator, run in
-            generations.append(coordinator.gallerySyncIdentity.generation)
-            runs.append(run)
-            guard runs.count == 1 else { return }
-            await withCheckedContinuation { continuation in
-                release = continuation
-                started.fulfill()
+    @MainActor func testReplacingCredentialsCancelsBackupAndStartsOnlyFreshWork() async throws {
+        for initial in [BackupRun.manual, .background] {
+            let old = account()
+            var new = old
+            let device = try XCTUnwrap(old.active?.device)
+            new.signIn(AccountSession(device: device, bearerToken: "replacement-token"))
+            defer { cleanUp(old) }
+            let started = expectation(description: "old backup started")
+            let interrupted = expectation(description: "old backup wait was cancelled")
+            let replacement = expectation(description: "new backup started")
+            var generations: [Int] = []
+            var runs: [BackupRun] = []
+            let coordinator = BackupCoordinator(accounts: old, backupWork: { coordinator, run in
+                generations.append(coordinator.gallerySyncIdentity.generation)
+                runs.append(run)
+                if runs.count == 1 {
+                    started.fulfill()
+                    do { try await Task.sleep(for: .seconds(8)) }
+                    catch is CancellationError {
+                        interrupted.fulfill()
+                        throw CancellationError()
+                    }
+                    XCTFail("Replacing credentials should interrupt the old wait")
+                } else {
+                    XCTAssertFalse(Task.isCancelled)
+                    replacement.fulfill()
+                }
+            }, replaceBackgroundRequest: { _ in })
+            if initial == .background { enableAutomaticBackup(coordinator) }
+
+            let oldWork = Task {
+                if initial == .background {
+                    let completed = await coordinator.runScheduledBackup()
+                    XCTAssertFalse(completed)
+                } else {
+                    await coordinator.runBackup()
+                }
             }
-        }, replaceBackgroundRequest: { _ in })
+            await fulfillment(of: [started], timeout: 2)
+            await coordinator.runBackup(automatic: true)
+            coordinator.applyAccountState(new)
+            await coordinator.runBackup()
+            await fulfillment(of: [interrupted, replacement], timeout: 2)
+            await oldWork.value
 
-        let foreground = Task { await coordinator.runBackup() }
-        await fulfillment(of: [started], timeout: 2)
-        await coordinator.runBackup(automatic: true)
-        coordinator.applyAccountState(new)
-        await coordinator.runBackup()
-        release?.resume()
-        release = nil
-        await foreground.value
-
-        XCTAssertEqual(coordinator.profile, old.profile)
-        XCTAssertEqual(generations, [0, 1])
-        XCTAssertEqual(runs, [.manual, .manual])
-        await coordinator.refreshTransfers().value
+            XCTAssertEqual(coordinator.profile, old.profile)
+            XCTAssertEqual(generations, [0, 1])
+            XCTAssertEqual(runs, [initial, .manual])
+            await coordinator.refreshTransfers().value
+        }
     }
 
     @MainActor func testCancelledInFlightUploadRecordsRetryBeforePropagating() async throws {
