@@ -205,10 +205,13 @@ if args[:2] == ['simctl', 'privacy'] and os.environ['FAIL_RESET']:
 
 
 class PhotoFixtureWriterTests(unittest.TestCase):
-    def test_only_the_simulator_test_runner_receives_add_only_access(self):
+    def setUp(self):
         spec = importlib.util.spec_from_file_location("ui", ROOT / 'scripts/ios/test-ios-ui.py')
-        ui = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(ui)
+        self.ui = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.ui)
+
+    def test_only_the_simulator_test_runner_receives_add_only_access(self):
+        ui = self.ui
         with tempfile.TemporaryDirectory() as temporary:
             runner = Path(temporary)
             info_path = runner / 'Info.plist'
@@ -234,9 +237,7 @@ class PhotoFixtureWriterTests(unittest.TestCase):
             self.assertNotIn('NSPhotoLibraryUsageDescription', info)
 
     def test_shards_use_complementary_xcode_filters_without_mixing_precedence(self):
-        spec = importlib.util.spec_from_file_location("ui", ROOT / 'scripts/ios/test-ios-ui.py')
-        ui = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(ui)
+        ui = self.ui
         navigation, include = ui.test_filters('navigation')
         gallery, exclude = ui.test_filters('gallery')
         self.assertEqual(navigation, ['-only-testing:' + test for test in include['include']])
@@ -245,7 +246,30 @@ class PhotoFixtureWriterTests(unittest.TestCase):
         self.assertEqual(include['include'], exclude['exclude'])
         self.assertTrue(include['include'])
         self.assertNotIn('AnaUITests/NavigationTests/testLoginRemainsReachableFromGalleryAndSettings', include['include'])
+        self.assertNotIn('AnaUITests/NavigationTests/testGalleryAutoRefreshesAfterSystemPhotoLibraryChanges', include['include'])
         self.assertEqual(ui.test_filters(None), (['-only-testing:AnaUITests'], None))
+
+    def test_navigation_uses_xcode_install_without_preparing_the_fixture_writer(self):
+        ui = self.ui
+        with tempfile.TemporaryDirectory() as temporary:
+            result = Path(temporary) / 'TestResults.xcresult'
+            for shard in ([], ['gallery'], ['navigation']):
+                with self.subTest(shard=shard):
+                    argv = ['test-ios-ui.py', 'test-device', str(result), *shard]
+                    with mock.patch.object(sys, 'argv', argv), \
+                         mock.patch.object(ui, 'prepare_fixture_writer') as prepare_writer, \
+                         mock.patch.object(ui.subprocess, 'run') as run, mock.patch('builtins.print'):
+                        run.return_value.returncode = 9
+                        self.assertEqual(ui.main(), 9)
+                    if shard == ['navigation']:
+                        prepare_writer.assert_not_called()
+                    else:
+                        prepare_writer.assert_called_once_with(
+                            'test-device', Path('clients/ios/DerivedData/Build/Products/Debug-iphonesimulator/AnaUITests-Runner.app'))
+                    run.assert_called_once()
+                    command = run.call_args.args[0]
+                    self.assertEqual(command[0], 'xcodebuild')
+                    self.assertEqual(command[-1], 'test-without-building')
 
 
 class WorkflowTests(unittest.TestCase):

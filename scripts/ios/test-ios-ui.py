@@ -67,7 +67,8 @@ def main():
     if selection:
         args.result_bundle.with_suffix(".tests.json").write_text(json.dumps(selection) + "\n")
         print(f"{args.shard} Xcode filters: {' '.join(selectors)}", flush=True)
-    prepare_fixture_writer(args.simulator, runner)
+    if args.shard != "navigation":
+        prepare_fixture_writer(args.simulator, runner)
     return subprocess.run(command + selectors + [
         "-resultBundlePath", str(args.result_bundle), "-collect-test-diagnostics", "never",
         "-parallel-testing-enabled", "NO", "test-without-building",
