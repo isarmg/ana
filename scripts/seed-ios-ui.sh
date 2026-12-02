@@ -3,8 +3,8 @@ set -euo pipefail
 simulator_udid="${1:?Expected simulator UDID}"
 mode="${2:-all}"
 case "$mode" in
-  all|media|reset) ;;
-  *) echo 'Expected all, media, or reset' >&2; exit 2 ;;
+  all|media|light|reset) ;;
+  *) echo 'Expected all, media, light, or reset' >&2; exit 2 ;;
 esac
 [[ $# -le 2 ]] || exit 2
 # Observe the real PhotoKit import phases without changing their order or inputs.
@@ -20,7 +20,7 @@ if [[ "$mode" != reset ]]; then
 # Use deterministic generated photos; no personal media enters test artifacts.
 fixture_dir="${RUNNER_TEMP:?}/ana-layout-photos"
 mkdir -p "$fixture_dir"
-timed_phase generate-photos python3 - "$fixture_dir" <<'PY'
+timed_phase generate-photos python3 - "$fixture_dir" "$mode" <<'PY'
 from pathlib import Path
 import struct, sys, zlib
 root = Path(sys.argv[1])
@@ -36,26 +36,39 @@ def write_photo(name, color):
 colors = [(62, 126, 160), (196, 139, 74), (86, 143, 112)]
 for index in range(1, 9):
     write_photo(f'layout-photo-{index}.png', colors[(index - 1) % len(colors)])
-for index in range(1, 302):
-    (root / f'gallery-page-{index:03}.png').write_bytes((root / 'layout-photo-1.png').read_bytes())
+if sys.argv[2] != 'light':
+    page = (root / 'layout-photo-1.png').read_bytes()
+    for index in range(1, 302):
+        (root / f'gallery-page-{index:03}.png').write_bytes(page)
 PY
-if ! xcrun simctl list devices booted -j | python3 -c 'import json,sys; target=sys.argv[1]; sys.exit(not any(d["udid"] == target for devices in json.load(sys.stdin)["devices"].values() for d in devices))' "$simulator_udid"; then
-  timed_phase boot xcrun simctl boot "$simulator_udid"
+if [[ "${ANA_IOS_SIMULATOR_READY:-}" != 1 ]]; then
+  if ! xcrun simctl list devices booted -j | python3 -c 'import json,sys; target=sys.argv[1]; sys.exit(not any(d["udid"] == target for devices in json.load(sys.stdin)["devices"].values() for d in devices))' "$simulator_udid"; then
+    timed_phase boot xcrun simctl boot "$simulator_udid"
+  fi
+  timed_phase bootstatus xcrun simctl bootstatus "$simulator_udid" -b
 fi
-timed_phase bootstatus xcrun simctl bootstatus "$simulator_udid" -b
-# Keep larger fixture imports bounded while preserving the filename order.
-gallery_pages=("$fixture_dir"/gallery-page-*.png)
-batch_size=50
-for ((offset=0; offset<${#gallery_pages[@]}; offset+=batch_size)); do
-  timed_phase "import-gallery-pages-$((offset / batch_size + 1))" xcrun simctl addmedia "$simulator_udid" "${gallery_pages[@]:offset:batch_size}"
-done
+if [[ "$mode" != light ]]; then
+  gallery_pages=("$fixture_dir"/gallery-page-*.png)
+  batch_size=50
+  for ((offset=0; offset<${#gallery_pages[@]}; offset+=batch_size)); do
+    timed_phase "import-gallery-pages-$((offset / batch_size + 1))" xcrun simctl addmedia "$simulator_udid" "${gallery_pages[@]:offset:batch_size}"
+  done
+fi
 # The same synthetic H.264 clip exercises local playback on both platforms.
 cp clients/android/app/src/androidTest/assets/video-preview.mp4 "$fixture_dir/layout-video.mp4"
 timed_phase import-video xcrun simctl addmedia "$simulator_udid" "$fixture_dir/layout-video.mp4"
 # Import the remaining fixtures; PhotoKit sorts by asset date, not import order.
+layout_photos=()
 for ((index=8; index>=1; index--)); do
-  timed_phase "import-photo-$index" xcrun simctl addmedia "$simulator_udid" "$fixture_dir/layout-photo-$index.png"
+  if [[ "$mode" == all ]]; then
+    timed_phase "import-photo-$index" xcrun simctl addmedia "$simulator_udid" "$fixture_dir/layout-photo-$index.png"
+  else
+    layout_photos+=("$fixture_dir/layout-photo-$index.png")
+  fi
 done
+if [[ "$mode" != all ]]; then
+  timed_phase import-layout-photos xcrun simctl addmedia "$simulator_udid" "${layout_photos[@]}"
+fi
 fi
 
 # Unit tests launch the host app first, and XCTest can deny its startup prompt.

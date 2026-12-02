@@ -70,6 +70,32 @@ class ResultTests(unittest.TestCase):
             CHECK.check(bundle)
         run.assert_not_called()
 
+    def test_sharded_results_match_each_selected_test_identifier(self):
+        expected = ['AnaUITests/NavigationTests/testLogin', 'AnaUITests/NavigationTests/testSettings()']
+        cases = [
+            {'nodeType': 'Test Case', 'nodeIdentifier': 'NavigationTests/testLogin()', 'result': 'Passed'},
+            {'nodeType': 'Test Case', 'nodeIdentifier': 'testSettings', 'result': 'Passed'},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            for tests, success in [
+                (cases, True),
+                (cases[:1], False),
+                ([cases[0], cases[0]], False),
+                ([cases[0], dict(cases[1], nodeIdentifier='testOther')], False),
+                ([cases[0], dict(cases[1], result='Skipped')], False),
+            ]:
+                detail = {'testNodes': [{'nodeType': 'Test Suite', 'name': 'NavigationTests', 'children': tests}]}
+                with mock.patch.object(CHECK, 'report_json', side_effect=[
+                    json.dumps(report(2)), json.dumps(detail)
+                ]) as read:
+                    if success:
+                        self.assertEqual(CHECK.check(bundle, expected), 2)
+                    else:
+                        with self.assertRaises(ValueError):
+                            CHECK.check(bundle, expected)
+                    self.assertEqual(read.call_args_list, [mock.call(bundle, 'summary'), mock.call(bundle, 'tests')])
+
 
 if __name__ == '__main__':
     unittest.main()

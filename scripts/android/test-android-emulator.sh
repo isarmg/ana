@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# A fresh, dedicated CI AVD; never targets a connected physical device.
-sdk_root="${ANDROID_HOME:?Android SDK required}"
 android_api="${1:-37}"
 case "$android_api" in
   30|36) android_image="android-$android_api" ;;
   37) android_image="android-37.0" ;;
   *) echo "Unsupported Android test API: $android_api" >&2; exit 2 ;;
 esac
+if [[ "${2:-}" == --system-image ]]; then
+  printf 'system-images;%s;google_apis;x86_64\n' "$android_image"
+  exit 0
+fi
+
+# A fresh, dedicated CI AVD; never targets a connected physical device.
+sdk_root="${ANDROID_HOME:?Android SDK required}"
 avd_name="ana-api$android_api-${GITHUB_RUN_ID:?CI run ID required}-${GITHUB_RUN_ATTEMPT:-1}"
 # New SDK tools and emulator releases can choose different default AVD homes.
 # Pin both to this run's isolated directory; do not repurpose the user's HOME.

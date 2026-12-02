@@ -72,7 +72,9 @@ gradle -p clients/android testDebugUnitTest assembleDebug
 
 宿主 JVM/JNI 检查：在 Linux 或 macOS 的 Bash 中运行 `bash scripts/tests/test-mobile-ffi-jni.sh`，需要 `java` 和 `javac`。
 
-权限、图库、上传和重开的原生验证由 [Android APK 构建任务](../../.github/workflows/build.yml)执行。该任务先构建 x86_64 Rust 库，再用 `bash scripts/android/test-android-emulator.sh 37` 等命令创建测试模拟器。只在专用 Linux CI 环境中运行该脚本，需要可访问的 `/dev/kvm`、空闲的 `5554` 端口及 CI 提供的 `RUNNER_TEMP` 和 `GITHUB_RUN_ID`。
+Android CI 构建一次 x86_64 Rust 库，再让 API 30、36 和 37 各自使用同一提交的产物运行完整设备测试，覆盖权限、图库、上传和重开。[Android CI 工作流](../../.github/workflows/build.yml)
+
+手动执行 `bash scripts/android/test-android-emulator.sh 37` 时，使用专用 Linux CI 环境，并提供可访问的 `/dev/kvm`、空闲的 `5554` 端口、`RUNNER_TEMP` 和 `GITHUB_RUN_ID`。
 
 正式 APK 仅打包 arm64，签名配置见[Android 正式签名](../android-signing.md)。
 

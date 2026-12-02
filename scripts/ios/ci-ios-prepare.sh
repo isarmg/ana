@@ -4,9 +4,9 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 kind="${2:-tools}"
 case "$kind" in
-  tools) name=prepare; budget=900 ;;
+  tools|xcodegen) name=prepare; budget=900 ;;
   media) name=media; budget=1080 ;;
-  *) echo 'Expected tools or media' >&2; exit 2 ;;
+  *) echo 'Expected tools, xcodegen, or media' >&2; exit 2 ;;
 esac
 status="$RUNNER_TEMP/ana-ios-$name.status"
 log="$RUNNER_TEMP/ana-ios-$name.log"
@@ -31,7 +31,9 @@ python3 scripts/ios/ci-ios-simulator.py wait
 code=$?
 printf '%s iOS simulator wait finished: exit %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$code"
 if [ "$code" -ne 0 ]; then exit "$code"; fi
-bash scripts/seed-ios-ui.sh "$ANA_TEST_SIMULATOR" media
+mode=media
+if [ "${ANA_IOS_SUITE:-}" = navigation ]; then mode=light; fi
+ANA_IOS_SIMULATOR_READY=1 bash scripts/seed-ios-ui.sh "$ANA_TEST_SIMULATOR" "$mode"
 '''
 worker = subprocess.Popen(['bash', '-c', command], start_new_session=True)
 try:
@@ -48,9 +50,11 @@ PYTHON
       bash scripts/ios/install-ios-xcodegen.sh
       date -u '+%Y-%m-%dT%H:%M:%SZ iOS XcodeGen install finished'
       echo "Reviewed XcodeGen ready after ${SECONDS}s"
-      date -u '+%Y-%m-%dT%H:%M:%SZ iOS Swift sandbox started'
-      bash scripts/tests/test-ios-system-directory.sh
-      date -u '+%Y-%m-%dT%H:%M:%SZ iOS Swift sandbox finished'
+      if [[ "$kind" == tools ]]; then
+        date -u '+%Y-%m-%dT%H:%M:%SZ iOS Swift sandbox started'
+        bash scripts/tests/test-ios-system-directory.sh
+        date -u '+%Y-%m-%dT%H:%M:%SZ iOS Swift sandbox finished'
+      fi
     fi
     ;;
   wait)

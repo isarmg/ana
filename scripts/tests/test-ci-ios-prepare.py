@@ -108,6 +108,13 @@ exit "${SANDBOX_CODE:-0}"
         self.assertLess(result.stdout.index('iOS XcodeGen install started'), result.stdout.index('xcodegen-download'))
         self.assertLess(result.stdout.index('sandbox-executed'), result.stdout.index('iOS Swift sandbox finished'))
 
+    def test_simulator_prepares_xcodegen_without_repeating_the_device_sandbox_probe(self):
+        self.assertEqual(self.run_step('start', 'xcodegen').returncode, 0)
+        result = self.run_step('wait', 'xcodegen')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Reviewed XcodeGen ready', result.stdout)
+        self.assertFalse((self.root / 'sandbox-ran').exists())
+
     def test_media_logs_wait_start_and_original_result_on_success_or_failure(self):
         self.media_stubs()
         for code in ('0', '8'):
@@ -172,7 +179,9 @@ sys.exit(int(os.environ.get('BOOT_CODE', '0')))
         self.write('scripts/seed-ios-ui.sh', """#!/bin/bash
 set -eu
 test -f "$RUNNER_TEMP/boot-joined"
-test "$1" = test-device && test "$2" = media
+test "$1" = test-device
+test "$2" = "${EXPECTED_MEDIA_MODE:-media}"
+test "$ANA_IOS_SIMULATOR_READY" = 1
 echo media-executed
 touch "$RUNNER_TEMP/media-ran"
 exit "${MEDIA_CODE:-0}"
@@ -195,6 +204,13 @@ exit "${MEDIA_CODE:-0}"
         self.run_step('start', 'media')
         self.assertEqual(self.run_step('wait', 'media').returncode, 8)
         self.assertFalse((self.root / 'media-ran').exists())
+
+    def test_navigation_uses_small_fixture_set_after_boot_join(self):
+        self.media_stubs()
+        self.env.update(ANA_IOS_SUITE='navigation', EXPECTED_MEDIA_MODE='light')
+        result = self.run_step('worker', 'media')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(result.stdout.index('joined existing boot'), result.stdout.index('media-executed'))
 
     def test_media_missing_result_is_bounded_failure(self):
         self.script.write_text(self.script.read_text().replace('deadline=$((SECONDS + budget))', 'deadline=$SECONDS'))

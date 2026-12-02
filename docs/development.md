@@ -34,6 +34,8 @@ iOS 的工具链、构建、设备安装和原生测试见 [iOS 指南](platform
 
 ## 发布验证
 
+完整移动端 CI 以 GitHub Actions 从创建运行到完成的时间计算，目标为 20 分钟以内。Android 在并行任务中跑完 API 30、36 和 37 的完整设备测试。iOS 并行运行状态隔离、图库和导航界面测试，汇总任务要求每组通过。
+
 先让待发布提交在分支上完成 `Build and test`，再创建对应标签。在干净且已取得对应标签的发行 checkout 执行 `./scripts/release/verify-release-version.sh v1.0.0`。发布工作流以标签触发时的固定 SHA 检出源码，将解引用后的 commit SHA 交给 `check-release-ci.py`，要求该提交最新的分支 CI 运行及 Rust、Android、iOS 模拟器、iOS 实机编译与 iOS 汇总任务全部成功；PR、其他提交、跳过、取消和后续失败均不能借用旧的成功记录。检查只读取现有 CI 结果，不重复调度整套移动测试。CI 未完成或失败时先处理对应运行，再重跑发布验证。
 
 正式工作流生成签名 Android APK、未签名 iOS IPA 和 `SHA256SUMS`。核对同一提交的主 CI、发布工作流及下载资产，再记录设备验收结果。
