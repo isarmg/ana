@@ -25,15 +25,15 @@ internal class SessionDownloadQueue(
         val retryable by lazy(LazyThreadSafetyMode.NONE) {
             DownloadTransfers.rows.value.asSequence().filter { it.profile == profile && it.canRetry }.map { it.id }.toSet()
         }
-        var added = 0
-        for (asset in assets.distinctBy { it.id }) {
+        val candidates = assets.distinctBy { it.id }.filter { asset ->
             val previous = active[profile to asset.id]
-            if (previous != null && previous.transfer !in retryable) continue
-            val request = Request(asset, profile,
-                DownloadTransfers.start(profile, asset, waiting = true), current, save)
+            previous == null || previous.transfer in retryable
+        }
+        val transfers = DownloadTransfers.enqueue(profile, candidates)
+        candidates.forEachIndexed { index, asset ->
+            val request = Request(asset, profile, transfers[index], current, save)
             active[request.key] = request
             pending.addLast(request)
-            added++
         }
         if (worker == null && pending.isNotEmpty()) {
             val epoch = generation
@@ -41,14 +41,14 @@ internal class SessionDownloadQueue(
             worker = job
             job.start()
         }
-        return added
+        return candidates.size
     }
 
     @Synchronized fun cancelPending() {
         generation++
         val cancelled = worker
         worker = null
-        active.values.forEach { DownloadTransfers.cancelPending(it.transfer) }
+        DownloadTransfers.cancelPending(active.values.mapTo(HashSet()) { it.transfer })
         active.clear()
         pending.clear()
         telemetry?.let { TransferTelemetry.downloads.end(it.first, it.second) }

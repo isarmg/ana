@@ -115,7 +115,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) : CoroutineWo
                             drain()
                             if (resourceCount >= MAX_UPLOAD_ITEMS) throw RunWindowComplete()
                         })
-                    if (scan.error == null) {
+                    if (scan.collectionError == null) {
                         val replaceMembers = !scan.limitReached && scan.libraryStable &&
                             options.includePhotos && options.includeVideos &&
                             MediaAccess.hasAccess(applicationContext, photos = true, videos = true, allowPartial = false)

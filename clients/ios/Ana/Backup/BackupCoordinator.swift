@@ -179,7 +179,9 @@ final class BackupCoordinator: ObservableObject {
         guard authorization == .authorized || authorization == .limited else {
             status = "需要重新授权才能扫描本地相册；云端浏览仍可使用"; return
         }
-        albums = PhotoScanner().albums()
+        let latest = await Task.detached(priority: .userInitiated) { PhotoScanner().albums() }.value
+        guard !Task.isCancelled else { return }
+        albums = latest
     }
     func setAlbum(_ id: String, enabled: Bool) {
         var updated = backupPreferences
@@ -366,7 +368,9 @@ final class BackupCoordinator: ObservableObject {
             let devices: [[String: Any]]?
             do {
                 devices = try await connection.json("/v1/devices") as? [[String: Any]]
-            } catch let error as URLError where error.code == .timedOut || error.code == .networkConnectionLost {
+            } catch RemoteLibraryError.httpStatus(let status) where status == 401 || status == 403 {
+                throw RemoteLibraryError.httpStatus(status)
+            } catch {
                 // Keep the previous device choices when only the options request failed.
                 devices = nil
             }

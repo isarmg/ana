@@ -33,7 +33,7 @@ data class ScanResult(
     val limitReached: Boolean,
     val libraryStable: Boolean,
     val albums: Map<String, ScannedAlbum>,
-    val error: String? = null,
+    val collectionError: String? = null,
 )
 
 data class ScannedAlbum(val name: String, val sourceAssetIds: Set<String>)
@@ -283,7 +283,8 @@ class MediaScanner(private val context: Context) {
                     }
                 } catch (error: Exception) {
                     if (error is CancellationException || error is ConfigStorageException) throw error
-                    failure = failure ?: error.message ?: "无法准备媒体"
+                    // The album member was identified before staging. A file that could not
+                    // be prepared is still eligible for a later scan.
                 } finally {
                     if (!primaryEnqueued) output.delete()
                 }

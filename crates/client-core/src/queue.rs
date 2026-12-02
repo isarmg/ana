@@ -24,6 +24,15 @@ struct PreparationSource {
     remove_source_after_prepare: bool,
 }
 
+struct QueuedSource {
+    id: String,
+    file_path: String,
+    state: String,
+    role: String,
+    metadata_json: Option<String>,
+    remove_source_after_prepare: bool,
+}
+
 impl Client {
     pub fn needs_resource(
         &self,
@@ -81,15 +90,27 @@ impl Client {
             |row| row.get::<_, bool>(0),
         )?;
         let automatic = input.batch_id.is_none() && !excluded;
-        let existing: Option<(String, String, String, String, Option<String>)> = tx.query_row(
-            "SELECT id,file_path,state,role,metadata_json FROM jobs WHERE source_asset_id = ?1 AND source_resource_id = ?2 AND modified_ms = ?3 AND source_size = ?4",
-            params![input.source_asset_id, input.source_resource_id, input.modified_ms, input.source_size],
-            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
-        ).optional()?;
+        let existing = tx
+            .query_row(
+                "SELECT id,file_path,state,role,metadata_json,remove_source_after_prepare FROM jobs
+                 WHERE source_asset_id=?1 AND source_resource_id=?2 AND modified_ms=?3 AND source_size=?4",
+                params![input.source_asset_id, input.source_resource_id, input.modified_ms, input.source_size],
+                |row| {
+                    Ok(QueuedSource {
+                        id: row.get(0)?,
+                        file_path: row.get(1)?,
+                        state: row.get(2)?,
+                        role: row.get(3)?,
+                        metadata_json: row.get(4)?,
+                        remove_source_after_prepare: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
         let id = existing
             .as_ref()
-            .map(|row| row.0.clone())
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+            .map_or_else(|| Uuid::new_v4().to_string(), |row| row.id.clone());
+        let now = now_ms();
         tx.execute(
             "INSERT INTO jobs (id, source_asset_id, source_resource_id, media_kind, role, file_path,
                 filename, mime_type, source_created_at_ms, modified_ms, source_size, metadata_json,
@@ -100,7 +121,7 @@ impl Client {
             params![id, input.source_asset_id, input.source_resource_id, input.media_kind, input.role,
                 input.file_path, input.filename, input.mime_type, input.source_created_at_ms,
                 input.modified_ms, input.source_size, input.metadata_json, input.remove_source_after_prepare,
-                now_ms(), automatic, excluded],
+                now, automatic, excluded],
         )?;
         if let (Some(batch), Some(item)) = (&input.batch_id, &input.batch_item_id) {
             tx.execute(
@@ -108,28 +129,29 @@ impl Client {
                 params![batch, item, id],
             )?;
         }
-        // A thumbnail can have the same JPEG byte length after its original
-        // changes within one timestamp tick. Its parent size is carried in
-        // metadata, so a matching queue key must not preserve stale content.
-        let refresh_thumbnail =
-            existing
-                .as_ref()
-                .is_some_and(|(_, _, state, role, old_metadata)| {
-                    role == "thumbnail"
-                        && input.role == "thumbnail"
-                        && !matches!(state.as_str(), "preparing" | "uploading")
-                        && thumbnail_parent_size(input.metadata_json.as_deref()).is_some_and(
-                            |size| Some(size) != thumbnail_parent_size(old_metadata.as_deref()),
-                        )
+        let mut discarded_source = None;
+        if let Some(existing) = &existing {
+            // A changed original can produce a thumbnail with the same byte length.
+            let refresh_thumbnail = existing.role == "thumbnail"
+                && input.role == "thumbnail"
+                && !matches!(existing.state.as_str(), "preparing" | "uploading")
+                && thumbnail_parent_size(input.metadata_json.as_deref()).is_some_and(|size| {
+                    Some(size) != thumbnail_parent_size(existing.metadata_json.as_deref())
                 });
-        if refresh_thumbnail {
-            tx.execute("DELETE FROM backup_receipts WHERE job_id=?1", params![id])?;
-            tx.execute(
+            if refresh_thumbnail {
+                tx.execute("DELETE FROM backup_receipts WHERE job_id=?1", params![id])?;
+            }
+            // A new export can also replace a failed preparation's stale source.
+            let replaced = tx.execute(
                 "UPDATE jobs SET file_path=?2,filename=?3,mime_type=?4,
                     source_created_at_ms=?5,metadata_json=?6,
-                    remove_source_after_prepare=?7,prepared_json=NULL,
-                    state='discovered',retry_count=0,next_retry_ms=0,retry_blocked=0,error=NULL,updated_at_ms=?8
-                    WHERE id=?1",
+                    remove_source_after_prepare=?7,state='discovered',updated_at_ms=?8,
+                    prepared_json=CASE WHEN ?9 THEN NULL ELSE prepared_json END,
+                    retry_count=CASE WHEN ?9 THEN 0 ELSE retry_count END,
+                    error=NULL,next_retry_ms=0,retry_blocked=0
+                 WHERE id=?1 AND (?9 OR (state IN ('failed','retry_wait')
+                    AND (prepared_json IS NULL OR error LIKE 'prepared parts unavailable%')
+                    AND (COALESCE(error,'')!='upload_superseded' OR ?10) AND (retry_blocked=0 OR ?10)))",
                 params![
                     id,
                     input.file_path,
@@ -138,52 +160,45 @@ impl Client {
                     input.source_created_at_ms,
                     input.metadata_json,
                     input.remove_source_after_prepare,
-                    now_ms()
+                    now,
+                    refresh_thumbnail,
+                    input.batch_id.is_some()
                 ],
-            )?;
+            )? != 0;
+            if !replaced && existing.state == "failed" {
+                // Only an explicit manual selection can retry a permanent failure.
+                tx.execute(
+                    "UPDATE jobs SET state='ready',error=NULL,next_retry_ms=0,retry_blocked=0
+                     WHERE id=?1 AND (COALESCE(error,'')!='upload_superseded' OR ?2)
+                       AND (retry_blocked=0 OR ?2)",
+                    params![id, input.batch_id.is_some()],
+                )?;
+            }
+            if existing.file_path != input.file_path {
+                discarded_source = if replaced {
+                    existing
+                        .remove_source_after_prepare
+                        .then_some(existing.file_path.as_str())
+                } else {
+                    input
+                        .remove_source_after_prepare
+                        .then_some(input.file_path.as_str())
+                };
+            }
         }
-        // A failed preparation can leave a stale source path. A new scan/export
-        // supplies a fresh copy for the same logical job before it is retried.
-        tx.execute(
-            "UPDATE jobs SET file_path=?2,filename=?3,mime_type=?4,
-                    source_created_at_ms=?5,metadata_json=?6,
-                    remove_source_after_prepare=?7,state='discovered',
-                    error=NULL,next_retry_ms=0,retry_blocked=0,updated_at_ms=?8
-                    WHERE id=?1 AND (prepared_json IS NULL OR error LIKE 'prepared parts unavailable%')
-                    AND state IN ('failed','retry_wait')
-                    AND (COALESCE(error,'')!='upload_superseded' OR ?9) AND (retry_blocked=0 OR ?9)",
-            params![
-                id,
-                input.file_path,
-                input.filename,
-                input.mime_type,
-                input.source_created_at_ms,
-                input.metadata_json,
-                input.remove_source_after_prepare,
-                now_ms(),
-                input.batch_id.is_some()
-            ],
-        )?;
-        // Only an explicit manual selection retries permanent failures. Automatic
-        // scans must not clear server rejections or superseded outcomes.
-        tx.execute("UPDATE jobs SET state = CASE WHEN prepared_json IS NULL THEN 'discovered' ELSE 'ready' END,
-                    error = NULL, next_retry_ms = 0, retry_blocked=0 WHERE id = ?1 AND state = 'failed'
-                    AND (COALESCE(error,'')!='upload_superseded' OR ?2) AND (retry_blocked=0 OR ?2)", params![id,input.batch_id.is_some()])?;
-        let redundant_source = existing.as_ref().is_some_and(|(_, old_path, _, _, _)| {
-            !refresh_thumbnail && old_path != &input.file_path && input.remove_source_after_prepare
-        });
-        let unreferenced_source = if redundant_source {
-            !tx.query_row(
+        if let Some(path) = discarded_source {
+            let referenced = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM jobs WHERE file_path=?1)",
-                params![input.file_path],
+                params![path],
                 |row| row.get::<_, bool>(0),
-            )?
-        } else {
-            false
-        };
+            )?;
+            if referenced {
+                discarded_source = None;
+            }
+        }
         tx.commit()?;
-        if unreferenced_source {
-            let _ = remove_staging_source(Path::new(&input.file_path), None);
+        if let Some(path) = discarded_source {
+            let _ = remove_staging_source(Path::new(path), None);
         }
         Ok(id)
     }

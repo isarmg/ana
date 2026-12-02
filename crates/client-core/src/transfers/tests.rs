@@ -1292,6 +1292,52 @@ fn automatic_retry_without_prepared_parts_can_refresh_its_source() {
     );
 }
 #[test]
+fn replacing_a_failed_export_reclaims_the_old_staged_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
+    PrivateDirectory::create(&staging).unwrap();
+    let sources = staging.join("sources");
+    fs::create_dir(&sources).unwrap();
+    let first_source = sources.join("first.jpg");
+    let fresh_source = sources.join("fresh.jpg");
+    fs::write(&first_source, b"12345678").unwrap();
+    fs::write(&fresh_source, b"12345678").unwrap();
+
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let mut input = resource(&first_source, None);
+    input.remove_source_after_prepare = true;
+    let id = client.enqueue(input.clone()).unwrap();
+    let obstruction = staging.join(&id);
+    fs::write(&obstruction, b"cannot create prepared parts here").unwrap();
+    assert!(client.next_prepared(&staging).is_err());
+    assert!(first_source.is_file());
+
+    fs::remove_file(&obstruction).unwrap();
+    input.file_path = fresh_source.to_str().unwrap().to_owned();
+    assert_eq!(client.enqueue(input).unwrap(), id);
+    assert!(!first_source.exists());
+    assert!(fresh_source.is_file());
+    assert_eq!(client.next_prepared(&staging).unwrap().unwrap().job_id, id);
+    assert!(!fresh_source.exists());
+}
+
+#[test]
+fn failed_part_preparation_cleans_up_its_new_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
+    let source = root.path().join("unreadable-media");
+    fs::create_dir(&source).unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let id = client.enqueue(resource(&source, None)).unwrap();
+
+    assert!(client.next_prepared(&staging).is_err());
+    assert_eq!(job_state(&client, &id), "retry_wait");
+    assert!(source.is_dir());
+    // Preparation creates the generation before the source read fails.
+    assert!(fs::read_dir(staging.join(id)).unwrap().next().is_none());
+}
+
+#[test]
 fn linking_failed_prepared_work_retries_its_existing_parts() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("photo");

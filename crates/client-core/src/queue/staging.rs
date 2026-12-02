@@ -56,7 +56,11 @@ impl Client {
         let mut generation_id = Uuid::new_v4().to_string();
         let relative_generation = RelativePath::new(Path::new(job_id).join(&generation_id))?;
         let output_dir = staging.resolve(&relative_generation);
-        let mut content = prepare_file(Path::new(&input.file_path), &output_dir, part_size)?;
+        let mut content = prepare_file(Path::new(&input.file_path), &output_dir, part_size)
+            .inspect_err(|_| {
+                // A failed write can leave large partial files in this new generation.
+                let _ = remove_staging_generation(&output_dir);
+            })?;
         let request = CreateUploadRequest {
             source_asset_id: input.source_asset_id,
             source_resource_id: input.source_resource_id,
@@ -191,23 +195,22 @@ fn gc_staging_generations(
         if entry.file_name().to_str() == Some(active_generation) {
             continue;
         }
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(ClientError::InvalidContract(
-                "staging job contains an unsafe generation entry".to_owned(),
-            ));
-        }
-        bounded_directory_inventory(
-            &entry.path(),
-            InventoryLimits {
-                max_entries: 100_000,
-                max_total_bytes: 1 << 40,
-            },
-        )?;
-        fs::remove_dir_all(entry.path())?;
+        remove_staging_generation(&entry.path())?;
     }
     sync_directory(&job_directory)?;
     sync_directory(staging_root)?;
+    Ok(())
+}
+
+fn remove_staging_generation(path: &Path) -> Result<(), ClientError> {
+    bounded_directory_inventory(
+        path,
+        InventoryLimits {
+            max_entries: 100_000,
+            max_total_bytes: 1 << 40,
+        },
+    )?;
+    fs::remove_dir_all(path)?;
     Ok(())
 }
 

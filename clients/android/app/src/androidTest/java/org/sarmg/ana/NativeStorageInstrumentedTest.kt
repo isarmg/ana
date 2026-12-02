@@ -18,6 +18,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.file.Files
@@ -50,7 +51,7 @@ class NativeStorageInstrumentedTest {
         MobileContractV1.putIdentity(JSONObject()).put("part_size", 16).toString(),
     )
 
-    @Test fun automaticScanCollectsQueuedPhotoAndVideoInTheSameAlbum() = runBlocking {
+    @Test fun automaticScanCollectsAlbumMembersDespiteIndividualPreparationFailure() = runBlocking {
         val resolver = context.contentResolver
         val album = "AnaScan-${UUID.randomUUID()}"
         val photos = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -116,15 +117,25 @@ class NativeStorageInstrumentedTest {
             TransferStore.gallery(handle, "exclude", JSONObject()
                 .put("source_id", mergedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, excluded)).put("excluded", true))
 
-            val result = scanner.scan(handle, paths.staging, ScanOptions(true, true, false, setOf(bucket)),
+            val options = ScanOptions(true, true, false, setOf(bucket))
+            val result = scanner.scan(handle, paths.staging, options,
                 checkCurrent = { error("Previously queued media entered staging") },
                 drain = { error("Previously queued media created new upload work") })
-            assertNull(result.error)
+            assertNull(result.collectionError)
             assertFalse(result.limitReached)
             assertEquals(setOf(bucket), result.albums.keys)
             val scanned = result.albums.getValue(bucket)
             assertEquals(album, scanned.name)
             assertEquals(listOf(photoId, videoId), scanned.sourceAssetIds.toList())
+
+            val unavailable = mergedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, photo("unavailable.png"))
+            var checks = 0
+            val partial = scanner.scan(handle, paths.staging, options, checkCurrent = {
+                if (++checks == 2) throw IOException("Fixture staging unavailable")
+            }, drain = { error("Unprepared media entered upload queue") })
+            assertEquals(2, checks)
+            assertNull(partial.collectionError)
+            assertEquals(setOf(photoId, videoId, unavailable), partial.albums.getValue(bucket).sourceAssetIds)
         } finally {
             NativeBridgeV1.close(handle)
             inserted.forEach { resolver.delete(it, null, null) }

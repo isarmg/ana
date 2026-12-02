@@ -8,6 +8,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.CornerSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -32,7 +33,7 @@ internal object AppShapes {
     val field = IosLikeCornerShape(CornerSize(26.dp))
     val group = IosLikeCornerShape(CornerSize(28.dp))
     val notification = IosLikeCornerShape(CornerSize(32.dp))
-    val photo = IosLikeCornerShape(CornerSize(25))
+    val photo = RoundedCornerShape(3.dp)
     val compact = IosLikeCornerShape(CornerSize(10.dp))
     val sheet = group
 }

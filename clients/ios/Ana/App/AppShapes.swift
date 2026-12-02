@@ -4,27 +4,18 @@ import SwiftUI
 // Role radii are design starting points, separate from the server's Mac mini enclosure curve.
 // System forms, circles and capsules keep their native shapes.
 enum AppShapes {
-    static let photo = RelativeContinuousRectangle(radiusFraction: 0.25)
+    static let photo = RoundedRectangle(cornerRadius: 3, style: .continuous)
     static let group = RoundedRectangle(cornerRadius: 28, style: .continuous)
     static let notification = RoundedRectangle(cornerRadius: 32, style: .continuous)
     static let field = RoundedRectangle(cornerRadius: 26, style: .continuous)
     static let dialog = RoundedRectangle(cornerRadius: 36, style: .continuous)
 }
 
-struct RelativeContinuousRectangle: Shape {
-    let radiusFraction: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        let radius = max(0, min(rect.width, rect.height)) * min(0.5, max(0, radiusFraction))
-        return RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: rect)
-    }
-}
-
 #Preview("iOS continuous surfaces") {
     VStack(spacing: 16) {
         AppShapes.photo.fill(Color.accentColor.opacity(0.14))
             .frame(width: 96, height: 96)
-            .overlay(Text("照片\n短边 × 25%").font(.caption).multilineTextAlignment(.center))
+            .overlay(Text("照片 · 3 pt").font(.caption))
         AppShapes.group.fill(Color.accentColor.opacity(0.14))
             .frame(width: 320, height: 100)
             .overlay(Text("设置分组 · 28 pt"))

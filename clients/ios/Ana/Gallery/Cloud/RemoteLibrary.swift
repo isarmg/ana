@@ -275,7 +275,7 @@ struct RemoteLibrary {
             throw RemoteLibraryError.server("每项媒体最多添加16个标签，请先移除一个标签")
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw RemoteLibraryError.server("服务器请求失败（HTTP \(http.statusCode)）")
+            throw RemoteLibraryError.httpStatus(http.statusCode)
         }
     }
 }
@@ -291,6 +291,7 @@ enum RemoteLibraryError: LocalizedError {
     case invalidResponse
     case noPrimaryResource
     case invalidCursor
+    case httpStatus(Int)
     case server(String)
 
     var errorDescription: String? {
@@ -299,6 +300,7 @@ enum RemoteLibraryError: LocalizedError {
         case .invalidResponse: "服务器返回无效的图库数据"
         case .noPrimaryResource: "该资产没有可恢复的原始资源"
         case .invalidCursor: "服务器返回了无效的分页游标"
+        case .httpStatus(let status): "服务器请求失败（HTTP \(status)）"
         case .server(let message): message.isEmpty ? "服务器请求失败" : message
         }
     }

@@ -232,13 +232,19 @@ final class CloudGalleryPaginationTests: XCTestCase {
         XCTAssertEqual(coordinator.libraryError, error, "Explicit retry executes even without a pending sync signal")
     }
 
-    @MainActor func testTransientDeviceListFailureStillSynchronizesGallery() async throws {
-        for failure in [URLError.Code.timedOut, .networkConnectionLost] {
+    @MainActor func testDeviceListFailureStillSynchronizesGallery() async throws {
+        let failures: [(TimelineURLProtocol) -> Void] = [
+            { request in request.client?.urlProtocol(request, didFailWithError: URLError(.timedOut)) },
+            { request in request.client?.urlProtocol(request, didFailWithError: URLError(.networkConnectionLost)) },
+            { request in request.sendJSON(Data("{}".utf8), statusCode: 503) },
+            { request in request.sendJSON(Data("invalid JSON".utf8)) }
+        ]
+        for fail in failures {
             let tag = UUID().uuidString.lowercased()
             let (coordinator, _, cleanup) = try fixture(routeAllRequests: true) { request in
                 switch request.request.url?.path {
                 case "/v1/devices":
-                    request.client?.urlProtocol(request, didFailWithError: URLError(failure))
+                    fail(request)
                 case "/v1/sync":
                     XCTAssertEqual(request.queryValue("after"), "0")
                     request.sendJSON(Data("""
