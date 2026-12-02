@@ -43,7 +43,12 @@ if ! xcrun simctl list devices booted -j | python3 -c 'import json,sys; target=s
   timed_phase boot xcrun simctl boot "$simulator_udid"
 fi
 timed_phase bootstatus xcrun simctl bootstatus "$simulator_udid" -b
-timed_phase import-gallery-pages xcrun simctl addmedia "$simulator_udid" "$fixture_dir"/gallery-page-*.png
+# Keep larger fixture imports bounded while preserving the filename order.
+gallery_pages=("$fixture_dir"/gallery-page-*.png)
+batch_size=50
+for ((offset=0; offset<${#gallery_pages[@]}; offset+=batch_size)); do
+  timed_phase "import-gallery-pages-$((offset / batch_size + 1))" xcrun simctl addmedia "$simulator_udid" "${gallery_pages[@]:offset:batch_size}"
+done
 # The same synthetic H.264 clip exercises local playback on both platforms.
 cp clients/android/app/src/androidTest/assets/video-preview.mp4 "$fixture_dir/layout-video.mp4"
 timed_phase import-video xcrun simctl addmedia "$simulator_udid" "$fixture_dir/layout-video.mp4"

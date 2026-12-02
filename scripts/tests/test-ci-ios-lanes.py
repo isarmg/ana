@@ -116,7 +116,7 @@ with open(os.environ['PROBE_LOG'], 'a') as log:
 if args[:4] == ['simctl', 'list', 'devices', 'booted']:
     print(json.dumps({'devices': {'test': [{'udid': 'test-device'}]}}))
 if args[:2] == ['simctl', 'addmedia'] and any('gallery-page-' in arg for arg in args):
-    sys.exit(7 if os.environ['FAIL_IMPORT'] else 0)
+    sys.exit(7 if Path(args[3]).name == os.environ['FAIL_IMPORT'] else 0)
 if args[:2] == ['simctl', 'privacy'] and os.environ['FAIL_RESET']:
     sys.exit(9)
 ''')
@@ -130,27 +130,32 @@ if args[:2] == ['simctl', 'privacy'] and os.environ['FAIL_RESET']:
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             return result, calls
 
+    def fixture_imports(self, calls):
+        return [[Path(p).name for p in call[3:]] for call in calls if call[:2] == ['simctl', 'addmedia']]
+
+    def gallery_batches(self):
+        pages = ['gallery-page-%03d.png' % i for i in range(1, 302)]
+        return [pages[start:start + 50] for start in range(0, len(pages), 50)]
+
+    def assert_fixture_import_order(self, calls):
+        self.assertEqual(self.fixture_imports(calls), [
+            *self.gallery_batches(), ['layout-video.mp4'],
+            *[['layout-photo-%d.png' % i] for i in range(8, 0, -1)],
+        ])
+
     def test_timing_preserves_all_inputs_and_import_order(self):
         result, calls = self.run_seed()
         self.assertEqual(result.returncode, 0, result.stderr)
-        imports = [call[3:] for call in calls if call[:2] == ['simctl', 'addmedia']]
-        self.assertEqual(len(imports), 10)
-        self.assertEqual([Path(p).name for p in imports[0]],
-                         ['gallery-page-%03d.png' % i for i in range(1, 302)])
-        self.assertEqual(Path(imports[1][0]).name, 'layout-video.mp4')
-        self.assertEqual([Path(group[0]).name for group in imports[2:]],
-                         ['layout-photo-%d.png' % i for i in range(8, 0, -1)])
-        for phase in ['generate-photos', 'bootstatus', 'import-gallery-pages', 'import-video',
+        self.assert_fixture_import_order(calls)
+        for phase in ['generate-photos', 'bootstatus',
+                      *['import-gallery-pages-%d' % i for i in range(1, 8)], 'import-video',
                       'reset-photos-privacy', *['import-photo-%d' % i for i in range(8, 0, -1)]]:
             self.assertRegex(result.stdout, 'iOS fixture phase ' + phase + r' finished after \d+s: exit 0')
 
     def test_media_mode_keeps_exact_imports_without_reset(self):
         result, calls = self.run_seed(mode='media')
         self.assertEqual(result.returncode, 0, result.stderr)
-        imports = [call[3:] for call in calls if call[:2] == ['simctl', 'addmedia']]
-        self.assertEqual([[Path(p).name for p in group] for group in imports], [
-            ['gallery-page-%03d.png' % i for i in range(1, 302)],
-            ['layout-video.mp4'], *[['layout-photo-%d.png' % i] for i in range(8, 0, -1)]])
+        self.assert_fixture_import_order(calls)
         self.assertFalse(any(call[:2] == ['simctl', 'privacy'] for call in calls))
 
     def test_reset_mode_never_imports_or_boots(self):
@@ -170,10 +175,10 @@ if args[:2] == ['simctl', 'privacy'] and os.environ['FAIL_RESET']:
     def test_import_failure_reports_status_and_stops_remaining_phases(self):
         for mode in ('all', 'media'):
             with self.subTest(mode=mode):
-                result, calls = self.run_seed(fail='yes', mode=mode)
+                result, calls = self.run_seed(fail='gallery-page-051.png', mode=mode)
                 self.assertEqual(result.returncode, 7)
-                self.assertIn('exit 7', result.stdout)
-                self.assertEqual(sum(call[:2] == ['simctl', 'addmedia'] for call in calls), 1)
+                self.assertRegex(result.stdout, r'import-gallery-pages-2 finished after \d+s: exit 7')
+                self.assertEqual(self.fixture_imports(calls), self.gallery_batches()[:2])
                 self.assertNotIn('import-video started', result.stdout)
 
 

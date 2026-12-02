@@ -197,12 +197,12 @@ jobs:
           if test -f "$RUNNER_TEMP/ana-simulator-boot.log"; then
             cp "$RUNNER_TEMP/ana-simulator-boot.log" dist/ios-ui/simulator-boot.log
           fi
-          runner_data="$(xcrun simctl get_app_container "$ANA_TEST_SIMULATOR" org.sarmg.ana.uitests.xctrunner data 2>/dev/null || true)"
-          if test -n "$runner_data"; then
-            find "$runner_data/Documents" -name '*.png' -exec cp {} dist/ios-ui/ \;
-          fi
-          xcrun simctl spawn "$ANA_TEST_SIMULATOR" log show --last 15m --info --debug --style compact --predicate 'subsystem == "org.sarmg.ana"' > dist/ios-ui/gallery.log || true
           if test -f clients/ios/TestResults.xcresult/Info.plist; then
+            runner_data="$(xcrun simctl get_app_container "$ANA_TEST_SIMULATOR" org.sarmg.ana.uitests.xctrunner data 2>/dev/null || true)"
+            if test -n "$runner_data"; then
+              find "$runner_data/Documents" -name '*.png' -exec cp {} dist/ios-ui/ \;
+            fi
+            xcrun simctl spawn "$ANA_TEST_SIMULATOR" log show --last 15m --info --debug --style compact --predicate 'subsystem == "org.sarmg.ana"' > dist/ios-ui/gallery.log || true
             xcrun xcresulttool export attachments --path clients/ios/TestResults.xcresult --output-path dist/ios-ui/attachments
           fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
