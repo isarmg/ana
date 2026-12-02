@@ -220,26 +220,19 @@ class PhotoFixtureWriterTests(unittest.TestCase):
             self.assertIn('NSPhotoLibraryAddUsageDescription', info)
             self.assertNotIn('NSPhotoLibraryUsageDescription', info)
 
-    def test_shards_cover_the_compiled_bundle_including_new_tests(self):
+    def test_shards_use_complementary_xcode_filters_without_mixing_precedence(self):
         spec = importlib.util.spec_from_file_location("ui", ROOT / 'scripts/ios/test-ios-ui.py')
         ui = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(ui)
-        large = {'AnaUITests/NavigationTests/testLoginRemainsReachableFromGalleryAndSettings',
-                 'AnaUITests/NewTests/testNewBehavior()'}
-        discovered = ui.NAVIGATION_TESTS | large
-        make_plan = lambda tests: {'errors': [], 'values': [{
-            'enabledTests': [{'identifier': test} for test in tests],
-            'disabledTests': [{'identifier': 'AnaTests/RegularTests/testState'}],
-        }]}
-        self.assertEqual(set(ui.select_tests(make_plan(discovered), 'gallery')), large)
-        self.assertEqual(set(ui.select_tests(make_plan(discovered), 'navigation')), ui.NAVIGATION_TESTS)
-        for invalid in (make_plan(large), make_plan([*discovered, next(iter(discovered))])):
-            with self.assertRaises(ValueError):
-                ui.select_tests(invalid, 'gallery')
-        disabled = make_plan(discovered)
-        disabled['values'][0]['disabledTests'].append({'identifier': 'AnaUITests/NewTests/testDisabled'})
-        with self.assertRaises(ValueError):
-            ui.select_tests(disabled, 'gallery')
+        navigation, include = ui.test_filters('navigation')
+        gallery, exclude = ui.test_filters('gallery')
+        self.assertEqual(navigation, ['-only-testing:' + test for test in include['include']])
+        self.assertEqual(gallery, ['-skip-testing:AnaTests',
+                                   *['-skip-testing:' + test for test in exclude['exclude']]])
+        self.assertEqual(include['include'], exclude['exclude'])
+        self.assertTrue(include['include'])
+        self.assertNotIn('AnaUITests/NavigationTests/testLoginRemainsReachableFromGalleryAndSettings', include['include'])
+        self.assertEqual(ui.test_filters(None), (['-only-testing:AnaUITests'], None))
 
 
 class WorkflowTests(unittest.TestCase):
@@ -247,8 +240,7 @@ class WorkflowTests(unittest.TestCase):
         simulator = job('ios_simulator_jobs')
         sequence = ['ci-ios-simulator.py start', 'ci-ios-prepare.sh start media',
                     'uses: dtolnay/rust-toolchain@', 'build-for-testing',
-                    'ci-ios-prepare.sh wait media',
-                    'seed-ios-ui.sh "$ANA_TEST_SIMULATOR" reset', 'python3 scripts/ios/test-ios-ui.py ']
+                    'ci-ios-prepare.sh wait media', 'python3 scripts/ios/test-ios-ui.py ']
         offsets = [simulator.index(value) for value in sequence]
         self.assertEqual(offsets, sorted(offsets))
         steps = re.split(r'^      - ', simulator, flags=re.M)
@@ -258,7 +250,7 @@ class WorkflowTests(unittest.TestCase):
         media_wait = next(step for step in steps if 'ci-ios-prepare.sh wait media' in step)
         self.assertIn('timeout-minutes: 18', media_wait)
         for marker in ['ci-ios-prepare.sh start media', 'ci-ios-prepare.sh wait media',
-                       'seed-ios-ui.sh "$ANA_TEST_SIMULATOR" reset', 'python3 scripts/ios/test-ios-ui.py ']:
+                       'python3 scripts/ios/test-ios-ui.py ']:
             step = next(step for step in steps if marker in step)
             self.assertIn("if: matrix.suite != 'state'", step)
         state = next(step for step in steps if '-only-testing:AnaTests ' in step)
@@ -267,7 +259,8 @@ class WorkflowTests(unittest.TestCase):
         diagnostics = next(step for step in steps if 'Export iOS UI screenshots' in step)
         self.assertIn('if: always()', diagnostics)
         self.assertIn('ana-ios-media.log', diagnostics)
-        self.assertIn('TestResults.enumerated.json', diagnostics)
+        self.assertIn('TestResults.tests.json', diagnostics)
+        self.assertNotIn('seed-ios-ui.sh "$ANA_TEST_SIMULATOR" reset', simulator)
         self.assertIn('github.run_attempt', simulator)
 
     def test_aggregate_requires_both_exact_success_results(self):
@@ -280,9 +273,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('suite: [state, gallery, navigation]', job('ios_simulator_jobs'))
         aggregate = job('ios')
         self.assertIn('name: iOS unsigned IPA\n', aggregate)
-        self.assertIn('needs: [ios_simulator, ios_device]', aggregate)
+        self.assertIn('needs: [ios_simulator_jobs, ios_device]', aggregate)
         self.assertIn('if: ${{ always() }}', aggregate)
-        self.assertIn('SIMULATOR_RESULT: ${{ needs.ios_simulator.result }}', aggregate)
+        self.assertIn('SIMULATOR_RESULT: ${{ needs.ios_simulator_jobs.result }}', aggregate)
         self.assertIn('DEVICE_RESULT: ${{ needs.ios_device.result }}', aggregate)
         command = aggregate.split('        run: |\n')[1]
         command = '\n'.join(line[10:] for line in command.splitlines())
@@ -367,10 +360,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('python3 scripts/ios/test-ios-ui.py ', simulator)
         ui_runner = (ROOT / 'scripts/ios/test-ios-ui.py').read_text()
         self.assertIn('"-only-testing:AnaUITests"', ui_runner)
-        self.assertIn('"-enumerate-tests"', ui_runner)
-        self.assertIn('--expected-tests clients/ios/TestResults.tests.json', simulator)
-        self.assertNotIn('-skip-testing:', ui_runner)
-        self.assertIn('seed-ios-ui.sh', simulator)
+        self.assertNotIn('-enumerate-tests', ui_runner)
+        self.assertIn('--test-selection clients/ios/TestResults.tests.json', simulator)
         self.assertNotIn('ci-ios-simulator.py', device)
         self.assertNotIn('package-ios-ipa.py', simulator)
         self.assertIn('package-ios-ipa.py', device)

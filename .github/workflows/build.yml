@@ -248,10 +248,7 @@ jobs:
       - run: cd clients/ios && "$RUNNER_TEMP/ana-xcodegen/bin/xcodegen" generate
       - name: Build the iOS test bundle
         timeout-minutes: 10
-        run: |
-          test_bundle=AnaUITests
-          if [[ "$ANA_IOS_SUITE" == state ]]; then test_bundle=AnaTests; fi
-          xcodebuild -project clients/ios/Ana.xcodeproj -scheme Ana -sdk iphonesimulator -destination "id=$ANA_TEST_SIMULATOR" -derivedDataPath clients/ios/DerivedData "-only-testing:$test_bundle" build-for-testing
+        run: xcodebuild -project clients/ios/Ana.xcodeproj -scheme Ana -sdk iphonesimulator -destination "id=$ANA_TEST_SIMULATOR" -derivedDataPath clients/ios/DerivedData build-for-testing
       - name: Run iOS account and state isolation tests
         if: matrix.suite == 'state'
         timeout-minutes: 10
@@ -263,10 +260,8 @@ jobs:
         if: matrix.suite != 'state'
         timeout-minutes: 18
         run: bash scripts/ios/ci-ios-prepare.sh wait media
-      - name: Reset iOS Photos permission before real first-use UI tests
-        if: matrix.suite != 'state'
-        timeout-minutes: 18
-        run: time -p bash scripts/seed-ios-ui.sh "$ANA_TEST_SIMULATOR" reset
+      # These UI jobs use fresh simulators. Only the separate state job launches
+      # Ana before UI testing, so no permission decision needs to be reset here.
       # Keep our explicit screenshots/log export; avoid Xcode simulator sysdiagnose
       # collection hanging after a finished suite on hosted Apple runners.
       - name: Run iOS login and gallery UI tests
@@ -274,7 +269,7 @@ jobs:
         timeout-minutes: 18
         run: |
           python3 scripts/ios/test-ios-ui.py "$ANA_TEST_SIMULATOR" clients/ios/TestResults.xcresult "$ANA_IOS_SUITE"
-          python3 scripts/ios/check-ios-test-results.py clients/ios/TestResults.xcresult --expected-tests clients/ios/TestResults.tests.json
+          python3 scripts/ios/check-ios-test-results.py clients/ios/TestResults.xcresult --test-selection clients/ios/TestResults.tests.json
       - name: Export iOS UI screenshots and diagnostics
         if: always()
         run: |
@@ -288,9 +283,9 @@ jobs:
           if test -f "$RUNNER_TEMP/ana-simulator-boot.log"; then
             cp "$RUNNER_TEMP/ana-simulator-boot.log" dist/ios-ui/simulator-boot.log
           fi
-          for inventory in clients/ios/TestResults.enumerated.json clients/ios/TestResults.tests.json; do
-            if test -f "$inventory"; then cp "$inventory" dist/ios-ui/; fi
-          done
+          if test -f clients/ios/TestResults.tests.json; then
+            cp clients/ios/TestResults.tests.json dist/ios-ui/
+          fi
           if test -f clients/ios/TestResults.xcresult/Info.plist; then
             runner_data="$(xcrun simctl get_app_container "$ANA_TEST_SIMULATOR" org.sarmg.ana.uitests.xctrunner data 2>/dev/null || true)"
             if test -n "$runner_data"; then
@@ -379,7 +374,7 @@ jobs:
 
   ios:
     name: iOS unsigned IPA
-    needs: [ios_simulator, ios_device]
+    needs: [ios_simulator_jobs, ios_device]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -388,7 +383,7 @@ jobs:
     steps:
       - name: Require every iOS lane to succeed
         env:
-          SIMULATOR_RESULT: ${{ needs.ios_simulator.result }}
+          SIMULATOR_RESULT: ${{ needs.ios_simulator_jobs.result }}
           DEVICE_RESULT: ${{ needs.ios_device.result }}
         run: |
           test "$SIMULATOR_RESULT" = success

@@ -45,16 +45,22 @@ def test_identifier(identifier, suite=None):
 def passed_test_identifiers(report):
     passed = set()
 
-    def visit(nodes, suite=None):
+    def visit(nodes, is_ui_bundle=False, suite=None):
         for node in nodes:
-            if node.get("nodeType") == "Test Case":
+            kind = node.get("nodeType")
+            if kind == "Test Case":
+                if not is_ui_bundle:
+                    raise ValueError("An iOS UI shard executed a test outside AnaUITests")
                 identifier = test_identifier(node.get("nodeIdentifier"), suite)
                 if node.get("result") != "Passed" or identifier in passed:
                     raise ValueError(f"Non-passing or duplicate XCTest result: {identifier}")
                 passed.add(identifier)
             else:
-                current_suite = node.get("name") if node.get("nodeType") == "Test Suite" else suite
-                visit(node.get("children", []), current_suite)
+                current_bundle = is_ui_bundle
+                if kind in ("UI test bundle", "Unit test bundle"):
+                    current_bundle = kind == "UI test bundle" and node.get("name") in ("AnaUITests", "AnaUITests.xctest")
+                current_suite = node.get("name") if kind == "Test Suite" else suite
+                visit(node.get("children", []), current_bundle, current_suite)
 
     visit(report["testNodes"])
     return passed
@@ -66,30 +72,41 @@ def report_json(bundle, detail):
         check=True, capture_output=True, text=True, timeout=60).stdout
 
 
-def check(bundle, expected_tests=None):
+def check(bundle, selection=None):
     if not bundle.is_dir():
         raise ValueError(f'XCTest result bundle is missing: {bundle}')
     # Emit the actual report so rejected results remain diagnosable in CI logs.
     summary = report_json(bundle, "summary")
     print(summary, flush=True)
     count = validate(json.loads(summary))
-    if expected_tests is not None:
-        expected = {test_identifier(test) for test in expected_tests}
+    if selection is not None:
+        if not isinstance(selection, dict) or selection.keys() not in ({"include"}, {"exclude"}):
+            raise ValueError("An iOS UI shard must define either inclusion or exclusion tests")
+        selected = next(iter(selection.values()))
+        if not isinstance(selected, list) or not selected:
+            raise ValueError("An iOS UI shard has no test filters")
+        identifiers = {test_identifier(test) for test in selected}
         actual = passed_test_identifiers(json.loads(report_json(bundle, "tests")))
-        if expected != actual or len(expected) != count:
-            raise ValueError(f"Unexpected XCTest results, missing: {sorted(expected - actual)}, "
-                             f"unselected: {sorted(actual - expected)}, reported count: {count}")
+        if len(actual) != count:
+            raise ValueError(f"XCTest summary reported {count} tests but detailed results contained {len(actual)}")
+        if "include" in selection and identifiers != actual:
+            raise ValueError(f"Unexpected XCTest results, missing: {sorted(identifiers - actual)}, "
+                             f"unselected: {sorted(actual - identifiers)}")
+        if "exclude" in selection and (overlap := identifiers & actual):
+            raise ValueError(f"The gallery shard executed navigation tests: {sorted(overlap)}")
     return count
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('bundle', type=Path)
-    parser.add_argument('--expected-tests', type=Path)
+    parser.add_argument('--test-selection', type=Path)
     args = parser.parse_args()
     try:
-        expected = json.loads(args.expected_tests.read_text()) if args.expected_tests else None
-        passed = check(args.bundle, expected)
+        selection = json.loads(args.test_selection.read_text()) if args.test_selection else None
+        if args.test_selection and selection is None:
+            raise ValueError("An iOS UI shard has no test selection")
+        passed = check(args.bundle, selection)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         print(f'iOS result verification failed: {error}', file=sys.stderr)
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:

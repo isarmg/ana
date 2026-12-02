@@ -18,6 +18,13 @@ def report(count=1, **changes):
                 failedTests=0, skippedTests=0, **changes)
 
 
+def ui_detail(tests, bundle='AnaUITests'):
+    return {'testNodes': [{'nodeType': 'Test Plan', 'children': [{
+        'nodeType': 'UI test bundle', 'name': bundle,
+        'children': [{'nodeType': 'Test Suite', 'name': 'NavigationTests', 'children': tests}],
+    }]}]}
+
+
 class ResultTests(unittest.TestCase):
     def test_suite_growth_and_equivalent_refactors_do_not_require_count_updates(self):
         for count in (1, 9, 64, 65, 500):
@@ -85,16 +92,30 @@ class ResultTests(unittest.TestCase):
                 ([cases[0], dict(cases[1], nodeIdentifier='testOther')], False),
                 ([cases[0], dict(cases[1], result='Skipped')], False),
             ]:
-                detail = {'testNodes': [{'nodeType': 'Test Suite', 'name': 'NavigationTests', 'children': tests}]}
                 with mock.patch.object(CHECK, 'report_json', side_effect=[
-                    json.dumps(report(2)), json.dumps(detail)
+                    json.dumps(report(2)), json.dumps(ui_detail(tests, bundle='AnaUITests.xctest'))
                 ]) as read:
                     if success:
-                        self.assertEqual(CHECK.check(bundle, expected), 2)
+                        self.assertEqual(CHECK.check(bundle, {'include': expected}), 2)
                     else:
                         with self.assertRaises(ValueError):
-                            CHECK.check(bundle, expected)
+                            CHECK.check(bundle, {'include': expected})
                     self.assertEqual(read.call_args_list, [mock.call(bundle, 'summary'), mock.call(bundle, 'tests')])
+
+    def test_gallery_accepts_new_tests_and_rejects_overlap_or_the_wrong_bundle(self):
+        new = {'nodeType': 'Test Case', 'nodeIdentifier': 'FutureTests/testNewBehavior', 'result': 'Passed'}
+        navigation = dict(new, nodeIdentifier='NavigationTests/testLogin()')
+        selection = {'exclude': ['AnaUITests/NavigationTests/testLogin']}
+        for detail, success in [(ui_detail([new]), True), (ui_detail([navigation]), False),
+                                (ui_detail([new], bundle='DifferentTests'), False)]:
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(CHECK, 'report_json', side_effect=[
+                json.dumps(report()), json.dumps(detail)
+            ]):
+                if success:
+                    self.assertEqual(CHECK.check(Path(directory), selection), 1)
+                else:
+                    with self.assertRaises(ValueError):
+                        CHECK.check(Path(directory), selection)
 
 
 if __name__ == '__main__':
