@@ -27,9 +27,11 @@ internal object GalleryCache {
             .put("filters", JSONObject(filters.params())).toString()
         val fields = JSONObject().put("query_key", key).put("cursor", cursor ?: JSONObject.NULL)
         return try {
+            val observedState = TransferStore.gallery(handle, "state") ?: JSONObject.NULL
             val page = api.timeline(cursor, trash, favorite, album, filters)
             val result = parsePage(page, cursor, cached = false)
             TransferStore.gallery(handle, "save_page", JSONObject(fields.toString()).put("items", page.getJSONArray("items"))
+                .put("expected_state", JSONObject().put("state", observedState))
                 .put("next_cursor", page.opt("next_cursor") ?: JSONObject.NULL))
             result
         } catch (error: CancellationException) {

@@ -20,6 +20,7 @@ impl Client {
         &self,
         job_id: &str,
         input: PreparationSource,
+        source_size: u64,
         staging_root: &Path,
     ) -> Result<PreparedJob, ClientError> {
         let media_kind = match input.media_kind.as_str() {
@@ -41,7 +42,6 @@ impl Client {
                 .map(|manifest| PreparedJob::from_queue_row(job_id, manifest))
                 .transpose()?
         };
-        let source_size = fs::metadata(&input.file_path)?.len();
         let part_size = previous
             .as_ref()
             // A changed length cannot reproduce the old request. In particular,

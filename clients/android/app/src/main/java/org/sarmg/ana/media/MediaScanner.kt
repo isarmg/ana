@@ -204,6 +204,7 @@ class MediaScanner(private val context: Context) {
                 if (!needsPrimary && !needsThumbnail) continue
                 checkCurrent()
                 val output = File(sourceDir, UUID.randomUUID().toString())
+                var thumbnail: File? = null
                 var primaryEnqueued = false
                 var thumbnailEnqueued = false
                 try {
@@ -215,10 +216,11 @@ class MediaScanner(private val context: Context) {
                         checkCurrent()
                     }
                     version.requireUnchanged(context, uri)
+                    val stagedSize = output.length()
                     // MediaStore.SIZE may lag behind the actual stream. Recheck using the bytes
                     // that will be queued, otherwise a stale size creates endless "new" work.
                     if (needsPrimary && !NativeBridgeV1.needsWithSize(handle, sourceId, sourceId,
-                            modifiedMs, output.length())) {
+                            modifiedMs, stagedSize)) {
                         needsPrimary = false
                         if (!needsThumbnail) continue
                     }
@@ -226,59 +228,58 @@ class MediaScanner(private val context: Context) {
                     // MediaStore cannot distinguish same-second edits that keep both source
                     // and thumbnail byte counts unchanged; those need a content version.
                     if (needsPrimary) needsThumbnail = true
-                    val metadata = JSONObject()
-                        .put("android_uri", sourceId)
-                        .put("display_name", cursor.getString(nameColumn))
-                        .put("bucket_name", bucketName ?: JSONObject.NULL)
-                        .put("relative_path", relativePath ?: JSONObject.NULL)
-                        .put("date_modified_ms", modifiedMs)
-                    if (needsPrimary) {
-                        readCaptureLocation(context, uri, output, mediaKind)?.putIn(metadata)
+                    try {
+                        // The queue can discard the staged original when it reuses an existing job.
+                        if (needsThumbnail) thumbnail = createThumbnail(output, mediaKind, sourceDir)
+                    } finally {
+                        // A thumbnail failure still leaves the original available for backup.
+                        if (needsPrimary) {
+                            val metadata = JSONObject()
+                                .put("android_uri", sourceId)
+                                .put("display_name", cursor.getString(nameColumn))
+                                .put("bucket_name", bucketName ?: JSONObject.NULL)
+                                .put("relative_path", relativePath ?: JSONObject.NULL)
+                                .put("date_modified_ms", modifiedMs)
+                            readCaptureLocation(context, uri, output, mediaKind)?.putIn(metadata)
+                            operation.ensureActive()
+                            checkCurrent()
+                            enqueue(
+                                handle,
+                                sourceId,
+                                sourceId,
+                                mediaKind,
+                                "primary",
+                                output,
+                                cursor.getString(nameColumn) ?: "media",
+                                cursor.getString(mimeColumn) ?: "application/octet-stream",
+                                createdMs,
+                                modifiedMs,
+                                metadata,
+                                true,
+                            )
+                            primaryEnqueued = true
+                        }
+                    }
+                    thumbnail?.let { stagedThumbnail ->
                         operation.ensureActive()
                         checkCurrent()
-                        enqueue(
-                            handle,
-                            sourceId,
-                            sourceId,
-                            mediaKind,
-                            "primary",
-                            output,
-                            cursor.getString(nameColumn) ?: "media",
-                            cursor.getString(mimeColumn) ?: "application/octet-stream",
-                            createdMs,
-                            modifiedMs,
-                            metadata,
-                            true,
-                        )
-                        primaryEnqueued = true
-                    }
-                    if (needsThumbnail) {
-                        createThumbnail(output, mediaKind, sourceDir)?.let { thumbnail ->
-                            try {
-                                operation.ensureActive()
-                                checkCurrent()
-                                if (needsPrimary || NativeBridgeV1.needsWithSize(handle, sourceId, thumbnailId,
-                                        modifiedMs, thumbnail.length())) {
-                                    enqueue(
-                                        handle,
-                                        sourceId,
-                                        thumbnailId,
-                                        mediaKind,
-                                        "thumbnail",
-                                        thumbnail,
-                                        "${cursor.getString(nameColumn) ?: "media"}.thumbnail.jpg",
-                                        "image/jpeg",
-                                        createdMs,
-                                        modifiedMs,
-                                        JSONObject().put("thumbnail_of", sourceId)
-                                            .put("source_size", output.length()),
-                                        true,
-                                    )
-                                    thumbnailEnqueued = true
-                                }
-                            } finally {
-                                if (!thumbnailEnqueued) thumbnail.delete()
-                            }
+                        if (needsPrimary || NativeBridgeV1.needsWithSize(handle, sourceId, thumbnailId,
+                                modifiedMs, stagedThumbnail.length())) {
+                            enqueue(
+                                handle,
+                                sourceId,
+                                thumbnailId,
+                                mediaKind,
+                                "thumbnail",
+                                stagedThumbnail,
+                                "${cursor.getString(nameColumn) ?: "media"}.thumbnail.jpg",
+                                "image/jpeg",
+                                createdMs,
+                                modifiedMs,
+                                JSONObject().put("thumbnail_of", sourceId).put("source_size", stagedSize),
+                                true,
+                            )
+                            thumbnailEnqueued = true
                         }
                     }
                 } catch (error: Exception) {
@@ -286,6 +287,7 @@ class MediaScanner(private val context: Context) {
                     // The album member was identified before staging. A file that could not
                     // be prepared is still eligible for a later scan.
                 } finally {
+                    if (!thumbnailEnqueued) thumbnail?.delete()
                     if (!primaryEnqueued) output.delete()
                 }
                 if (primaryEnqueued || thumbnailEnqueued) {

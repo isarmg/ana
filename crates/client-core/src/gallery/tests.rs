@@ -311,6 +311,56 @@ fn identical_cached_page_saves_keep_pinned_directory_and_transfer_reads_valid() 
 }
 
 #[test]
+fn late_timeline_page_cannot_restore_a_deleted_cloud_asset() {
+    let root = tempfile::tempdir().unwrap();
+    let client = open(&root.path().join("client.sqlite"));
+    let id = Uuid::from_u128(1);
+    let original = asset(id, false);
+    let state = || call(&client, json!({"op":"state"})).unwrap();
+    let save = |expected: Value| {
+        call(
+            &client,
+            json!({"op":"save_page","query_key":"all","items":[original],
+            "expected_state":{"state":expected}}),
+        )
+        .unwrap();
+    };
+    let read = || call(&client, json!({"op":"read_page","query_key":"all"})).unwrap();
+
+    let uninitialized = state();
+    save(uninitialized.clone());
+    assert_eq!(read()["items"], json!([original]));
+    call(&client, json!({"op":"begin_snapshot","sequence":0})).unwrap();
+    save(uninitialized);
+    assert!(read().is_null());
+    call(&client, json!({"op":"snapshot_page","items":[original]})).unwrap();
+
+    let before_delete = state();
+    save(before_delete.clone());
+    assert_eq!(read()["items"], json!([original]));
+    let mut tombstone = event(1, id);
+    tombstone["operation"] = json!("delete");
+    call(
+        &client,
+        sync_page(0, 1, vec![tombstone], json!({(id.to_string()):null})),
+    )
+    .unwrap();
+    save(before_delete);
+    assert!(read().is_null());
+    assert_eq!(
+        client
+            .lock_connection()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM gallery_assets", params![], |row| row
+                .get::<_, u64>(
+                0
+            ),)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn snapshot_and_event_application_are_atomic_and_restartable() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("client.sqlite");

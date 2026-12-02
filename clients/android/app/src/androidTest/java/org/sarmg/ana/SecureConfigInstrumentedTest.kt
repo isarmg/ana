@@ -4,9 +4,11 @@ import android.content.Context
 import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.WorkManager
 import java.io.File
 import java.security.KeyStore
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import javax.crypto.SecretKey
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -150,6 +152,27 @@ class SecureConfigInstrumentedTest {
         keys().deleteEntry(alias)
         assertThrows(ConfigStorageException::class.java) { BackupScheduler.enqueueNow(context, config, current) }
         assertThrows(ConfigStorageException::class.java) { DownloadQueue.enqueue(context, config, current, emptyList()) }
+    }
+
+    @Test fun accountRestartSchedulesDurableWorkWhenAutomaticBackupIsOff() {
+        val profile = deviceProfileKey("https://fixture.example.com", UUID.randomUUID().toString())
+        androidConfigStore(context, name).update {
+            it.set(MobileContractV1.TOKEN_KEY, "restart-test-token")
+            it.set("queue_profile", profile)
+        }
+        val config = open()
+        assertFalse(config.settingsSnapshot().preferences.auto)
+        val manager = WorkManager.getInstance(context)
+        val work = "${MobileContractV1.NOW_WORK}-$profile"
+        try {
+            assertTrue(manager.getWorkInfosForUniqueWork(work).get(5, TimeUnit.SECONDS).isEmpty())
+
+            BackupScheduler.restartForAccount(context, config)
+
+            assertEquals(1, manager.getWorkInfosForUniqueWork(work).get(5, TimeUnit.SECONDS).size)
+        } finally {
+            manager.cancelUniqueWork(work).result.get(5, TimeUnit.SECONDS)
+        }
     }
 
     @Test fun deletedKeystoreKeyIsReportedAndCiphertextIsPreserved() {

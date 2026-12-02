@@ -46,6 +46,7 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
     private let serverURL: URL
     private let token: String
     private let wifiOnly: Bool
+    private let controlSession: URLSession
     private var session: URLSession!
     private let lock = NSLock()
     private var transfers: [Int: PartTransfer] = [:]
@@ -63,6 +64,7 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
         transfers.removeAll()
         lock.unlock()
         session.invalidateAndCancel()
+        controlSession.invalidateAndCancel()
         for transfer in pending { transfer.completion.resume(throwing: CancellationError()) }
     }
 
@@ -90,11 +92,13 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
         self.serverURL = serverURL
         self.token = token
         self.wifiOnly = wifiOnly
+        let configuration = sessionConfiguration ?? .ephemeral
+        configuration.allowsCellularAccess = !wifiOnly
+        // The session copies its configuration. Only file transfers wait for connectivity.
+        controlSession = SecureSession.make(configuration: configuration)
         super.init()
         // A background URLSession follows redirects without consulting its delegate.
         // BGProcessing runs this session while the app has a scheduled execution window.
-        let configuration = sessionConfiguration ?? .ephemeral
-        configuration.allowsCellularAccess = !wifiOnly
         configuration.waitsForConnectivity = true
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
     }
@@ -262,8 +266,15 @@ final class BackgroundUploader: NoRedirectDelegate, URLSessionDataDelegate, @unc
 
     private func send(_ request: URLRequest) async throws -> Data {
         try checkCancellation()
-        let (data, response) = try await SecureSession.shared.data(for: request)
+        let result: (Data, URLResponse)
+        do {
+            result = try await controlSession.data(for: request)
+        } catch {
+            try checkCancellation()
+            throw error
+        }
         try checkCancellation()
+        let (data, response) = result
         try UploadHTTPFailure.requireSuccess(response, data: data)
         return data
     }

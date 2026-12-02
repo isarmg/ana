@@ -3,7 +3,7 @@ use crate::{
     Client, ClientError,
 };
 use ana_protocol::{AssetSummary, SyncPage, TimelinePage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::LazyLock};
 
@@ -14,6 +14,7 @@ const MAX_SOURCE_ID_BYTES: usize = 4096;
 const SOURCE_IDS_PAGE_BYTES: usize = 8 * 1024 * 1024;
 // Reserve room for the array and the native JSON envelope.
 const MAX_SINGLE_SOURCE_ID_BYTES: usize = 16 * 1024 * 1024 - 192;
+const GALLERY_STATE: &str = "SELECT sequence,snapshot_cursor,snapshot_complete FROM gallery_state";
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -72,12 +73,38 @@ pub enum GalleryCommand {
         cursor: Option<String>,
         next_cursor: Option<String>,
         items: Vec<AssetSummary>,
+        expected_state: Option<ExpectedGalleryState>,
     },
     ReadPage {
         query_key: String,
         cursor: Option<String>,
     },
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedGalleryState {
+    state: Option<GalleryState>,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct GalleryState {
+    sequence: i64,
+    snapshot_cursor: Option<String>,
+    snapshot_complete: bool,
+}
+
+impl GalleryState {
+    fn from_row(row: &Row) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            sequence: row.get(0)?,
+            snapshot_cursor: row.get(1)?,
+            snapshot_complete: row.get(2)?,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalAsset {
@@ -424,20 +451,10 @@ impl Client {
                 return Ok(Value::Bool(excluded));
             }
             GalleryCommand::State {} => {
-                return Ok(connection
-                    .query_row(
-                        "SELECT sequence,snapshot_cursor,snapshot_complete FROM gallery_state",
-                        params![],
-                        |row| {
-                            Ok(json!({
-                                "sequence": row.get::<_, i64>(0)?,
-                                "snapshot_cursor": row.get::<_, Option<String>>(1)?,
-                                "snapshot_complete": row.get::<_, bool>(2)?,
-                            }))
-                        },
-                    )
-                    .optional()?
-                    .unwrap_or(Value::Null));
+                let state = connection
+                    .query_row(GALLERY_STATE, params![], GalleryState::from_row)
+                    .optional()?;
+                return Ok(serde_json::to_value(state)?);
             }
             command => command,
         };
@@ -575,7 +592,18 @@ impl Client {
                 cursor,
                 next_cursor,
                 items,
+                expected_state,
             } => {
+                if let Some(expected) = expected_state {
+                    let current = tx
+                        .query_row(GALLERY_STATE, params![], GalleryState::from_row)
+                        .optional()?;
+                    if current != expected.state {
+                        // A timeline response can arrive after a newer snapshot or sync page.
+                        tx.commit()?;
+                        return Ok(Value::Null);
+                    }
+                }
                 save_assets(&mut tx, &items)?;
                 let ids = items
                     .iter()

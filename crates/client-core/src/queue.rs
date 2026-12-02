@@ -6,6 +6,8 @@ use crate::database::connection::{params, Connection, OptionalExtension, Transac
 use crate::{Client, ClientError, EnqueueResource, PreparedJob};
 use staging::{prepared_parts_available, remove_staging_source};
 use std::{
+    fs,
+    io::ErrorKind,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -251,10 +253,49 @@ impl Client {
             )?;
         }
 
+        while let Some((job_id, input)) = self.claim_discovered()? {
+            let source_size = match fs::metadata(&input.file_path) {
+                Ok(metadata) => Ok(metadata.len()),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    // Retry must re-export this media instead of trying the same missing path.
+                    // Use the same recovery path as for a lost prepared generation.
+                    self.lock_connection()?.execute(
+                        "UPDATE jobs SET state='failed',error='prepared parts unavailable: source file missing',
+                            updated_at_ms=?2 WHERE id=?1 AND state='preparing'",
+                        params![job_id, now_ms()],
+                    )?;
+                    continue;
+                }
+                Err(error) => Err(ClientError::from(error)),
+            };
+            let preparation =
+                source_size.and_then(|size| self.prepare_job(&job_id, input, size, staging_root));
+            return match preparation {
+                Ok(prepared) => Ok(Some(prepared)),
+                Err(error) => {
+                    let rebuilding: bool = self.lock_connection()?.query_row(
+                        "SELECT prepared_json IS NOT NULL FROM jobs WHERE id=?1",
+                        params![job_id],
+                        |row| row.get(0),
+                    )?;
+                    // Keep the re-export marker when rebuilding an existing operation fails.
+                    let message = if rebuilding {
+                        format!("prepared parts unavailable: {error}")
+                    } else {
+                        error.to_string()
+                    };
+                    self.record_job_failure(&job_id, &message, true, None)?;
+                    Err(error)
+                }
+            };
+        }
+        Ok(None)
+    }
+
+    fn claim_discovered(&self) -> Result<Option<(String, PreparationSource)>, ClientError> {
         let now = now_ms();
-        let row = {
-            let mut connection = self.lock_connection()?;
-            let row: Option<(String, PreparationSource)> = connection
+        let mut connection = self.lock_connection()?;
+        let row: Option<(String, PreparationSource)> = connection
                 .query_row(
                     r#"
                     WITH discovery_candidates AS MATERIALIZED (
@@ -300,37 +341,13 @@ impl Client {
                     },
                 )
                 .optional()?;
-            if let Some((id, _)) = &row {
-                connection.execute(
-                    "UPDATE jobs SET state = 'preparing', updated_at_ms = ?2 WHERE id = ?1",
-                    params![id, now],
-                )?;
-            }
-            row
-        };
-
-        let Some((job_id, input)) = row else {
-            return Ok(None);
-        };
-        match self.prepare_job(&job_id, input, staging_root) {
-            Ok(prepared) => Ok(Some(prepared)),
-            Err(error) => {
-                let rebuilding: bool = self.lock_connection()?.query_row(
-                    "SELECT prepared_json IS NOT NULL FROM jobs WHERE id=?1",
-                    params![job_id],
-                    |row| row.get(0),
-                )?;
-                // Retain the cache-rebuild marker as well as the actual failure:
-                // the next fresh export must be allowed to replace a bad source.
-                let message = if rebuilding {
-                    format!("prepared parts unavailable: {error}")
-                } else {
-                    error.to_string()
-                };
-                self.record_job_failure(&job_id, &message, true, None)?;
-                Err(error)
-            }
+        if let Some((id, _)) = &row {
+            connection.execute(
+                "UPDATE jobs SET state = 'preparing', updated_at_ms = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
         }
+        Ok(row)
     }
 
     pub(super) fn record_job_failure(

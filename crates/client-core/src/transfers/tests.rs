@@ -1248,7 +1248,7 @@ fn reselecting_failed_unprepared_work_uses_the_new_source_copy() {
         .unwrap();
     fs::remove_file(&first_source).unwrap();
     let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
-    assert!(client.next_prepared(&staging).is_err());
+    assert!(client.next_prepared(&staging).unwrap().is_none());
     let second_batch = batch(&client);
     assert_eq!(
         client
@@ -1282,7 +1282,7 @@ fn automatic_retry_without_prepared_parts_can_refresh_its_source() {
     let id = client.enqueue(resource(&first_source, None)).unwrap();
     fs::remove_file(&first_source).unwrap();
     let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
-    assert!(client.next_prepared(&staging).is_err());
+    assert!(client.next_prepared(&staging).unwrap().is_none());
     assert!(client.needs_resource("asset", "original", 1).unwrap());
     assert_eq!(client.enqueue(resource(&fresh_source, None)).unwrap(), id);
     let prepared = client.next_prepared(&staging).unwrap().unwrap();
@@ -1291,6 +1291,45 @@ fn automatic_retry_without_prepared_parts_can_refresh_its_source() {
         blake3::hash(b"87654321").to_hex().to_string()
     );
 }
+#[test]
+fn retrying_a_batch_reexports_an_original_whose_staged_copy_is_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
+    let source = root.path().join("photo.jpg");
+    fs::write(&source, b"12345678").unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let batch = batch(&client);
+    let input = resource(&source, Some(&batch));
+    let id = client.enqueue(input.clone()).unwrap();
+    client
+        .transfer(request(
+            json!({"op":"set_item","batch_id":batch,"item_id":"selected",
+        "state":"queued","error":null}),
+        ))
+        .unwrap();
+
+    fs::remove_file(&source).unwrap();
+    assert!(client.next_prepared(&staging).unwrap().is_none());
+    assert!(client
+        .transfer(request(json!({"op":"next_pending_item"})))
+        .unwrap()
+        .is_null());
+    client
+        .transfer(request(json!({"op":"retry_batch","batch_id":batch})))
+        .unwrap();
+    assert_eq!(
+        client
+            .transfer(request(json!({"op":"next_pending_item"})))
+            .unwrap()["id"],
+        "selected"
+    );
+    assert!(client.next_prepared(&staging).unwrap().is_none());
+
+    fs::write(&source, b"12345678").unwrap();
+    assert_eq!(client.enqueue(input).unwrap(), id);
+    assert_eq!(client.next_prepared(&staging).unwrap().unwrap().job_id, id);
+}
+
 #[test]
 fn replacing_a_failed_export_reclaims_the_old_staged_copy() {
     let root = tempfile::tempdir().unwrap();
@@ -2160,7 +2199,7 @@ fn failed_cache_reconstruction_accepts_a_later_fresh_source() {
             .unwrap(),
         id
     );
-    assert!(client.next_prepared(&staging).is_err());
+    assert!(client.next_prepared(&staging).unwrap().is_none());
     assert!(client.needs_resource("asset", "original", 1).unwrap());
     let fresh = root.path().join("fresh.jpg");
     fs::write(&fresh, b"12345678").unwrap();

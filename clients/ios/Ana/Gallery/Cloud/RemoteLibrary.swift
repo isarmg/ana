@@ -104,17 +104,19 @@ struct RemoteLibrary {
         components?.queryItems?.append(contentsOf: filters.queryItems)
         let key = components?.queryItems?.filter { $0.name != "cursor" }.map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&") ?? ""
         guard let url = components?.url else { throw RemoteLibraryError.invalidURL }
+        let observedState = try? store?.gallery(["op": "state"])
         do {
             let (data, response) = try await session.data(for: authorized(url: url, method: "GET"))
             try requireSuccess(response)
             let page = try decoder.decode(TimelinePage.self, from: data)
             guard page.nextCursor == nil || page.nextCursor != cursor else { throw RemoteLibraryError.invalidCursor }
             try Task.checkCancellation()
-            if let store, let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            if let store, let observedState, let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                 let items = raw["items"] {
                 // A local cache write failure must not hide a valid server page.
                 _ = try? store.gallery(["op": "save_page", "query_key": key, "cursor": cursor as Any? ?? NSNull(),
-                    "items": items, "next_cursor": raw["next_cursor"] ?? NSNull()])
+                    "items": items, "next_cursor": raw["next_cursor"] ?? NSNull(),
+                    "expected_state": ["state": observedState]])
             }
             return page
         } catch {
@@ -234,7 +236,10 @@ struct RemoteLibrary {
             let options = PHAssetResourceCreationOptions()
             options.originalFilename = resource.filename
             let kind: PHAssetResourceType = asset.mediaKind == "video" ? .video : .photo
-            PHAssetCreationRequest.forAsset().addResource(with: kind, fileURL: temporary, options: options)
+            let request = PHAssetCreationRequest.forAsset()
+            if let date = asset.captureDate { request.creationDate = date }
+            if let place = asset.captureLocation { request.location = place.location }
+            request.addResource(with: kind, fileURL: temporary, options: options)
         }
         return resource.filename
     }

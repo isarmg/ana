@@ -45,14 +45,18 @@ struct CaptureLocation {
         String(format: "%.*f, %.*f", locale: Locale(identifier: "en_US_POSIX"), precision, latitude, precision, longitude)
     }
 
+    var location: CLLocation { CLLocation(latitude: latitude, longitude: longitude) }
+
     @MainActor func openInMaps() {
-        let place = MKMapItem(location: CLLocation(latitude: latitude, longitude: longitude), address: nil)
+        let place = MKMapItem(location: location, address: nil)
         place.name = "拍摄地点"
         _ = place.openInMaps(launchOptions: nil)
     }
 }
 
 extension RemoteAsset {
+    var captureDate: Date? { UTCDate.cloudCaptureDate(sourceCreatedAtMs) }
+
     var captureLocation: CaptureLocation? {
         resources.lazy.filter { $0.role != "thumbnail" }.compactMap { CaptureLocation(metadata: $0.metadata) }.first
     }

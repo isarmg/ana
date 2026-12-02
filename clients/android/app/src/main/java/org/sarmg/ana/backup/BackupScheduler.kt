@@ -24,8 +24,10 @@ object BackupScheduler {
     private const val PERIOD_HOURS = 6L
     private const val BACKOFF_SECONDS = 30L
 
-    fun syncAutomatic(context: Context, config: SecureConfig) =
-        syncAutomatic(context, config.settingsSnapshot())
+    internal fun restartForAccount(context: Context, config: SecureConfig) {
+        WorkManager.getInstance(context).cancelAllWorkByTag(TAG).result.get()
+        syncAutomatic(context, config.settingsSnapshot(), restart = true)
+    }
 
     internal fun syncAutomatic(context: Context, settings: SecureConfig.SettingsSnapshot, restart: Boolean = false) {
         val manager = WorkManager.getInstance(context)

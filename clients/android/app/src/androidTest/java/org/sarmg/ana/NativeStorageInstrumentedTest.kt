@@ -128,7 +128,8 @@ class NativeStorageInstrumentedTest {
             assertEquals(album, scanned.name)
             assertEquals(listOf(photoId, videoId), scanned.sourceAssetIds.toList())
 
-            val unavailable = mergedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, photo("unavailable.png"))
+            val unavailableUri = photo("unavailable.png")
+            val unavailable = mergedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, unavailableUri)
             var checks = 0
             val partial = scanner.scan(handle, paths.staging, options, checkCurrent = {
                 if (++checks == 2) throw IOException("Fixture staging unavailable")
@@ -136,6 +137,28 @@ class NativeStorageInstrumentedTest {
             assertEquals(2, checks)
             assertNull(partial.collectionError)
             assertEquals(setOf(photoId, videoId, unavailable), partial.albums.getValue(bucket).sourceAssetIds)
+
+            // An automatic scan can reclaim a source already queued by a cancelled manual batch.
+            // The native queue keeps the original file and discards the redundant new copy.
+            val batch = UUID.randomUUID().toString()
+            val item = "selection"
+            TransferStore.command(handle, "create_batch", JSONObject().put("id", batch)
+                .put("items", JSONArray().put(JSONObject().put("id", item).put("source", "fixture"))))
+            val staged = File(paths.staging, "cancelled-original.png")
+            requireNotNull(resolver.openInputStream(unavailableUri)).use { input ->
+                staged.outputStream().use { input.copyTo(it) }
+            }
+            val columns = arrayOf(MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.GENERATION_MODIFIED)
+            val version = requireNotNull(resolver.query(unavailableUri, columns, null, null, null)).use(MediaSourceVersion::read)
+            scanner.enqueue(handle, unavailable, unavailable, "photo", "primary", staged, staged.name,
+                "image/png", version.modifiedMs, version.modifiedMs, JSONObject(), true, batch, item)
+            TransferStore.command(handle, "cancel_batch", JSONObject().put("batch_id", batch))
+            assertTrue(NativeBridgeV1.needs(handle, unavailable, unavailable, version.modifiedMs))
+
+            scanner.scan(handle, paths.staging, options, checkCurrent = {}, drain = {})
+
+            assertFalse(NativeBridgeV1.needs(handle, unavailable, unavailable, version.modifiedMs))
+            assertFalse(NativeBridgeV1.needs(handle, unavailable, "$unavailable#thumbnail-v1", version.modifiedMs))
         } finally {
             NativeBridgeV1.close(handle)
             inserted.forEach { resolver.delete(it, null, null) }

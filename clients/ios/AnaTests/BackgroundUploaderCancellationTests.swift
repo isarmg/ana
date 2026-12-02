@@ -2,13 +2,14 @@ import XCTest
 @testable import Ana
 
 final class BackgroundUploaderCancellationTests: XCTestCase {
-    private func uploader(wifiOnly: Bool = true, sessionConfiguration: URLSessionConfiguration? = nil) throws -> BackgroundUploader {
+    private func uploader(wifiOnly: Bool = true, sessionConfiguration: URLSessionConfiguration? = nil,
+        serverURL: URL = URL(string: "https://127.0.0.1:1")!) throws -> BackgroundUploader {
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("cancel-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
         addTeardownBlock { try? FileManager.default.removeItem(at: temporary) }
         let root = try BackupDirectory.canonicalSystemDirectory(temporary)
         let client = try RustClient(databasePath: root.appendingPathComponent(MobileContractV1.databaseFilename).path)
-        return BackgroundUploader(client: client, serverURL: URL(string: "https://127.0.0.1:1")!,
+        return BackgroundUploader(client: client, serverURL: serverURL,
             token: "fixture-token", wifiOnly: wifiOnly, sessionConfiguration: sessionConfiguration)
     }
 
@@ -134,7 +135,7 @@ final class BackgroundUploaderCancellationTests: XCTestCase {
         }
     }
 
-    func testExplicitStopRejectsSharedSessionAlbumWrites() async throws {
+    func testExplicitStopRejectsNewAlbumWrites() async throws {
         let upload = try uploader()
         upload.cancel()
         XCTAssertFalse(Task.isCancelled)
@@ -146,9 +147,37 @@ final class BackgroundUploaderCancellationTests: XCTestCase {
         } catch { XCTFail("Expected uploader cancellation, got \(error)") }
     }
 
+    func testExplicitStopCancelsInFlightAlbumWrite() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [UploadURLProtocol.self]
+        let upload = try uploader(sessionConfiguration: configuration,
+            serverURL: URL(string: "https://upload-part.example.test")!)
+        defer { upload.cancel() }
+
+        let started = expectation(description: "album request started")
+        let stopped = expectation(description: "transport cancelled the album request")
+        let finished = expectation(description: "awaiting task handled uploader cancellation")
+        UploadURLProtocol.onStart = { started.fulfill() }
+        UploadURLProtocol.onStop = { stopped.fulfill() }
+        defer { UploadURLProtocol.onStart = nil; UploadURLProtocol.onStop = nil }
+        let operation = Task {
+            defer { finished.fulfill() }
+            do {
+                try await upload.syncAlbum(id: "album", name: "Camera", assetIds: [], replaceMembers: true)
+                XCTFail("A pending album request must stop when its uploader stops")
+            } catch is CancellationError {
+                XCTAssertFalse(Task.isCancelled)
+            } catch { XCTFail("Expected uploader cancellation, got \(error)") }
+        }
+        defer { operation.cancel() }
+        await fulfillment(of: [started], timeout: 5)
+        upload.cancel()
+        await fulfillment(of: [stopped, finished], timeout: 5)
+    }
+
     func testCancellingInFlightPartLeavesUploaderAvailable() async throws {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [UploadPartURLProtocol.self]
+        configuration.protocolClasses = [UploadURLProtocol.self]
         let upload = try uploader(sessionConfiguration: configuration)
         defer { upload.cancel() }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -157,8 +186,8 @@ final class BackgroundUploaderCancellationTests: XCTestCase {
 
         let started = expectation(description: "upload request started")
         let finished = expectation(description: "awaiting task received cancellation")
-        UploadPartURLProtocol.onStart = { started.fulfill() }
-        defer { UploadPartURLProtocol.onStart = nil }
+        UploadURLProtocol.onStart = { started.fulfill() }
+        defer { UploadURLProtocol.onStart = nil }
         var request = URLRequest(url: URL(string: "https://upload-part.example.test/hold")!)
         request.httpMethod = "PUT"
         let heldRequest = request
@@ -179,15 +208,16 @@ final class BackgroundUploaderCancellationTests: XCTestCase {
     }
 }
 
-private final class UploadPartURLProtocol: URLProtocol {
+private final class UploadURLProtocol: URLProtocol {
     static var onStart: (() -> Void)?
+    static var onStop: (() -> Void)?
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "upload-part.example.test" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         guard let url = request.url else { return }
-        if url.path == "/hold" {
+        if url.path == "/hold" || url.path == "/v1/albums" {
             Self.onStart?()
             return
         }
@@ -196,5 +226,7 @@ private final class UploadPartURLProtocol: URLProtocol {
         client?.urlProtocolDidFinishLoading(self)
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        if request.url?.path == "/v1/albums" { Self.onStop?() }
+    }
 }

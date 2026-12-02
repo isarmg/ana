@@ -31,13 +31,10 @@ struct CloudGalleryScreen: View {
     private var selectingAll: Bool { selectionTask != nil }
     private var query: CloudGalleryQuery { coordinator.cloudGalleryQuery }
     private var mode: PhotoDiscovery { query.discovery }
-    private func captureDate(_ asset: RemoteAsset) -> Date? {
-        UTCDate.cloudCaptureDate(asset.sourceCreatedAtMs)
-    }
     private func groupKey(_ asset: RemoteAsset) -> String {
         if mode == .places { return asset.captureLocation?.label() ?? "" }
         let component: Calendar.Component = mode == .timeline && timelineByDay ? .day : .month
-        guard let date = captureDate(asset) else { return "unknown-capture-time" }
+        guard let date = asset.captureDate else { return "unknown-capture-time" }
         let start = UTCDate.calendar.dateInterval(of: component, for: date)?.start ?? .distantPast
         return String(Int(start.timeIntervalSince1970))
     }
@@ -48,7 +45,7 @@ struct CloudGalleryScreen: View {
             if mode == .places {
                 return RemoteGalleryGroup(id: key, title: key, location: first.captureLocation, assets: assets)
             }
-            guard let date = captureDate(first) else {
+            guard let date = first.captureDate else {
                 return RemoteGalleryGroup(id: key, title: "拍摄时间未知", assets: assets)
             }
             let label = mode == .timeline && timelineByDay ? UTCDate.dayLabel(date) : UTCDate.monthLabel(date)
@@ -308,7 +305,7 @@ struct CloudGalleryScreen: View {
             }
         }
         .overlay(alignment: .topLeading) {
-            if mode == .memories, let date = captureDate(asset), UTCDate.calendar.component(.day, from: date) ==
+            if mode == .memories, let date = asset.captureDate, UTCDate.calendar.component(.day, from: date) ==
                 UTCDate.calendar.component(.day, from: coordinator.galleryToday) {
                 Text("往年今日").font(.caption2).foregroundStyle(.white)
                     .padding(.horizontal, 7).padding(.vertical, 3)

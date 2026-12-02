@@ -133,7 +133,6 @@ internal fun AppNavigation(context: Context, config: SecureConfig, initialSnapsh
     if (account) AccountDialog(context, config, connection, onDismiss = { account = false },
         onConfigFailure = onConfigFailure, onLoggedIn = {
             DownloadQueue.cancelPending()
-            TransferTelemetry.reset()
             refreshConfiguration(accountChanged = true)
             account = false
         })

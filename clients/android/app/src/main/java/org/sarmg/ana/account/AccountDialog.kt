@@ -66,9 +66,9 @@ internal fun AccountDialog(context: Context, config: SecureConfig, savedConfigur
                     token
                 }
                 try {
+                    TransferTelemetry.reset()
                     withContext(Dispatchers.IO) {
-                        androidx.work.WorkManager.getInstance(context).cancelAllWorkByTag(BackupScheduler.TAG).result.get()
-                        BackupScheduler.syncAutomatic(context, config)
+                        BackupScheduler.restartForAccount(context, config)
                         if (expected.token.isNotBlank() && expected.token != currentToken) {
                             try { BackupApi(expected.server, expected.token).revokeSession() }
                             catch (_: Exception) { /* The active credential has already changed. */ }

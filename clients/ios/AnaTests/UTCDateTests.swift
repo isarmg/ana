@@ -20,6 +20,39 @@ final class UTCDateTests: XCTestCase {
         }
     }
 
+    func testCaptureMetadataUsesTheStoredLibraryValues() throws {
+        let millis: Int64 = 1_655_550_123_456
+        let asset = RemoteAsset(assetId: UUID(), sourceAssetId: "edited-photo", mediaKind: "photo",
+            sourceCreatedAtMs: millis, favorite: false, archived: false, trashedAtMs: nil, tagNames: [],
+            resources: [try resource(role: "thumbnail", latitude: 1, longitude: 2),
+                        try resource(role: "primary", latitude: 35.68, longitude: 139.69)])
+        XCTAssertEqual(asset.captureDate, Date(timeIntervalSince1970: 1_655_550_123.456))
+        let location = try XCTUnwrap(asset.captureLocation?.location)
+        XCTAssertEqual(location.coordinate.latitude, 35.68, accuracy: 0.000_001)
+        XCTAssertEqual(location.coordinate.longitude, 139.69, accuracy: 0.000_001)
+    }
+
+    func testUnknownDateAndInvalidCoordinatesStayUnset() throws {
+        let asset = RemoteAsset(assetId: UUID(), sourceAssetId: "unknown-capture", mediaKind: "video",
+            sourceCreatedAtMs: -62_135_769_600_000, favorite: false, archived: false, trashedAtMs: nil, tagNames: [],
+            resources: [try resource(role: "primary", latitude: 91, longitude: 0)])
+        XCTAssertNil(asset.captureDate)
+        XCTAssertNil(asset.captureLocation)
+    }
+
+    private func resource(role: String, latitude: Double, longitude: Double) throws -> RemoteResource {
+        let id = UUID()
+        let values: [String: Any] = [
+            "resource_id": id.uuidString, "role": role, "filename": "fixture.jpg", "mime_type": "image/jpeg",
+            "content_size": 0, "storage_encoding": "plain-v1", "content_path": "/v1/resources/\(id)/content",
+            "content_blake3": String(repeating: "0", count: 64),
+            "metadata": ["capture_latitude": latitude, "capture_longitude": longitude],
+        ]
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(RemoteResource.self, from: JSONSerialization.data(withJSONObject: values))
+    }
+
     func testDateFilterDaysRemainTwentyFourHours() {
         let date = ISO8601DateFormatter().date(from: "2026-03-08T12:30:00Z")!
         let start = UTCDate.calendar.startOfDay(for: date)
