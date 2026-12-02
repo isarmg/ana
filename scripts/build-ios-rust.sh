@@ -34,7 +34,13 @@ if [[ "$slice" == all || "$slice" == device ]]; then
   libraries+=(-library target/aarch64-apple-ios/release/libana_mobile.a -headers "$VENDOR/device/headers/")
 fi
 if [[ "$slice" == all || "$slice" == simulator ]]; then
-  cargo build -p ana-mobile --release --locked --target aarch64-apple-ios-sim
+  simulator_args=(--release --locked --target aarch64-apple-ios-sim)
+  if [[ "${ANA_IOS_SIMULATOR_CI:-0}" == 1 ]]; then
+    # Reduce the LLVM work for the engine used by hosted UI and state tests.
+    simulator_args+=(--config profile.release.package.ana-core.opt-level=1
+                    --config profile.release.package.ana-mobile.opt-level=1)
+  fi
+  cargo build -p ana-mobile "${simulator_args[@]}"
   cp crates/mobile-ffi/include/ana_ffi_v1.h crates/mobile-ffi/include/module.modulemap "$VENDOR/simulator/headers/"
   libraries+=(-library target/aarch64-apple-ios-sim/release/libana_mobile.a -headers "$VENDOR/simulator/headers/")
 fi

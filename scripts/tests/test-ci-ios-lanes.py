@@ -23,7 +23,7 @@ def job(name):
 
 
 class SliceTests(unittest.TestCase):
-    def run_build(self, *args, failure='0', version='1.0.5'):
+    def run_build(self, *args, failure='0', version='1.0.5', simulator_ci=False):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'VERSION').write_text(version + '\n')
@@ -44,6 +44,9 @@ class SliceTests(unittest.TestCase):
             log = root / 'calls'
             env = dict(os.environ, PATH=str(root / 'bin') + os.pathsep + os.environ['PATH'],
                        PROBE_LOG=str(log), FAIL_CARGO=failure)
+            env.pop('ANA_IOS_SIMULATOR_CI', None)
+            if simulator_ci:
+                env['ANA_IOS_SIMULATOR_CI'] = '1'
             result = subprocess.run(['bash', str(script), *args], env=env,
                                     capture_output=True, text=True, timeout=5)
             config = root / 'clients/ios/Vendor/AnaVersion.xcconfig'
@@ -69,6 +72,16 @@ class SliceTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(log.count('cargo:build'), 2)
             self.assertEqual(log.count('-library '), 2)
+
+    def test_simulator_ci_optimization_does_not_change_device_release_build(self):
+        code, log, _ = self.run_build('all', simulator_ci=True)
+        self.assertEqual(code, 0)
+        self.assertEqual([line for line in log.splitlines() if line.startswith('cargo:')], [
+            'cargo:build -p ana-mobile --release --locked --target aarch64-apple-ios',
+            'cargo:build -p ana-mobile --release --locked --target aarch64-apple-ios-sim '
+            '--config profile.release.package.ana-core.opt-level=1 '
+            '--config profile.release.package.ana-mobile.opt-level=1',
+        ])
 
     def test_invalid_arguments_fail_before_build(self):
         for args in [('invalid',), ('device', 'extra')]:
@@ -247,13 +260,17 @@ class WorkflowTests(unittest.TestCase):
         offsets = [simulator.index(value) for value in sequence]
         self.assertEqual(offsets, sorted(offsets))
         steps = re.split(r'^      - ', simulator, flags=re.M)
+        navigation_media = next(step for step in steps if 'ci-ios-prepare.sh start media' in step)
+        self.assertIn("if: matrix.suite == 'navigation'", navigation_media)
         build = next(step for step in steps if 'build-for-testing' in step)
         self.assertIn('timeout-minutes: 10', build)
         self.assertNotIn('ci-ios-prepare.sh wait media', build)
         media_wait = next(step for step in steps if 'ci-ios-prepare.sh wait media' in step)
         self.assertIn('timeout-minutes: 18', media_wait)
-        for marker in ['ci-ios-prepare.sh start media', 'ci-ios-prepare.sh wait media',
-                       'python3 scripts/ios/test-ios-ui.py ']:
+        self.assertRegex(media_wait, r'if \[\[ "\$ANA_IOS_SUITE" == [\'"]?gallery[\'"]? \]\]')
+        self.assertLess(media_wait.index('ci-ios-prepare.sh start media'), media_wait.index('ci-ios-prepare.sh wait media'))
+        self.assertEqual(simulator.count('ci-ios-prepare.sh start media'), 2)
+        for marker in ['ci-ios-prepare.sh wait media', 'python3 scripts/ios/test-ios-ui.py ']:
             step = next(step for step in steps if marker in step)
             self.assertIn("if: matrix.suite != 'state'", step)
         state = next(step for step in steps if '-only-testing:AnaTests ' in step)
@@ -359,6 +376,10 @@ class WorkflowTests(unittest.TestCase):
             for gate in ['verify-ios-rust-toolchain.sh', 'verify-ios-toolchain.sh', 'ci-ios-prepare.sh wait']:
                 self.assertIn(gate, lane)
         self.assertIn('-only-testing:AnaTests ', simulator)
+        simulator_build = next(step for step in re.split(r'^      - ', simulator, flags=re.M)
+                               if './scripts/build-ios-rust.sh simulator' in step)
+        self.assertIn("ANA_IOS_SIMULATOR_CI: '1'", simulator_build)
+        self.assertNotIn('ANA_IOS_SIMULATOR_CI', device)
         self.assertNotIn('-skip-testing:', simulator)
         self.assertIn('python3 scripts/ios/test-ios-ui.py ', simulator)
         ui_runner = (ROOT / 'scripts/ios/test-ios-ui.py').read_text()

@@ -240,11 +240,13 @@ jobs:
         run: bash scripts/ios/ci-ios-prepare.sh wait xcodegen
       - name: Start iOS simulator after toolchain preparation
         run: python3 scripts/ios/ci-ios-simulator.py start
-      - name: Prepare iOS media during native and test builds
-        if: matrix.suite != 'state'
+      - name: Prepare navigation media during native and test builds
+        if: matrix.suite == 'navigation'
         run: bash scripts/ios/ci-ios-prepare.sh start media
       # The macOS host ABI/sandbox probes run in the required ios_device job.
       - run: ./scripts/build-ios-rust.sh simulator
+        env:
+          ANA_IOS_SIMULATOR_CI: '1'
       - run: cd clients/ios && "$RUNNER_TEMP/ana-xcodegen/bin/xcodegen" generate
       - name: Build the iOS test bundle
         timeout-minutes: 10
@@ -259,7 +261,12 @@ jobs:
       - name: Require complete iOS media preparation before tests
         if: matrix.suite != 'state'
         timeout-minutes: 18
-        run: bash scripts/ios/ci-ios-prepare.sh wait media
+        run: |
+          # Import the large fixture after Xcode has finished compiling.
+          if [[ "$ANA_IOS_SUITE" == gallery ]]; then
+            bash scripts/ios/ci-ios-prepare.sh start media
+          fi
+          bash scripts/ios/ci-ios-prepare.sh wait media
       # These UI jobs use fresh simulators. Only the separate state job launches
       # Ana before UI testing, so no permission decision needs to be reset here.
       # Keep our explicit screenshots/log export; avoid Xcode simulator sysdiagnose
