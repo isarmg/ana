@@ -95,8 +95,8 @@ class NativeStorageInstrumentedTest {
             // A queued record only needs the provider's reported version and size for this scan.
             RandomAccessFile(file, "rw").use { it.setLength(size) }
             Os.chmod(file.path, 0x180)
-            scanner.enqueue(handle, id, id, kind, "primary", file, file.name, mime, modified, modified, JSONObject(), false)
-            scanner.enqueue(handle, id, "$id#thumbnail-v1", kind, "thumbnail", file, file.name, "image/jpeg",
+            TransferStore.enqueueResource(handle, id, id, kind, "primary", file, file.name, mime, modified, modified, JSONObject(), false)
+            TransferStore.enqueueResource(handle, id, "$id#thumbnail-v1", kind, "thumbnail", file, file.name, "image/jpeg",
                 modified, modified, JSONObject(), false)
         }
 
@@ -141,24 +141,23 @@ class NativeStorageInstrumentedTest {
             // An automatic scan can reclaim a source already queued by a cancelled manual batch.
             // The native queue keeps the original file and discards the redundant new copy.
             val batch = UUID.randomUUID().toString()
-            val item = "selection"
+            val source = JSONObject().put("uri", unavailable).put("source_id", unavailable)
+            val item = JSONObject().put("id", "selection").put("source", source.toString())
             TransferStore.command(handle, "create_batch", JSONObject().put("id", batch)
-                .put("items", JSONArray().put(JSONObject().put("id", item).put("source", "fixture"))))
-            val staged = File(paths.staging, "cancelled-original.png")
-            requireNotNull(resolver.openInputStream(unavailableUri)).use { input ->
-                staged.outputStream().use { input.copyTo(it) }
-            }
+                .put("items", JSONArray().put(item)))
             val columns = arrayOf(MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.GENERATION_MODIFIED)
             val version = requireNotNull(resolver.query(unavailableUri, columns, null, null, null)).use(MediaSourceVersion::read)
-            scanner.enqueue(handle, unavailable, unavailable, "photo", "primary", staged, staged.name,
-                "image/png", version.modifiedMs, version.modifiedMs, JSONObject(), true, batch, item)
+            val thumbnailId = "$unavailable#thumbnail-v1"
+            SelectedMedia.prepare(context, handle, paths.staging, batch, item, checkCurrent = {})
+            assertFalse(NativeBridgeV1.needs(handle, unavailable, unavailable, version.modifiedMs))
+            assertFalse(NativeBridgeV1.needs(handle, unavailable, thumbnailId, version.modifiedMs))
             TransferStore.command(handle, "cancel_batch", JSONObject().put("batch_id", batch))
             assertTrue(NativeBridgeV1.needs(handle, unavailable, unavailable, version.modifiedMs))
 
             scanner.scan(handle, paths.staging, options, checkCurrent = {}, drain = {})
 
             assertFalse(NativeBridgeV1.needs(handle, unavailable, unavailable, version.modifiedMs))
-            assertFalse(NativeBridgeV1.needs(handle, unavailable, "$unavailable#thumbnail-v1", version.modifiedMs))
+            assertFalse(NativeBridgeV1.needs(handle, unavailable, thumbnailId, version.modifiedMs))
         } finally {
             NativeBridgeV1.close(handle)
             inserted.forEach { resolver.delete(it, null, null) }
@@ -219,7 +218,7 @@ class NativeStorageInstrumentedTest {
                 .put("account_id", UUID.randomUUID().toString()).put("device_id", UUID.randomUUID().toString()))
             TransferStore.gallery(handle, "declare_resources", JSONObject().put("source_id", backed)
                 .put("modified_ms", 6_000).put("originals", 1))
-            MediaScanner(context).enqueue(handle, backed, "original", "video", "primary", source, source.name,
+            TransferStore.enqueueResource(handle, backed, "original", "video", "primary", source, source.name,
                 "video/mp4", 6_000, 6_000, JSONObject(), false)
             val job = MobileContractV1.requireEnvelope(NativeBridgeV1.next(handle, paths.staging.path)).getJSONObject("value")
             val receipt = JSONObject(job.getJSONObject("request").toString())
@@ -400,7 +399,7 @@ class NativeStorageInstrumentedTest {
         val first = UUID.randomUUID().toString(); val other = UUID.randomUUID().toString()
         fun batch(id: String) { TransferStore.command(handle, "create_batch", JSONObject().put("id", id)
             .put("items", org.json.JSONArray().put(JSONObject().put("id", "selected").put("source", "fixture")))) }
-        fun enqueue(id: String) { MediaScanner(context).enqueue(handle, "cleanup-asset", "original", "photo", "primary", source,
+        fun enqueue(id: String) { TransferStore.enqueueResource(handle, "cleanup-asset", "original", "photo", "primary", source,
             "cleanup.jpg", "image/jpeg", 1, 1, JSONObject(), false, id, "selected") }
         try {
             batch(first); enqueue(first)

@@ -14,11 +14,8 @@ final class NavigationTests: XCTestCase {
         defer { app.terminate() }
         requestPhotoAccess(app)
         let tile = app.descendants(matching: .any).matching(identifier: "media.tile.layout-video.mp4").firstMatch
-        for _ in 0..<30 {
-            if tile.exists && tile.isHittable { break }
-            app.scrollViews["gallery.scroll"].swipeUp(velocity: .fast)
-        }
-        XCTAssertTrue(tile.isHittable, "Seed the video fixture with scripts/seed-ios-ui.sh")
+        XCTAssertTrue(scrollUntilHittable(tile, in: app.scrollViews["gallery.scroll"]),
+            "Seed the video fixture with scripts/seed-ios-ui.sh")
         tile.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let preview = app.descendants(matching: .any).matching(identifier: "video.preview").firstMatch
         XCTAssertTrue(preview.waitForExistence(timeout: 5))
@@ -117,12 +114,7 @@ final class NavigationTests: XCTestCase {
         guard count > 150 else { throw XCTSkip("Seed the complete gallery with scripts/seed-ios-ui.sh") }
         XCTAssertFalse(app.buttons["gallery.load-more"].exists)
         let older = app.descendants(matching: .any).matching(identifier: "media.tile.gallery-page-001.png").firstMatch
-        let scroll = app.scrollViews["gallery.scroll"]
-        for _ in 0..<30 {
-            if older.exists && older.isHittable { break }
-            scroll.swipeUp(velocity: .fast)
-        }
-        XCTAssertTrue(older.isHittable, app.debugDescription)
+        XCTAssertTrue(scrollUntilHittable(older, in: app.scrollViews["gallery.scroll"]), app.debugDescription)
         let position = older.frame.minY
         let total = loaded.label
         XCUIDevice.shared.press(.home)
@@ -431,6 +423,14 @@ final class NavigationTests: XCTestCase {
         XCTAssertEqual(minimumWidth, expectedMinimum, accuracy: 3)
         screenshot("gallery-pinch-reduced")
         XCTAssertTrue(app.buttons["gallery.select"].isHittable)
+    }
+
+    @MainActor private func scrollUntilHittable(_ target: XCUIElement, in scroll: XCUIElement) -> Bool {
+        for _ in 0..<30 {
+            if target.exists && target.isHittable { return true }
+            scroll.swipeUp(velocity: .fast)
+        }
+        return target.exists && target.isHittable
     }
 
     @MainActor private func pinchGallery(_ app: XCUIApplication, scale: CGFloat, velocity: CGFloat) {

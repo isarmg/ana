@@ -2,7 +2,7 @@
 
 use crate::{
     contract::JsonRowBudget,
-    database::connection::{params, Row, Transaction},
+    database::connection::{params, OptionalExtension, Row, Transaction},
     Client, ClientError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -16,29 +16,55 @@ macro_rules! recent_batch_order {
     };
 }
 
-const BATCH_SUMMARIES: &str = concat!(
-    "SELECT b.id, b.created_at_ms, b.cancelled,
-    (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id),
-    (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id AND i.state='queued'
-        AND EXISTS(SELECT 1 FROM batch_jobs r WHERE r.batch_id=i.batch_id AND r.item_id=i.id)
-        AND NOT EXISTS(SELECT 1 FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.state!='complete'))
-    FROM backup_batches b",
-    recent_batch_order!()
-);
+// Clearing and presenting a batch use the same completion counts. An item
+// must be queued, linked to at least one resource, and have no unfinished jobs.
+macro_rules! batch_progress {
+    ($selection:expr) => {
+        concat!(
+            "SELECT b.id,b.created_at_ms,b.cancelled,
+                (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id),
+                (SELECT COUNT(*) FROM backup_batch_items i WHERE i.batch_id=b.id
+                  AND i.state='queued' AND (
+                    SELECT COUNT(*)>0 AND COUNT(*) FILTER (WHERE j.state!='complete')=0
+                    FROM batch_jobs r LEFT JOIN jobs j ON j.id=r.job_id
+                    WHERE r.batch_id=i.batch_id AND r.item_id=i.id))
+             FROM backup_batches b",
+            $selection
+        )
+    };
+}
+
+const BATCH_SUMMARIES: &str = batch_progress!(recent_batch_order!());
+const BATCH_BY_ID: &str = batch_progress!(" WHERE b.id=?1");
 
 // Seek in insertion order and apply the same latest-batch selection as summaries.
+// Aggregate compact progress before fetching the selected descriptors in rowid
+// order, so SQLite never has to sort the wide item payloads.
 const ITEM_PAGE: &str = concat!(
     "WITH selected AS MATERIALIZED (SELECT b.id,b.cancelled FROM backup_batches b",
     recent_batch_order!(),
-    ") SELECT i.batch_id, i.id, i.source, i.state, i.error,
-        (SELECT COUNT(*) FROM batch_jobs r WHERE r.batch_id=i.batch_id AND r.item_id=i.id),
-        (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.state='complete'),
-        (SELECT COUNT(*) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.role!='thumbnail' AND j.state='complete'),
-        (SELECT j.error FROM batch_jobs r JOIN jobs j ON j.id=r.job_id WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.error IS NOT NULL LIMIT 1),
-        COALESCE((SELECT MAX(s.originals) FROM batch_jobs r JOIN jobs j ON j.id=r.job_id JOIN source_resource_sets s ON s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms WHERE r.batch_id=i.batch_id AND r.item_id=i.id),0),
-        i.rowid FROM backup_batch_items i NOT INDEXED WHERE i.rowid>?1
-        AND i.batch_id IN (SELECT id FROM selected WHERE cancelled=0)
-      ORDER BY i.rowid LIMIT ?2"
+    "), items AS MATERIALIZED (
+        SELECT i.rowid,i.batch_id,i.id FROM backup_batch_items i NOT INDEXED
+        WHERE i.rowid>?1 AND i.batch_id IN (SELECT id FROM selected WHERE cancelled=0)
+        ORDER BY i.rowid LIMIT ?2
+    ), progress AS (
+        SELECT i.rowid,COUNT(r.job_id) AS resources,
+            COUNT(*) FILTER (WHERE j.state='complete') AS complete,
+            COUNT(*) FILTER (WHERE j.state='complete' AND j.role!='thumbnail') AS originals_complete,
+            MIN(r.job_id) FILTER (WHERE j.error IS NOT NULL) AS error_job_id,
+            COALESCE(MAX(s.originals),0) AS originals_expected
+        FROM items i
+        LEFT JOIN batch_jobs r ON r.batch_id=i.batch_id AND r.item_id=i.id
+        LEFT JOIN jobs j ON j.id=r.job_id
+        LEFT JOIN source_resource_sets s ON s.source_id=j.source_asset_id AND s.modified_ms=j.modified_ms
+        GROUP BY i.rowid
+    )
+    SELECT i.batch_id,i.id,i.source,i.state,i.error,
+        p.resources,p.complete,p.originals_complete,e.error,p.originals_expected,i.rowid
+    FROM backup_batch_items i LEFT JOIN progress p ON p.rowid=i.rowid
+    LEFT JOIN jobs e ON e.id=p.error_job_id
+    WHERE i.rowid IN (SELECT rowid FROM items)
+    ORDER BY i.rowid"
 );
 
 // The first automatic job identifies a group in the original FIFO order.
@@ -68,6 +94,18 @@ fn batch_summary(row: &Row) -> Result<Value, sqlx::Error> {
         json!({"id": row.get::<_,String>(0)?, "created_at_ms": row.get::<_,i64>(1)?,
         "cancelled": row.get::<_,bool>(2)?, "items": row.get::<_,u64>(3)?, "complete": row.get::<_,u64>(4)?}),
     )
+}
+
+pub(super) fn batch_is_complete(
+    tx: &mut Transaction<'_>,
+    batch_id: &str,
+) -> Result<bool, ClientError> {
+    tx.query_row(BATCH_BY_ID, params![batch_id], |row| {
+        let items: u64 = row.get(3)?;
+        Ok(items > 0 && items == row.get::<_, u64>(4)?)
+    })
+    .optional()?
+    .ok_or(ClientError::NotFound)
 }
 
 const MAX_PAGE_ROWS: usize = 16_000;
@@ -394,16 +432,38 @@ mod tests {
             let plan = connection
                 .prepare(sqlx::AssertSqlSafe(explain.as_str()))
                 .unwrap()
-                .query_map(params![42_i64, 3_i64], |row| row.get::<_, String>(3))
+                .query_map(params![42_i64, 3_i64], |row| {
+                    Ok((row.get::<_, i64>(1)?, row.get::<_, String>(3)?))
+                })
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
             assert!(
-                plan.iter().any(|step| step.contains(&format!(
+                plan.iter().any(|(_, step)| step.contains(&format!(
                     "SEARCH {table} USING INTEGER PRIMARY KEY (rowid>?)"
                 ))),
                 "{plan:?}"
             );
+            if table == "i" {
+                assert_eq!(
+                    plan.iter()
+                        .filter(|(_, step)| step.starts_with("SEARCH r "))
+                        .count(),
+                    1,
+                    "{plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|(_, step)| step.contains("CORRELATED")),
+                    "{plan:?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|(parent, step)| *parent == 0
+                            && step.contains("TEMP B-TREE FOR ORDER BY")),
+                    "{plan:?}"
+                );
+            }
         }
     }
 }

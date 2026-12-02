@@ -16,6 +16,7 @@ enum BackupRun: Equatable {
 final class BackupCoordinator: ObservableObject {
     typealias BackupWork = @MainActor (BackupCoordinator, BackupRun) async throws -> Void
     typealias BackgroundRequest = @MainActor (BackupPreferences?) -> Void
+    private typealias CredentialScope = (profile: String, generation: Int)
 
     static let shared = BackupCoordinator()
     @Published private var accounts: AccountState
@@ -28,7 +29,6 @@ final class BackupCoordinator: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var backupPreferences: BackupPreferences
     @Published var albums: [PhotoAlbum] = []
-    @Published private(set) var remoteAssets: [RemoteAsset] = []
     @Published var showingTrash = false
     @Published var remoteTags: [RemoteTag] = []
     @Published var remoteAlbums: [RemoteAlbum] = []
@@ -36,30 +36,26 @@ final class BackupCoordinator: ObservableObject {
     @Published var newTagName = ""
     @Published var cloudFilters = CloudFilters()
     @Published var galleryDiscovery = PhotoDiscovery.timeline
-    @Published private(set) var galleryToday = UTCDate.calendar.startOfDay(for: Date())
     @Published var remoteDevices: [RemoteDevice] = []
     @Published var duplicateGroups: [DuplicateGroup] = []
     @Published var favoritesOnly = false
-    @Published var libraryLoading = false
-    @Published private(set) var galleryRefreshPending = false
-    @Published var libraryError: String? = nil
-    @Published private(set) var nextCursor: String?
-    @Published var downloads: [DownloadTransfer] = []
+    @Published private var galleryPages = CloudGalleryPagination()
+    var remoteAssets: [RemoteAsset] { galleryPages.assets }
+    var galleryToday: Date { galleryPages.day }
+    var libraryLoading: Bool { galleryPages.isLoading }
+    var galleryRefreshPending: Bool { galleryPages.refreshPending }
+    var libraryError: String? { galleryPages.error }
+    var nextCursor: String? { galleryPages.cursor }
+    var libraryMetadataTask: Task<Void, Never>? { galleryPages.metadataTask }
+    @Published private var downloadQueue = DownloadQueue()
+    var downloads: [DownloadTransfer] { downloadQueue.transfers }
     @Published var batches: [TransferBatch] = []
     @Published var uploadPhotos: [UploadPhoto] = []
     @Published var uploadProgress: [String: Double] = [:]
     @Published var uploadRate = TransferRate()
     @Published var downloadRate = TransferRate()
     @Published private(set) var library: RemoteLibrary?
-    private var libraryGeneration = 0
-    private var loadedLibraryScope: CloudGalleryPageScope?
-    private var loadedLibraryPageCount = 0
-    private var libraryPageTask: Task<Bool, Never>?
-    private var seenCursors = Set<String>()
-    private var seenAssetIDs = Set<UUID>()
     private var uploader: BackgroundUploader?
-    private var downloadQueue: [(id: UUID, asset: RemoteAsset)] = []
-    private var downloadingAssetIds = Set<UUID>()
     private var downloadTask: Task<Void, Never>?
     private var stores: [String: TransferStore] = [:]
     private var transferPresentationRevision: String?
@@ -67,11 +63,18 @@ final class BackupCoordinator: ObservableObject {
     private var transferRefreshPending = false
     private var credentialGeneration = 0
     private var activeUploadJobID: String?
-    private var activeDownloadID: UUID?
     private var pendingForegroundRun: BackupRun?
     private let backupWork: BackupWork
     private let replaceBackgroundRequest: BackgroundRequest
-    private var credentialIdentity: (profile: String, generation: Int) { (profile, credentialGeneration) }
+    private var credentialIdentity: CredentialScope { (profile, credentialGeneration) }
+
+    private func isCurrent(_ scope: CredentialScope) -> Bool {
+        !Task.isCancelled && scope == credentialIdentity
+    }
+
+    private func requireCurrent(_ scope: CredentialScope) throws {
+        guard isCurrent(scope) else { throw CancellationError() }
+    }
 
     init(accounts: AccountState = .load(), backupWork: BackupWork? = nil,
         replaceBackgroundRequest: BackgroundRequest? = nil, library: RemoteLibrary? = nil) {
@@ -88,15 +91,14 @@ final class BackupCoordinator: ObservableObject {
         transferRefreshPending = false
         transferRefreshTask?.cancel(); transferRefreshTask = nil
         pendingForegroundRun = nil
-        galleryRefreshPending = false
-        invalidateLibraryPages()
+        galleryPages.reset()
         uploader?.cancel(); uploader = nil
         downloadTask?.cancel(); downloadTask = nil
-        downloadQueue = []; downloadingAssetIds = []
+        downloadQueue = DownloadQueue()
         uploadProgress = [:]; activeUploadJobID = nil
-        activeDownloadID = nil; uploadRate.reset(); downloadRate.reset()
+        uploadRate.reset(); downloadRate.reset()
         uploadPhotos = []
-        downloads = []; library = nil; remoteAlbums = []; remoteTags = []; duplicateGroups = []; selectedRemoteAlbum = nil; batches = []; libraryLoading = false
+        library = nil; remoteAlbums = []; remoteTags = []; duplicateGroups = []; selectedRemoteAlbum = nil; batches = []
         showingTrash = false; favoritesOnly = false; cloudFilters = CloudFilters(); remoteDevices = []
     }
     func stopTransfers() { uploader?.cancel(); uploader = nil }
@@ -150,11 +152,10 @@ final class BackupCoordinator: ObservableObject {
 
     func login(server: String, username: String, password: String) async throws {
         let credentials = try AccountLogin(server: server, username: username, password: password)
-        let generation = credentialGeneration
+        let identity = credentialIdentity
         let previous = accounts.rememberedDevice(for: credentials)
         let response = try await credentials.authenticate(previousDevice: previous?.deviceId)
-        try Task.checkCancellation()
-        guard generation == credentialGeneration else { throw CancellationError() }
+        try requireCurrent(identity)
         let requestAddress = credentials.server.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let address = previous?.accountId == response.accountId && previous?.deviceId == response.deviceId
             ? (previous?.server ?? requestAddress) : requestAddress
@@ -200,7 +201,7 @@ final class BackupCoordinator: ObservableObject {
         let task = Task {
             defer { if identity == credentialIdentity { transferRefreshTask = nil } }
             repeat {
-                guard !Task.isCancelled, identity == credentialIdentity else { return }
+                guard isCurrent(identity) else { return }
                 transferRefreshPending = false
                 do {
                     let cache = try store()
@@ -211,14 +212,14 @@ final class BackupCoordinator: ObservableObject {
                     } onCancel: {
                         reader.cancel()
                     }
-                    guard !Task.isCancelled, identity == credentialIdentity else { return }
+                    guard isCurrent(identity) else { return }
                     if let update {
                         batches = update.batches
                         uploadPhotos = update.photos
                         transferPresentationRevision = update.revision
                     }
                 } catch {
-                    guard !Task.isCancelled, identity == credentialIdentity else { return }
+                    guard isCurrent(identity) else { return }
                     status = error.localizedDescription
                 }
             } while transferRefreshPending
@@ -239,14 +240,14 @@ final class BackupCoordinator: ObservableObject {
         } catch { status = error.localizedDescription }
     }
     func clearCompletedDownloads() {
-        downloads.removeAll { $0.isCompleted }
+        downloadQueue.clearCompleted()
     }
     func changeBatch(_ id: String, retry: Bool) async {
         let identity = credentialIdentity
         do {
             try store().client.transfer(["op": retry ? "retry_batch" : "cancel_batch", "batch_id": id])
             await refreshTransfers().value
-            if retry && identity == credentialIdentity && !Task.isCancelled { await runBackup() }
+            if retry && isCurrent(identity) { await runBackup() }
         } catch { status = error.localizedDescription }
     }
 
@@ -256,66 +257,44 @@ final class BackupCoordinator: ObservableObject {
     }
 
     var cloudGalleryPageScope: CloudGalleryPageScope {
-        CloudGalleryPageScope(generation: libraryGeneration, query: cloudGalleryQuery)
+        galleryPages.scope(for: cloudGalleryQuery)
     }
 
-    private func invalidateLibraryPages() {
-        libraryGeneration += 1
-        loadedLibraryScope = nil
-        loadedLibraryPageCount = 0
-        libraryPageTask?.cancel()
-        libraryPageTask = nil
-        seenCursors = []
-        seenAssetIDs = []
-        remoteAssets = []
-        nextCursor = nil
-        libraryError = nil
+    private func isCurrentPage(_ scope: CloudGalleryPageScope) -> Bool {
+        !Task.isCancelled && galleryPages.includes(scope, query: cloudGalleryQuery)
     }
 
     func refreshLibrary(preservingLoadedDepth: Bool = false) async {
         guard !Task.isCancelled else { return }
         let today = UTCDate.calendar.startOfDay(for: Date())
-        let query = cloudGalleryQuery
-        let preserveDepth = preservingLoadedDepth && loadedLibraryScope == cloudGalleryPageScope &&
-            query.discovery.filters(query.filters, today: galleryToday) == query.discovery.filters(query.filters, today: today)
-        let pageLimit = preserveDepth ? max(1, loadedLibraryPageCount) : 1
-        invalidateLibraryPages()
-        galleryRefreshPending = false
-        if today != galleryToday { galleryToday = today }
-        let scope = cloudGalleryPageScope
-        loadedLibraryScope = scope
+        let (scope, pageLimit) = galleryPages.begin(query: cloudGalleryQuery, day: today,
+            preservingDepth: preservingLoadedDepth)
         guard await startLibraryPage(in: scope, cursor: nil).value else { return }
-        while loadedLibraryPageCount < pageLimit {
+        while galleryPages.loadedCount < pageLimit {
             guard await loadLibraryPage(in: scope) else { return }
         }
     }
 
     @discardableResult
     func loadLibraryPage(in scope: CloudGalleryPageScope) async -> Bool {
-        guard !Task.isCancelled, scope == cloudGalleryPageScope, scope == loadedLibraryScope else { return false }
+        guard isCurrentPage(scope) else { return false }
         let task: Task<Bool, Never>
-        if let libraryPageTask { task = libraryPageTask }
+        if let current = galleryPages.pageTask { task = current }
         else if let cursor = nextCursor { task = startLibraryPage(in: scope, cursor: cursor) }
         else { return false }
         let loaded = await task.value
-        return loaded && !Task.isCancelled && scope == cloudGalleryPageScope
+        return loaded && isCurrentPage(scope)
     }
 
     private func startLibraryPage(in scope: CloudGalleryPageScope, cursor: String?) -> Task<Bool, Never> {
-        libraryLoading = true
         let task = Task { await fetchLibraryPage(in: scope, cursor: cursor) }
-        libraryPageTask = task
+        galleryPages.pageTask = task
         return task
     }
 
     private func fetchLibraryPage(in scope: CloudGalleryPageScope, cursor: String?) async -> Bool {
-        defer {
-            if scope.generation == libraryGeneration {
-                libraryPageTask = nil
-                libraryLoading = false
-            }
-        }
-        guard !Task.isCancelled, scope == cloudGalleryPageScope else { return false }
+        defer { galleryPages.finishPage(in: scope) }
+        guard isCurrentPage(scope) else { return false }
         let query = scope.query
         let filters = query.discovery.filters(query.filters, today: galleryToday)
         let cacheStore = try? store()
@@ -323,41 +302,45 @@ final class BackupCoordinator: ObservableObject {
             let connection = try remoteLibrary()
             let page = try await connection.loadTimelinePage(cursor: cursor, trashed: query.trash,
                 favorite: query.favorite, albumId: query.album, filters: filters, store: cacheStore)
-            guard !Task.isCancelled, scope == cloudGalleryPageScope else { return false }
-            if let next = page.nextCursor, !seenCursors.insert(next).inserted { throw RemoteLibraryError.invalidCursor }
-            let additions = page.items.filter { seenAssetIDs.insert($0.id).inserted }
-            if !additions.isEmpty { remoteAssets.append(contentsOf: additions) }
-            if page.nextCursor == nil { seenAssetIDs = [] }
-            loadedLibraryPageCount += 1
-            nextCursor = page.nextCursor; libraryError = nil
+            guard isCurrentPage(scope) else { return false }
+            try galleryPages.append(page)
             status = "\(page.cached ? "离线缓存 · " : "")已加载 \(remoteAssets.count) 项云端媒体"
-            if cursor == nil { Task {
-                guard scope == cloudGalleryPageScope else { return }
-                let albums = try? await connection.albums()
-                guard scope == cloudGalleryPageScope else { return }
-                if let albums { remoteAlbums = albums }
-                guard scope == cloudGalleryPageScope else { return }
-                let tags = try? await connection.tags()
-                guard scope == cloudGalleryPageScope else { return }
-                if let tags { remoteTags = tags }
-            } }
+            if cursor == nil {
+                galleryPages.metadataTask = Task { [weak self] in
+                    guard let self else { return }
+                    await self.loadLibraryMetadata(in: scope, connection: connection)
+                }
+            }
             return true
         } catch {
-            if !Task.isCancelled, scope == cloudGalleryPageScope {
-                libraryError = error.localizedDescription; status = error.localizedDescription
+            if isCurrentPage(scope) {
+                let message = error.localizedDescription
+                galleryPages.fail(message)
+                status = message
             }
             return false
         }
     }
+
+    private func loadLibraryMetadata(in scope: CloudGalleryPageScope, connection: RemoteLibrary) async {
+        defer { galleryPages.finishMetadata(in: scope) }
+        guard isCurrentPage(scope) else { return }
+        let albums = try? await connection.albums()
+        guard isCurrentPage(scope) else { return }
+        if let albums { remoteAlbums = albums }
+        let tags = try? await connection.tags()
+        guard isCurrentPage(scope) else { return }
+        if let tags { remoteTags = tags }
+    }
+
     var gallerySyncIdentity: (profile: String, generation: Int) { credentialIdentity }
     func recordGalleryChanges(_ changed: Bool, for identity: (profile: String, generation: Int)) {
-        guard identity == gallerySyncIdentity else { return }
+        guard changed, identity == credentialIdentity else { return }
         // This invalidates the account's current query, not the query active when sync began.
-        galleryRefreshPending = galleryRefreshPending || changed
+        galleryPages.markRefreshPending()
     }
     func refreshSynchronizedGallery(when ready: Bool, refresh: () async -> Void) async {
-        guard ready, !libraryLoading, galleryRefreshPending else { return }
-        galleryRefreshPending = false
+        guard galleryPages.takeRefresh(when: ready) else { return }
         await refresh()
     }
     func synchronizeGallery() async {
@@ -374,7 +357,7 @@ final class BackupCoordinator: ObservableObject {
                 // Keep the previous device choices when only the options request failed.
                 devices = nil
             }
-            guard !Task.isCancelled, requestIdentity == gallerySyncIdentity else { return }
+            guard isCurrent(requestIdentity) else { return }
             if let devices {
                 remoteDevices = devices.compactMap { row in
                     guard let id = row["device_id"] as? String, let name = row["name"] as? String else { return nil }
@@ -384,7 +367,7 @@ final class BackupCoordinator: ObservableObject {
             _ = try await GallerySynchronizer.shared.synchronize(library: connection, store: cache, profile: identity) {
                 self.recordGalleryChanges(true, for: requestIdentity)
             }
-        } catch { if !Task.isCancelled && requestIdentity == gallerySyncIdentity { status = "图库缓存待同步：\(error.localizedDescription)" } }
+        } catch { if isCurrent(requestIdentity) { status = "图库缓存待同步：\(error.localizedDescription)" } }
     }
     func enqueueLocal(_ descriptors: [String]) async {
         let identity = credentialIdentity
@@ -395,41 +378,26 @@ final class BackupCoordinator: ObservableObject {
                 try cache.client.transfer(["op": "create_batch", "id": UUID().uuidString, "items": items])
             }
             await refreshTransfers().value
-            guard identity == credentialIdentity, !Task.isCancelled else { return }
+            guard isCurrent(identity) else { return }
             await runBackup()
         } catch { status = error.localizedDescription }
     }
     func enqueueDownloads(_ assets: [RemoteAsset]) {
-        var added = 0
-        for asset in assets where downloadingAssetIds.insert(asset.id).inserted {
-            // An explicit retry replaces its stale failure in the pending grid.
-            downloads.removeAll {
-                $0.asset?.id == asset.id && ($0.phase == "已取消" || $0.phase.hasPrefix("下载失败："))
-            }
-            let id = UUID()
-            downloadQueue.append((id: id, asset: asset))
-            downloads.append(DownloadTransfer(id: id, name: asset.primary?.filename ?? "媒体",
-                total: Int64(clamping: asset.primary?.contentSize ?? 0), bytes: 0, phase: "等待下载", asset: asset))
-            added += 1
-        }
+        let added = downloadQueue.enqueue(assets)
         guard added > 0 else { return }
         status = "已加入下载：\(added) 项"
         if downloadTask == nil {
-            let profile = self.profile
-            let generation = credentialGeneration
-            downloadTask = Task { await drainDownloads(for: profile, generation: generation) }
+            let identity = credentialIdentity
+            downloadTask = Task { await drainDownloads(for: identity) }
         }
     }
-    private func drainDownloads(for identity: String, generation: Int) async {
-        guard !Task.isCancelled, identity == profile, generation == credentialGeneration else { return }
-        func checkCurrent() throws {
-            try Task.checkCancellation()
-            guard identity == profile, generation == credentialGeneration else { throw CancellationError() }
-        }
+    private func drainDownloads(for identity: CredentialScope) async {
+        guard isCurrent(identity) else { return }
+        func checkCurrent() throws { try requireCurrent(identity) }
         downloadRate.start()
         defer {
-            if identity == profile && generation == credentialGeneration {
-                downloadTask = nil; activeDownloadID = nil; downloadRate.reset()
+            if identity == credentialIdentity {
+                downloadTask = nil; downloadRate.reset()
             }
         }
         var completed = 0
@@ -440,47 +408,36 @@ final class BackupCoordinator: ObservableObject {
             try checkCurrent()
             guard authorization == .authorized || authorization == .limited else { throw CoordinatorFailure.message("需要保存到相册的权限") }
             let connection = try remoteLibrary()
-            try checkCurrent()
-            while !downloadQueue.isEmpty {
+            while true {
                 try checkCurrent()
-                let (id, asset) = downloadQueue.removeFirst()
-                activeDownloadID = id
-                if let index = downloads.firstIndex(where: { $0.id == id }) { downloads[index].phase = "正在下载" }
+                guard let transfer = downloadQueue.startNext() else { break }
+                let id = transfer.id
                 do {
-                    let filename = try await connection.restoreToPhotos(asset: asset) { [weak self] bytes in
+                    let filename = try await connection.restoreToPhotos(asset: transfer.asset) { [weak self] bytes in
                         Task { @MainActor in
-                            guard let self, self.profile == identity, self.credentialGeneration == generation,
-                                self.activeDownloadID == id,
-                                let index = self.downloads.firstIndex(where: { $0.id == id }) else { return }
-                            let received = max(self.downloads[index].bytes, bytes)
-                            self.downloadRate.record(bytes: received - self.downloads[index].bytes)
-                            self.downloads[index].bytes = received
+                            guard let self, self.credentialIdentity == identity else { return }
+                            let received = self.downloadQueue.recordProgress(for: id, received: bytes)
+                            if received > 0 { self.downloadRate.record(bytes: received) }
                         }
                     }
                     try checkCurrent()
                     completed += 1
                     status = "已保存到手机：\(filename)"
-                    if let index = downloads.firstIndex(where: { $0.id == id }) {
-                        downloads[index].phase = "已保存到手机"
-                        downloads[index].bytes = downloads[index].total
-                    }
+                    downloadQueue.finish(id, with: .saved)
                 } catch {
                     try checkCurrent()
                     failed += 1
-                    status = "下载失败：\(error.localizedDescription)"
-                    if let index = downloads.firstIndex(where: { $0.id == id }) { downloads[index].phase = status }
+                    let failure = DownloadTransfer.Outcome.failed(error.localizedDescription)
+                    status = failure.label
+                    downloadQueue.finish(id, with: failure)
                 }
-                activeDownloadID = nil
-                downloadingAssetIds.remove(asset.id)
             }
             status = failed == 0 ? "已保存 \(completed) 项到手机相册" : "下载完成：已保存 \(completed) 项，\(failed) 项失败，请在“传输”中查看"
         } catch {
-            if identity == profile && generation == credentialGeneration {
-                status = "下载失败：\(error.localizedDescription)"
-                for (id, _) in downloadQueue {
-                    if let index = downloads.firstIndex(where: { $0.id == id }) { downloads[index].phase = status }
-                }
-                downloadQueue = []; downloadingAssetIds = []
+            if identity == credentialIdentity {
+                let reason = error.localizedDescription
+                status = DownloadTransfer.Outcome.failed(reason).label
+                downloadQueue.failOutstanding(reason)
             }
         }
     }
@@ -489,13 +446,13 @@ final class BackupCoordinator: ObservableObject {
         let identity = gallerySyncIdentity
         do {
             let connection = try remoteLibrary()
-            guard identity == gallerySyncIdentity else { return false }
+            guard isCurrent(identity) else { return false }
             try await operation(connection)
-            guard !Task.isCancelled, identity == gallerySyncIdentity else { return false }
+            guard isCurrent(identity) else { return false }
             await refreshLibrary()
             return identity == gallerySyncIdentity
         } catch {
-            if !Task.isCancelled && identity == gallerySyncIdentity { status = error.localizedDescription }
+            if isCurrent(identity) { status = error.localizedDescription }
             return false
         }
     }
@@ -516,10 +473,10 @@ final class BackupCoordinator: ObservableObject {
         let identity = gallerySyncIdentity
         do {
             let groups = try await remoteLibrary().duplicateGroups()
-            guard !Task.isCancelled, identity == gallerySyncIdentity else { return }
+            guard isCurrent(identity) else { return }
             duplicateGroups = groups
             status = duplicateGroups.isEmpty ? "没有检测到重复项" : "检测到 \(duplicateGroups.count) 组重复项"
-        } catch { if !Task.isCancelled && identity == gallerySyncIdentity { status = error.localizedDescription } }
+        } catch { if isCurrent(identity) { status = error.localizedDescription } }
     }
     func deletePermanently(_ asset: RemoteAsset) async {
         await updateGallery { try await $0.deletePermanently(asset: asset) }
@@ -573,13 +530,12 @@ final class BackupCoordinator: ObservableObject {
         }
         do {
             try await backupWork(self, run)
-            try Task.checkCancellation()
-            guard identity == credentialIdentity else { return false }
+            try requireCurrent(identity)
             status = ""
             return true
         } catch CoordinatorFailure.windowComplete {
             // Hitting the background window is a successful checkpoint, even if the final job used it up exactly.
-            guard !Task.isCancelled, identity == credentialIdentity else { return false }
+            guard isCurrent(identity) else { return false }
             status = ""
             return true
         } catch is CancellationError {
@@ -591,70 +547,33 @@ final class BackupCoordinator: ObservableObject {
     }
 
     private func executeBackup(_ run: BackupRun) async throws {
-        let identity = profile
-        let generation = credentialGeneration
+        let identity = credentialIdentity
         let store = try store()
         let connection = try remoteLibrary()
-        guard identity == profile, generation == credentialGeneration else { throw CancellationError() }
+        try requireCurrent(identity)
         let upload = uploader ?? BackgroundUploader(client: store.client, serverURL: connection.serverURL, token: connection.token,
             wifiOnly: backupPreferences.wifiOnly)
         uploader = upload
-        var processed = 0
-        func checkCurrent() throws {
-            try Task.checkCancellation()
-            guard identity == profile, generation == credentialGeneration else { throw CancellationError() }
-        }
+        let queue = BackupQueueDrain(store: store, run: run)
+        func checkCurrent() throws { try requireCurrent(identity) }
         func drain() async throws {
-            while true {
-                try checkCurrent()
-                try run.checkUploadBudget(processed)
-                let next = try await Task.detached(priority: .utility) {
-                    try store.client.next(stagingRoot: store.staging.path)
-                }.value
-                guard let job = next else { break }
-                do {
-                    try checkCurrent()
-                    status = "正在上传：\(job.request.filename)"
-                    activeUploadJobID = job.jobId; uploadProgress = [:]
-                    refreshTransfers()
-                    try await upload.submit(job, transferredBytes: { [weak self] bytes in
-                        Task { @MainActor in
-                            guard let self, self.profile == identity, self.credentialGeneration == generation,
-                                self.activeUploadJobID == job.jobId else { return }
-                            self.uploadRate.record(bytes: bytes)
-                        }
-                    }) { [weak self] progress in
-                        Task { @MainActor in
-                            guard let self, self.profile == identity, self.credentialGeneration == generation,
-                                self.activeUploadJobID == job.jobId else { return }
-                            self.uploadProgress[job.request.sourceAssetId] = progress
-                        }
+            try await queue.drain(checkCurrent: checkCurrent, submit: { job in
+                status = "正在上传：\(job.request.filename)"
+                activeUploadJobID = job.jobId; uploadProgress = [:]
+                refreshTransfers()
+                try await upload.submit(job, transferredBytes: { [weak self] bytes in
+                    Task { @MainActor in
+                        guard let self, self.isCurrentUpload(job.jobId, scope: identity) else { return }
+                        self.uploadRate.record(bytes: bytes)
+                    }
+                }) { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, self.isCurrentUpload(job.jobId, scope: identity) else { return }
+                        self.uploadProgress[job.request.sourceAssetId] = progress
                     }
                 }
-                catch {
-                    // Cancellation must also release uploading state in the cached queue.
-                    let superseded: Bool
-                    if let uploadError = error as? UploadFailure, case .superseded = uploadError {
-                        superseded = true
-                    } else { superseded = false }
-                    if superseded {
-                        try store.client.transfer(["op": "supersede", "job_id": job.jobId])
-                        processed += 1
-                        refreshTransfers()
-                        continue
-                    }
-                    let policy = UploadHTTPFailure.policy(for: error)
-                    try store.client.transfer(["op": "fail_upload", "job_id": job.jobId,
-                        "error": error.localizedDescription, "retryable": policy.retryable,
-                        "retry_after_ms": policy.retryAfterMs as Any? ?? NSNull()])
-                    if policy.retryable && !(error is InactiveUpload) { throw error }
-                    // Continue after a cancelled batch or a permanent rejection.
-                    activeUploadJobID = nil; uploadProgress = [:]
-                    processed += 1
-                    refreshTransfers()
-                    continue
-                }
-                processed += 1
+            }) {
+                guard isCurrent(identity) else { return }
                 activeUploadJobID = nil; uploadProgress = [:]
                 refreshTransfers()
             }
@@ -679,6 +598,10 @@ final class BackupCoordinator: ObservableObject {
         }
         try await drain()
         try checkCurrent()
+    }
+
+    private func isCurrentUpload(_ jobID: String, scope: CredentialScope) -> Bool {
+        activeUploadJobID == jobID && isCurrent(scope)
     }
 
     @discardableResult

@@ -1,16 +1,5 @@
 import Foundation
 
-struct DownloadTransfer: Identifiable {
-    let id: UUID
-    let name: String
-    let total: Int64
-    var bytes: Int64
-    var phase: String
-    var asset: RemoteAsset? = nil
-
-    var isCompleted: Bool { phase == "已保存到手机" }
-}
-
 enum TransferPhotoSource {
   case photoKit(String)
   case remote(RemoteAsset)

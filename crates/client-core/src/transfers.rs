@@ -1,7 +1,7 @@
 use crate::{
     contract::validate_contract,
     database::connection::{params, OptionalExtension, Transaction},
-    queue::{now_ms, prepared_manifest},
+    queue::{has_upload_owner, now_ms, prepared_manifest},
     Client, ClientError,
 };
 use serde::Deserialize;
@@ -18,19 +18,16 @@ const BATCH_ACTIVE: &str = "SELECT EXISTS(SELECT 1 FROM backup_batches b
     WHERE b.id=?1 AND b.cancelled=0
       AND EXISTS(SELECT 1 FROM backup_batch_items i WHERE i.batch_id=b.id))";
 
-macro_rules! has_upload_owner {
-    () => {
-        "(jobs.automatic=1 OR EXISTS(SELECT 1 FROM batch_jobs r
-            JOIN backup_batches b ON b.id=r.batch_id WHERE r.job_id=jobs.id AND b.cancelled=0))"
-    };
-}
-
-const UPLOAD_ACTIVE: &str = concat!("SELECT ", has_upload_owner!(), " FROM jobs WHERE id=?1");
+const UPLOAD_ACTIVE: &str = concat!(
+    "SELECT ",
+    has_upload_owner!("jobs"),
+    " FROM jobs WHERE id=?1"
+);
 
 // Retry deadlines gate preparation; delayed retries still require a future run.
 const HAS_PENDING_UPLOAD: &str = concat!(
     "SELECT EXISTS(SELECT 1 FROM jobs WHERE state IN ('discovered','preparing','ready','retry_wait') AND ",
-    has_upload_owner!(),
+    has_upload_owner!("jobs"),
     ")"
 );
 
@@ -322,17 +319,7 @@ impl Client {
                 Value::Null
             }
             TransferCommand::ClearCompletedBatch { batch_id } => {
-                let completed: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM backup_batch_items i WHERE i.batch_id=b.id)
-                        AND NOT EXISTS(SELECT 1 FROM backup_batch_items i WHERE i.batch_id=b.id
-                            AND (i.state!='queued'
-                                OR NOT EXISTS(SELECT 1 FROM batch_jobs r WHERE r.batch_id=i.batch_id AND r.item_id=i.id)
-                                OR EXISTS(SELECT 1 FROM batch_jobs r JOIN jobs j ON j.id=r.job_id
-                                    WHERE r.batch_id=i.batch_id AND r.item_id=i.id AND j.state!='complete')))
-                     FROM backup_batches b WHERE b.id=?1",
-                    params![batch_id], |row| row.get(0),
-                ).optional()?.ok_or(ClientError::NotFound)?;
-                if !completed {
+                if !presentation::batch_is_complete(&mut tx, &batch_id)? {
                     return Err(ClientError::InvalidContract(
                         "only completed batches can be cleared".into(),
                     ));

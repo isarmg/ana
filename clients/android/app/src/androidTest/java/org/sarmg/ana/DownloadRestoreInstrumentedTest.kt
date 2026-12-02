@@ -48,7 +48,7 @@ class DownloadRestoreInstrumentedTest {
         val file = File(context.cacheDir, filename).apply { writeBytes(bytes) }
         val handle = NativeBridgeV1.open(paths.database.path, MobileContractV1.putIdentity(JSONObject()).put("part_size", 4096).toString())
         val hash = try {
-            MediaScanner(context).enqueue(handle, filename, "primary", "photo", "primary", file, filename, "image/png", 1, 1, JSONObject(), false)
+            TransferStore.enqueueResource(handle, filename, "primary", "photo", "primary", file, filename, "image/png", 1, 1, JSONObject(), false)
             MobileContractV1.requireEnvelope(NativeBridgeV1.next(handle, paths.staging.path)).getJSONObject("value").getJSONObject("request").getString("content_blake3")
         } finally { NativeBridgeV1.close(handle); file.delete(); paths.database.parentFile!!.deleteRecursively(); paths.staging.parentFile!!.deleteRecursively() }
         val resource = RemoteResource(UUID.randomUUID().toString(), "primary", filename, "image/png", "/fixture-original", bytes.size.toLong(), null, hash)

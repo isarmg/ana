@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 blake3.workspace = true
 ana-protocol.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 
 [lints]

@@ -78,42 +78,4 @@ if grep -q -F 'unsigned.tar.gz' .github/workflows/release.yml; then
     fail "iOS releases must publish IPA files rather than app tarballs"
 fi
 
-# Source contract only: pair with the Rust retained-client queue regression.
-# This does not execute BGTask/URLSession cancellation timing on an iOS device.
-python3 - <<'PYIOS'
-from pathlib import Path
-
-source = Path("clients/ios/Ana/Backup/BackupCoordinator.swift").read_text()
-drain = source.index("func drain() async throws {")
-submit = source.index("try await upload.submit(", drain)
-start = source.index("catch {", submit)
-cleanup = source.index('try store.client.transfer(["op": "fail_upload"', start)
-end = source.index("processed += 1", cleanup)
-before_cleanup = source[start:cleanup]
-after_cleanup = source[cleanup:end]
-assert "throw error" not in before_cleanup, "Upload cancellation must record retry before propagating"
-assert "throw error" in after_cleanup, "Upload cancellation must still propagate after queue cleanup"
-assert "case .superseded = uploadError" in before_cleanup, "Superseded handling must remain distinct"
-print("iOS upload cancellation source contract passed (native lifecycle not executed)")
-PYIOS
-
-# Source-backed preview fallback checks; native UI execution is a separate gate.
-python3 scripts/tests/test-cloud-preview-fallback.py
-python3 scripts/tests/test-ios-gallery-metadata.py
-
-# The native suite covers metadata refresh and failure recovery. Keep the stale-
-# generation guard probe until deferred metadata completion has native coverage;
-# do not freeze unrelated call counts or exception-handler counts.
-python3 - <<'PYMETADATA'
-from pathlib import Path
-source = Path("clients/android/app/src/main/java/org/sarmg/ana/gallery/cloud/CloudGalleryScreen.kt").read_text()
-page = source.split("suspend fun loadPage(reset: Boolean)", 1)[1].split("    fun load(reset:", 1)[0]
-metadata = page.split("if (reset) scope.launch {", 1)[1]
-assert page.index("assets.addAll(") < page.index("if (reset) scope.launch {")
-assert metadata.index("val latest = read()") < metadata.index("if (requestGeneration == generation) apply(latest)")
-for kind in ("albums", "devices", "tags"):
-    assert f"refreshOptions(source::{kind}) {{ {kind} = it }}" in metadata
-print("Android filter metadata refresh source contract passed (native UI not executed)")
-PYMETADATA
-
 echo "mobile ABI and state-epoch static gate passed"

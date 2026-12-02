@@ -695,6 +695,13 @@ fn clearing_completed_batch_preserves_receipts_originals_and_other_batches_after
         .unwrap();
     let other = batch(&client);
     client.enqueue(resource(&source, Some(&other))).unwrap();
+    let snapshot = current_presentation(&client);
+    let summaries = snapshot["batches"].as_array().unwrap();
+    let summary = summaries.iter().find(|b| b["id"] == completed).unwrap();
+    assert_eq!(summary["items"], 1);
+    assert_eq!(summary["complete"], 1);
+    let summary = summaries.iter().find(|b| b["id"] == other).unwrap();
+    assert_eq!(summary["complete"], 0); // The other item has not been queued.
     client
         .transfer(request(
             json!({"op":"clear_completed_batch","batch_id":completed}),
@@ -755,31 +762,39 @@ fn clearing_incomplete_batch_is_rejected_without_removing_any_work() {
     fs::write(&source, b"12345678").unwrap();
     let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
     let id = batch(&client);
-    let clear = || client.transfer(request(json!({"op":"clear_completed_batch","batch_id":id})));
-    assert!(clear().is_err()); // Pending, without exported resources.
+    let cannot_clear = || {
+        let snapshot = current_presentation(&client);
+        assert_eq!(snapshot["batches"][0]["items"], 1);
+        assert_eq!(snapshot["batches"][0]["complete"], 0);
+        assert!(matches!(
+            client.transfer(request(json!({"op":"clear_completed_batch","batch_id":id}))),
+            Err(ClientError::InvalidContract(message)) if message == "only completed batches can be cleared"
+        ));
+    };
+    cannot_clear(); // Pending, without exported resources.
     client
         .transfer(request(
             json!({"op":"set_item","batch_id":id,"item_id":"selected",
         "state":"queued","error":null}),
         ))
         .unwrap();
-    assert!(clear().is_err()); // Queued, but without any linked resources.
+    cannot_clear(); // Queued, but without any linked resources.
     let input = resource(&source, Some(&id));
     let job = client.enqueue(input.clone()).unwrap();
-    assert!(clear().is_err());
+    cannot_clear();
     let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
     let prepared = client.next_prepared(&staging).unwrap().unwrap();
     mark_uploading(&client, &job).unwrap();
-    assert!(clear().is_err());
+    cannot_clear();
     fail_upload(&client, &job, "network failure", true);
-    assert!(clear().is_err());
+    cannot_clear();
     bind_for_receipts(&client);
     accept_receipt(&client, &prepared);
     let mut thumbnail = input;
     thumbnail.source_resource_id = "thumbnail".into();
     thumbnail.role = "thumbnail".into();
     client.enqueue(thumbnail).unwrap();
-    assert!(clear().is_err()); // One completed original does not complete the batch.
+    cannot_clear(); // One completed original and a pending thumbnail.
     let thumbnail_job = client.next_prepared(&staging).unwrap().unwrap();
     accept_receipt(&client, &thumbnail_job);
     client
@@ -788,7 +803,7 @@ fn clearing_incomplete_batch_is_rejected_without_removing_any_work() {
         "state":"blocked","error":"another resource could not be exported"}),
         ))
         .unwrap();
-    assert!(clear().is_err()); // Failed preparation must still be retryable.
+    cannot_clear(); // Blocked export remains retryable after all linked jobs finish.
     let snapshot = current_presentation(&client);
     let items = &snapshot["items"];
     assert_eq!(items[0]["resources"], 2);
@@ -1125,6 +1140,94 @@ fn queue_selection_preserves_active_batch_retry_and_automatic_ownership() {
 }
 
 #[test]
+fn prepared_and_discovered_selection_respect_exact_retry_deadlines() {
+    use crate::queue::{SELECT_DISCOVERED, SELECT_PREPARED};
+
+    let root = tempfile::tempdir().unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let source = root.path().join("unused.jpg");
+    let job = |name: &str, state: &str, prepared: bool, updated: i64, retry: i64| {
+        let mut input = resource(&source, None);
+        input.source_resource_id = name.into();
+        let id = client.enqueue(input).unwrap();
+        // These queries select rows only. The manifest bytes are not used here.
+        client
+            .lock_connection()
+            .unwrap()
+            .execute(
+                "UPDATE jobs SET state=?2, prepared_json=?3, updated_at_ms=?4, next_retry_ms=?5
+                 WHERE id=?1",
+                params![id, state, prepared.then_some("{}"), updated, retry],
+            )
+            .unwrap();
+        id
+    };
+    let future_prepared = job("future-prepared", "retry_wait", true, 0, 101);
+    job("in-flight", "uploading", true, 1, 0);
+    let discovered = job("discovered", "discovered", false, 2, 0);
+    let due_prepared = job("due-prepared", "retry_wait", true, 3, 100);
+    let due_discovered = job("due-discovered", "retry_wait", false, 4, 100);
+    let future_discovered = job("future-discovered", "retry_wait", false, 2, 101);
+    let unlinked = job("unlinked-manual", "ready", true, 1, 0);
+    client
+        .lock_connection()
+        .unwrap()
+        .execute("UPDATE jobs SET automatic=0 WHERE id=?1", params![unlinked])
+        .unwrap();
+    let selected = |query: &'static str, now: i64| {
+        client
+            .lock_connection()
+            .unwrap()
+            .query_row(query, params![now], |row| row.get::<_, String>(0))
+            .optional()
+            .unwrap()
+    };
+
+    assert_eq!(selected(SELECT_PREPARED, 99), None);
+    assert_eq!(selected(SELECT_PREPARED, 100), Some(due_prepared));
+    assert_eq!(selected(SELECT_PREPARED, 101), Some(future_prepared));
+    assert_eq!(
+        selected(SELECT_DISCOVERED, 100).as_deref(),
+        Some(discovered.as_str())
+    );
+    client
+        .lock_connection()
+        .unwrap()
+        .execute(
+            "UPDATE jobs SET state='complete' WHERE id=?1",
+            params![discovered],
+        )
+        .unwrap();
+    assert_eq!(selected(SELECT_DISCOVERED, 99), None);
+    assert_eq!(selected(SELECT_DISCOVERED, 100), Some(due_discovered));
+    assert_eq!(selected(SELECT_DISCOVERED, 101), Some(future_discovered));
+}
+
+#[test]
+fn queue_selection_does_not_run_membership_queries_per_candidate() {
+    use crate::queue::{SELECT_DISCOVERED, SELECT_PREPARED};
+
+    let root = tempfile::tempdir().unwrap();
+    let client = Client::open(root.path().join("client.sqlite"), config()).unwrap();
+    let mut connection = client.lock_connection().unwrap();
+    for query in [SELECT_PREPARED, SELECT_DISCOVERED] {
+        let explain = format!("EXPLAIN QUERY PLAN {query}");
+        let plan = connection
+            .prepare(sqlx::AssertSqlSafe(explain.as_str()))
+            .unwrap()
+            .query_map(params![100_i64], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(!plan.is_empty());
+        assert!(
+            !plan.iter().any(|step| step.contains("CORRELATED")),
+            "{plan:?}"
+        );
+    }
+}
+
+#[test]
 fn retry_reuses_prepared_parts_even_after_private_source_is_removed() {
     let root = tempfile::tempdir().unwrap();
     let staging = root.path().join(MOBILE_STAGING_DIRECTORY);
@@ -1446,7 +1549,30 @@ fn receipt_is_atomic_and_thumbnail_failure_does_not_erase_original_success() {
     assert_eq!(items[0]["resources"], 2);
     assert_eq!(items[0]["complete"], 1);
     assert_eq!(items[0]["originals_complete"], 1);
+    assert_eq!(items[0]["upload_error"], "thumbnail failed");
     assert_eq!(job_state(&client, &id), "complete");
+
+    let mut companion = resource(&source, Some(&b));
+    companion.source_resource_id = "companion".into();
+    let companion = client.enqueue(companion).unwrap();
+    fail_upload(&client, &companion, "companion failed", true);
+    client
+        .transfer(request(
+            json!({"op":"gallery","command":{"op":"declare_resources",
+            "source_id":"asset","modified_ms":1,"originals":2}}),
+        ))
+        .unwrap();
+    let snapshot = current_presentation(&client);
+    let item = &snapshot["items"][0];
+    assert_eq!(item["resources"], 3);
+    assert_eq!(item["originals_expected"], 2);
+    // The report uses the first errored link in the (batch, item, job) key order.
+    let first_error = if thumb < companion {
+        "thumbnail failed"
+    } else {
+        "companion failed"
+    };
+    assert_eq!(item["upload_error"], first_error);
 }
 
 #[test]
@@ -1595,7 +1721,6 @@ fn declared_multiresource_completeness_and_manual_override_are_precise() {
         .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
         .unwrap()
         .unwrap();
-    client.transfer(request(json!({"op":"receipt","job_id":id,"asset_id":Uuid::new_v4(),"resource_id":Uuid::new_v4(),"content_blake3":job.request.content_blake3}))).unwrap();
     let details = || gallery(json!({"op":"local_items","source_ids":["asset"]}));
     let unbacked = || gallery(json!({"op":"local_index_page","unbacked":true}))["rows"].take();
     let assert_unbacked_asset = || {
@@ -1603,6 +1728,10 @@ fn declared_multiresource_completeness_and_manual_override_are_precise() {
         assert_eq!(rows.as_array().unwrap().len(), 1);
         assert_eq!(rows[0]["source_id"], "asset");
     };
+    mark_uploading(&client, &id).unwrap();
+    assert_eq!(details()[0]["backup_state"], "uploading");
+    assert_unbacked_asset();
+    client.transfer(request(json!({"op":"receipt","job_id":id,"asset_id":Uuid::new_v4(),"resource_id":Uuid::new_v4(),"content_blake3":job.request.content_blake3}))).unwrap();
     assert_eq!(details()[0]["backup_state"], "queued");
     assert_unbacked_asset();
     let mut motion = input;

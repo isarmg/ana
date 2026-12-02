@@ -29,6 +29,13 @@ impl Client {
             "other" => MediaKind::Other,
             value => return Err(ClientError::InvalidMediaKind(value.to_owned())),
         };
+        let metadata = input
+            .metadata_json
+            .as_deref()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .transpose()?
+            // An explicit null and absent metadata have the same wire form.
+            .filter(|metadata| !metadata.is_null());
         // A lost cache must not turn a retry of an existing operation into a
         // fresh server upload. Keep the old intent until reconstruction commits.
         let previous: Option<PreparedJob> = {
@@ -53,6 +60,9 @@ impl Client {
             .map_err(|_| ClientError::InvalidContract("prepared part size is out of range".into()))?
             .unwrap_or(self.config.part_size);
         let staging = PrivateDirectory::create(staging_root)?;
+        if staging.path().to_str().is_none() {
+            return Err(std::io::Error::other("staging directory path is not UTF-8").into());
+        }
         let mut generation_id = Uuid::new_v4().to_string();
         let relative_generation = RelativePath::new(Path::new(job_id).join(&generation_id))?;
         let output_dir = staging.resolve(&relative_generation);
@@ -72,15 +82,12 @@ impl Client {
             storage_encoding: StorageEncoding::PlainV1,
             content_size: content.content_size,
             content_blake3: content.content_blake3,
-            metadata: input
-                .metadata_json
-                .as_deref()
-                .map(serde_json::from_str::<serde_json::Value>)
-                .transpose()?
-                // An explicit null and absent metadata have the same wire form.
-                .filter(|metadata| !metadata.is_null()),
+            metadata,
             parts: content.parts.iter().map(|part| part.spec.clone()).collect(),
         };
+        for part in &content.parts {
+            sync_file_and_parent(&part.path)?;
+        }
         if let Some(previous) = previous.filter(|previous| previous.request == request) {
             // Only publish identical bytes under the original operation UUID.
             // Stage elsewhere first; a crash must never truncate surviving parts.
@@ -100,16 +107,15 @@ impl Client {
             }
             for part in &mut content.parts {
                 let destination = original_dir.join(format!("{:08}.part", part.spec.index));
-                sync_file_and_parent(&part.path)?;
                 fs::rename(&part.path, &destination)?;
                 part.path = destination;
             }
             sync_directory(&original_dir)?;
-            sync_directory(original_dir.parent().ok_or_else(|| {
-                ClientError::InvalidContract("missing staging job directory".into())
-            })?)?;
             generation_id = previous.generation_id;
         }
+        // Persist the generation's directory entry before the database points to it.
+        sync_directory(&staging.path().join(job_id))?;
+        staging.sync()?;
         let prepared = PreparedJob {
             product: MOBILE_PRODUCT.to_owned(),
             application_version: MOBILE_APPLICATION_VERSION.to_owned(),
@@ -128,10 +134,6 @@ impl Client {
                 .collect(),
         };
         let prepared_json = serde_json::to_string(&prepared)?;
-        for part in &prepared.local_parts {
-            sync_file_and_parent(Path::new(&part.path))?;
-        }
-        staging.sync()?;
         let mut connection = self.lock_connection()?;
         connection.execute(
             "UPDATE jobs SET state = 'ready', prepared_json = ?2, error = NULL, updated_at_ms = ?3 WHERE id = ?1",
@@ -163,16 +165,27 @@ impl PreparedJob {
                 })
     }
 
-    pub(crate) fn cleanup_staging(&self) {
-        let Some(root) = self
+    fn staging_root(&self) -> Option<&Path> {
+        let root = self
             .local_parts
             .first()
-            .and_then(|part| Path::new(&part.path).ancestors().nth(3))
-        else {
+            .and_then(|part| Path::new(&part.path).ancestors().nth(3))?;
+        root.is_absolute().then_some(root)
+    }
+
+    pub(super) fn has_remaining_staging(&self) -> bool {
+        self.staging_root().is_some_and(|root| {
+            let generation = root.join(&self.job_id).join(&self.generation_id);
+            fs::symlink_metadata(generation).is_ok_and(|metadata| metadata.is_dir())
+        })
+    }
+
+    pub(crate) fn cleanup_staging(&self) {
+        let Some(root) = self.staging_root() else {
             return;
         };
         let generation = root.join(&self.job_id).join(&self.generation_id);
-        if root.is_absolute() && self.parts_match_generation(&generation) {
+        if self.parts_match_generation(&generation) {
             let _ = remove_staged_parts(
                 root,
                 &self.job_id,

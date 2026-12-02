@@ -54,11 +54,12 @@ final class LocalPhotoLibraryChanges: NSObject, ObservableObject, PHPhotoLibrary
     deinit { PHPhotoLibrary.shared().unregisterChangeObserver(self) }
     // Cached directory readiness does not imply this observer has fetch results.
     // Idempotence preserves pending changes when another load is already queued.
-    @MainActor func ensureTracking() -> Bool {
+    @MainActor @discardableResult func ensureTracking() -> Bool {
         guard assets == nil else { return false }
         assets = PHAsset.fetchAssets(with: LocalCatalog.fetchOptions())
         collections = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
         libraryAlbums = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumUserLibrary, options: nil)
+        fullScan = true
         Self.log.info("photo tracking initialized with \(self.assets?.count ?? 0) assets")
         return true
     }

@@ -77,7 +77,7 @@ class LocalGalleryRefreshInstrumentedTest {
             val modified = media.getLong("modified_ms")
             TransferStore.gallery(handle, "declare_resources", JSONObject().put("source_id", sourceId)
                 .put("modified_ms", modified).put("originals", 1))
-            MediaScanner(context).enqueue(handle, sourceId, sourceId, "photo", "primary", file, file.name,
+            TransferStore.enqueueResource(handle, sourceId, sourceId, "photo", "primary", file, file.name,
                 "image/png", media.getLong("created_ms"), modified, JSONObject(), false)
             val job = MobileContractV1.requireEnvelope(NativeBridgeV1.next(handle, session.paths.staging.path)).getJSONObject("value")
             val receipt = JSONObject(job.getJSONObject("request").toString())

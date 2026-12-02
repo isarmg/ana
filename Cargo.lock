@@ -39,6 +39,7 @@ version = "1.0.10"
 dependencies = [
  "ana-protocol",
  "blake3",
+ "tempfile",
  "thiserror",
 ]
 

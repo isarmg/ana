@@ -29,15 +29,9 @@ internal fun RemoteImage(context: Context, api: BackupApi?, profile: String, ass
     LaunchedEffect(profile, resource?.cacheIdentity, thumbnail?.cacheIdentity, loadPreview, api) {
         if (resource != null && api != null) {
             try {
-                if (loadPreview) thumbnail?.let {
-                    // A thumbnail is only a progressive placeholder. Its failure
-                    // must not prevent loading the independently stored preview.
-                    try { bitmap = RemoteImageCache.load(context, api, profile, it, false) }
-                    catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { }
-                }
-                val loaded = RemoteImageCache.load(context, api, profile, resource, loadPreview)
-                if (loaded != null) bitmap = loaded
+                loadRemoteImage(resource, thumbnail, loadPreview,
+                    fetch = { item, full -> RemoteImageCache.load(context, api, profile, item, full) },
+                    display = { bitmap = it })
             }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = e.message ?: "图片加载失败" }

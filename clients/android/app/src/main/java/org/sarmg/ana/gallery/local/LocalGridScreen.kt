@@ -30,7 +30,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -64,91 +63,66 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
     var directory by remember(profile) { mutableStateOf(LocalGalleryDirectory()) }
     val details = remember(profile) { LocalGalleryDetails() }
     val gridState = rememberLazyGridState()
-    val selectionState = remember(profile) { LocalGallerySelection<JSONObject> { it.getString("source_id") } }
-    var entryGeneration by remember(profile) { mutableIntStateOf(0) }
-    var previewGeneration by remember(profile) { mutableIntStateOf(0) }
+    val interactions = remember(profile) { LocalGalleryInteractions<JSONObject> { it.getString("source_id") } }
+    val operations = remember(profile) { LocalGalleryOperations() }
     val galleryPreferences = remember { context.getSharedPreferences("gallery_ui", Context.MODE_PRIVATE) }
     var gridColumns by rememberSaveable(profile) { mutableIntStateOf(galleryPreferences.getInt("columns", 3).coerceIn(1, 8)) }
     var albums by remember(profile) { mutableStateOf(LocalCatalog.cachedAlbums(context, profile)) }
     var album by remember(profile) { mutableStateOf<String?>(null) }
     var kind by remember(profile) { mutableStateOf<String?>(null) }
     var unbacked by remember(profile) { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
-    var preview by remember { mutableStateOf<JSONObject?>(null) }
     var menu by remember { mutableStateOf(false) }
     var loadedQuery by remember(profile) { mutableStateOf<LocalGalleryQuery?>(null) }
     var displayedAccess by remember(profile) { mutableStateOf<MediaAccess?>(null) }
-    var queuedRefresh by remember { mutableStateOf(false) }
-    var queuedScan by remember { mutableStateOf(false) }
     val hasFilters = album != null || kind != null || unbacked
     val needsLogin = connection.token.isBlank()
     val density = LocalDensity.current.density
     val thumbnailSize = (((LocalConfiguration.current.screenWidthDp - 32) * density / gridColumns / 64).roundToInt() * 64).coerceIn(64, 512)
-    fun resetSelection() {
-        selectionState.reset(); entryGeneration++; previewGeneration++
-    }
-    fun setPreview(row: JSONObject?) {
-        if (row == null) previewGeneration++
-        preview = row
-    }
-    fun toggle(row: JSONObject) {
-        selectionState.toggle(row)
-    }
+    fun currentQuery() = LocalGalleryQuery(profile, album, kind, unbacked)
     fun clearDisplayedDirectory() {
         directory = LocalGalleryDirectory()
         details.clear()
         loadedQuery = null
         displayedAccess = null
+        interactions.invalidateEntries()
     }
     fun clearAuthorizedMedia() {
         clearDisplayedDirectory()
         LocalThumbnailCache.invalidate()
         albums = emptyMap()
-        resetSelection()
-        setPreview(null)
-    }
-    fun finishOperation(active: Boolean, refresh: (Boolean) -> Unit) {
-        busy = false
-        if (active && queuedRefresh) {
-            val pendingScan = queuedScan
-            queuedRefresh = false
-            queuedScan = false
-            refresh(pendingScan)
-        }
+        interactions.reset()
+        interactions.closePreview()
     }
     fun load(scan: Boolean = false) {
-        val query = LocalGalleryQuery(profile, album, kind, unbacked)
+        val query = currentQuery()
         val changingFilter = query != loadedQuery
         if (changingFilter && loadedQuery != null) {
             clearDisplayedDirectory()
-            setPreview(null)
+            interactions.closePreview()
         }
-        if (busy) {
+        if (operations.busy) {
             if (scan) displayedAccess?.let { displayed ->
                 // A partial selection may change before its permission flags do.
                 val current = MediaAccess.read(context)
                 if (current != displayed || !current.photos || !current.videos) clearAuthorizedMedia()
             }
-            queuedRefresh = true; queuedScan = queuedScan || scan
+            operations.deferRefresh(scan)
             return
         }
-        if (changingFilter) entryGeneration++
-        busy = true
-        scope.launch {
+        operations.run(scope, refresh = { load(scan = it) }) {
             try {
                 val access = MediaAccess.read(context)
                 if (!access.any) {
                     clearAuthorizedMedia()
                     notice = ""
-                    return@launch
+                    return@run
                 }
                 val fullAccess = access.photos && access.videos
                 fun stillAuthorized(): Boolean {
-                    if (MediaAccess.read(context) == access && (fullAccess || !queuedScan)) return true
+                    if (MediaAccess.read(context) == access && (fullAccess || !operations.hasPendingScan)) return true
                     clearAuthorizedMedia()
-                    queuedRefresh = true
-                    queuedScan = true
+                    operations.deferRefresh(scan = true)
                     return false
                 }
                 val h = withContext(Dispatchers.IO) { TransferStore.open(context, profile).handle }
@@ -156,7 +130,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                     repeat(2) { attempt ->
                         val next = withContext(Dispatchers.IO) { LocalCatalog.directory(h, query.album, query.kind, query.unbacked) }
                         if (!stillAuthorized()) return false
-                        if (query != LocalGalleryQuery(profile, album, kind, unbacked)) { queuedRefresh = true; return false }
+                        if (query != currentQuery()) { operations.deferRefresh(scan = false); return false }
                         if (next != null) {
                             if (authorizedSources != null && next.entries.any { it.id !in authorizedSources }) {
                                 notice = "图库访问范围已改变，请重新进入图库"
@@ -173,10 +147,10 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                 // Keep the current directory during a scan when this authorized query is already visible.
                 val deferDirectory = scan && fullAccess && loadedQuery == query && displayedAccess == access
                 if (fullAccess) {
-                    if (!deferDirectory && !readDirectory()) return@launch
+                    if (!deferDirectory && !readDirectory()) return@run
                 } else {
                     directory = LocalGalleryDirectory(); details.clear(); LocalThumbnailCache.invalidate()
-                    entryGeneration++
+                    interactions.invalidateEntries()
                 }
                 if (changingFilter) gridState.requestScrollToItem(0)
                 if (scan || !fullAccess) {
@@ -185,39 +159,37 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        if (!stillAuthorized()) return@launch
+                        if (!stillAuthorized()) return@run
                         throw e
                     }
-                    if (!stillAuthorized()) return@launch
+                    if (!stillAuthorized()) return@run
                     if (catalog != null) {
                         albums = catalog.albums
-                        selectionState.values = selectionState.values.filterKeys { it in catalog.sources }
-                        val previewId = preview?.getString("source_id")
-                        if (previewId != null && previewId !in catalog.sources) setPreview(null)
                         LocalThumbnailCache.invalidate(catalog.changes)
                     }
                     // A native receipt can change the unbacked filter even when MediaStore did not change.
-                    if (deferDirectory || catalog != null) {
-                        readDirectory(if (fullAccess) null else checkNotNull(catalog).sources)
+                    try {
+                        if (deferDirectory || catalog != null) {
+                            readDirectory(if (fullAccess) null else checkNotNull(catalog).sources)
+                        }
+                    } finally {
+                        // A tap on the visible directory can finish while its replacement is loading.
+                        if (catalog != null) interactions.retain(catalog.sources)
                     }
                 }
             } catch (e: CancellationException) { throw e
-            } catch (e: Exception) { notice = e.message ?: "图库读取失败" } finally {
-                finishOperation(isActive) { load(scan = it) }
-            }
+            } catch (e: Exception) { notice = e.message ?: "图库读取失败" }
         }
     }
     fun selectScope(day: String? = null) {
-        val query = LocalGalleryQuery(profile, album, kind, unbacked)
-        if (!selectionState.active || busy || loadedQuery != query || !LocalCatalog.hasAccess(context)) return
-        busy = true
-        val generation = selectionState.generation
+        val query = currentQuery()
+        if (!interactions.active || operations.busy || loadedQuery != query || !LocalCatalog.hasAccess(context)) return
+        val generation = interactions.generation
         val entries = if (day == null) directory.entries else directory.days[day].orEmpty()
-        scope.launch {
+        operations.run(scope, refresh = { load(scan = it) }) {
             try {
-                if (generation != selectionState.generation) return@launch
-                selectionState.selectScope(isCurrentQuery = {
-                    query == LocalGalleryQuery(profile, album, kind, unbacked) && LocalCatalog.hasAccess(context)
+                interactions.selectScope(isCurrentQuery = {
+                    query == currentQuery() && LocalCatalog.hasAccess(context)
                 }) {
                     withContext(Dispatchers.IO) {
                         val h = TransferStore.open(context, profile).handle
@@ -226,60 +198,35 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                 }
             } catch (e: CancellationException) { throw e
             } catch (e: Exception) {
-                if (selectionState.active && generation == selectionState.generation && query == LocalGalleryQuery(profile, album, kind, unbacked)) notice = e.message ?: "选择失败"
-            } finally {
-                finishOperation(isActive) { load(scan = it) }
+                if (interactions.active && generation == interactions.generation && query == currentQuery()) notice = e.message ?: "选择失败"
             }
         }
     }
-    fun openEntry(entry: LocalGalleryEntry, select: Boolean = selectionState.active) {
-        val query = LocalGalleryQuery(profile, album, kind, unbacked)
+    fun openEntry(entry: LocalGalleryEntry, select: Boolean = interactions.active) {
+        val query = currentQuery()
         if (loadedQuery != query) return
-        // Preview taps supersede one another; independent selection taps do not.
-        if (!select) previewGeneration++
-        // A selection intent owns the UI even while its details are still loading.
-        if (select) {
-            selectionState.active = true
-            selectionState.invalidate()
-        }
-        val previewRequest = previewGeneration
-        val generation = entryGeneration
-        scope.launch {
-            try {
-                val row = details.resolve(context, profile, entry)
-                if (generation != entryGeneration || query != LocalGalleryQuery(profile, album, kind, unbacked) ||
-                    !LocalCatalog.hasAccess(context)) return@launch
-                if (select) toggle(row)
-                else if (previewRequest == previewGeneration && !selectionState.active) setPreview(row)
-            } catch (e: CancellationException) { throw e
-            } catch (e: Exception) {
-                if (generation == entryGeneration && query == LocalGalleryQuery(profile, album, kind, unbacked) &&
-                    (select || (previewRequest == previewGeneration && !selectionState.active))) notice = e.message ?: "读取失败"
-            }
-        }
+        interactions.openEntry(scope, select,
+            isCurrent = { query == currentQuery() && entry.id in directory.positions && LocalCatalog.hasAccess(context) },
+            read = { details.resolve(context, profile, entry) },
+            onFailure = { notice = it.message ?: "读取失败" })
     }
     fun submitBackup() {
+        if (operations.busy) return
         if (needsLogin) { onLogin(); return }
-        if (selectionState.values.isEmpty()) { selectionState.active = true; return }
-        val selectedRows = selectionState.values.values.toList()
-        val generation = selectionState.generation
-        busy = true
-        scope.launch {
+        if (interactions.values.isEmpty()) { interactions.enterSelection(); return }
+        val generation = interactions.generation
+        operations.run(scope, refresh = { load(scan = it) }) {
             try {
-                withContext(Dispatchers.IO) {
-                    LocalCatalog.persist(TransferStore.open(context, profile).handle, selectedRows)
-                    BackupScheduler.enqueueNow(context, config, connection)
-                }
-                // The saved batch still runs, but Cancel/new choices own the current UI.
-                if (generation == selectionState.generation) { resetSelection(); onSubmitted() }
+                interactions.submit(Dispatchers.IO,
+                    persist = { LocalCatalog.persist(TransferStore.open(context, profile).handle, it) },
+                    schedule = { BackupScheduler.enqueueNow(context, config, connection) },
+                    onSubmitted = onSubmitted)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ConfigStorageException) {
                 onConfigFailure(e.message ?: "本地配置不可用")
             } catch (e: Exception) {
-                if (generation == selectionState.generation) notice = e.message ?: "提交失败"
-            } finally {
-                finishOperation(isActive) { load(scan = it) }
+                if (generation == interactions.generation) notice = e.message ?: "提交失败"
             }
         }
     }
@@ -338,7 +285,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
             item(span = { GridItemSpan(maxLineSpan) }) {
                 Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text("共 ${directory.entries.size} 项", Modifier.testTag("gallery.loaded-count"), style = MaterialTheme.typography.titleSmall)
-                    if (selectionState.active) Text("已选 ${selectionState.values.size} 项", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (interactions.active) Text("已选 ${interactions.values.size} 项", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.weight(1f))
                     if (hasFilters) GalleryInlineButton("清除筛选", onClick = { album = null; kind = null; unbacked = false; load() })
                 }
@@ -346,7 +293,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
             if (notice.isNotEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
                 Text(notice, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
-            if (directory.entries.isEmpty() && !busy) item(span = { GridItemSpan(maxLineSpan) }) {
+            if (directory.entries.isEmpty() && !operations.busy) item(span = { GridItemSpan(maxLineSpan) }) {
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                     GalleryEmptyState(if (hasFilters) "没有符合条件的照片" else "这里还没有照片",
                         if (hasFilters) "清除筛选后查看全部可访问的媒体。" else "授权访问照片或视频后，可在这里浏览和备份。", R.drawable.ic_photo_library)
@@ -359,16 +306,16 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                 when (item) {
                     is LocalGalleryGridItem.Day -> Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("${item.day} UTC", Modifier.testTag("gallery.date.${item.day}"), style = MaterialTheme.typography.titleSmall)
-                        if (selectionState.active) GalleryInlineButton("全选", enabled = !busy, onClick = { selectScope(item.day) })
+                        if (interactions.active) GalleryInlineButton("全选", enabled = !operations.busy, onClick = { selectScope(item.day) })
                     }
                     is LocalGalleryGridItem.Media -> {
                         val entry = item.entry
                         val row = details.rows[entry.id]
-                        val checked = entry.id in selectionState.values
+                        val checked = entry.id in interactions.values
                         val status = row?.optString("backup_state") ?: "unknown"
                         val badge = when (status) { "complete" -> "✓"; "queued", "uploading" -> "↑"; "failed", "original_complete" -> "!"; else -> null }
                         Box(Modifier.fillMaxWidth().testTag("gallery.photo.${entry.id}").aspectRatio(1f)
-                            .combinedClickable(onClick = { openEntry(entry) }, onLongClick = { if (!checked) openEntry(entry, select = true) else selectionState.active = true })
+                            .combinedClickable(onClick = { openEntry(entry) }, onLongClick = { if (!checked) openEntry(entry, select = true) else interactions.enterSelection() })
                             .semantics { contentDescription = "${if (entry.kind == "video") "视频" else "照片"}，${entry.name}" }) {
                             // Only the image is clipped; corner badges keep their full visible area.
                             LocalMediaImage(context, entry.id, entry.name, entry.kind, entry.modified, false,
@@ -384,7 +331,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                             if (row?.optBoolean("excluded") == true) Text("⊘", Modifier.align(Alignment.TopStart).padding(5.dp)
                                 .background(Color.Black.copy(alpha = 0.6f), CircleShape).padding(horizontal = 7.dp, vertical = 3.dp)
                                 .semantics { contentDescription = "自动备份已排除" }, color = Color.White, style = MaterialTheme.typography.labelSmall)
-                            if (selectionState.active) GallerySelectionButton(checked, { openEntry(entry, select = true) }, Modifier.align(Alignment.TopEnd)
+                            if (interactions.active) GallerySelectionButton(checked, { openEntry(entry, select = true) }, Modifier.align(Alignment.TopEnd)
                                 .semantics { contentDescription = "选择 ${entry.name}" }, size = if (gridColumns >= 6) 24.dp else 44.dp)
                         }
                     }
@@ -393,7 +340,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
         }
         Row(Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             Box {
-                GalleryToolbarButton("筛选", enabled = !busy, onClick = { menu = true }, modifier = Modifier.testTag("gallery.filter"))
+                GalleryToolbarButton("筛选", enabled = !operations.busy, onClick = { menu = true }, modifier = Modifier.testTag("gallery.filter"))
                 DropdownMenu(menu, { menu = false }, shape = AppShapes.group) {
                     DropdownMenuItem(text = { Text("全部相册") }, onClick = { album = null; menu = false; load() })
                     albums.forEach { (id, name) -> DropdownMenuItem(text = { Text(name) }, onClick = { album = id; menu = false; load() }) }
@@ -408,21 +355,21 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                 }
             }
             Spacer(Modifier.weight(1f))
-            GalleryToolbarButton("备份", onClick = ::submitBackup, enabled = !busy, modifier = Modifier.testTag("gallery.backup"))
-            if (selectionState.active) {
-                GalleryToolbarButton("全选", onClick = { selectScope() }, enabled = !busy, modifier = Modifier.testTag("gallery.select-all"))
-                GalleryToolbarButton("取消", onClick = { resetSelection() }, modifier = Modifier.testTag("gallery.cancel"))
-            } else GalleryToolbarButton("选择", onClick = { selectionState.active = true }, modifier = Modifier.testTag("gallery.select"))
+            GalleryToolbarButton("备份", onClick = ::submitBackup, enabled = !operations.busy, modifier = Modifier.testTag("gallery.backup"))
+            if (interactions.active) {
+                GalleryToolbarButton("全选", onClick = { selectScope() }, enabled = !operations.busy, modifier = Modifier.testTag("gallery.select-all"))
+                GalleryToolbarButton("取消", onClick = interactions::reset, modifier = Modifier.testTag("gallery.cancel"))
+            } else GalleryToolbarButton("选择", onClick = interactions::enterSelection, modifier = Modifier.testTag("gallery.select"))
         }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter)
+        if (operations.busy) LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter)
             .padding(start = 16.dp, end = 16.dp, top = 56.dp).testTag("gallery.loading"))
     }
 
-    preview?.let { row ->
-        if (row.getString("media_kind") == "video") FullScreenPhotoDialog(onClose = { setPreview(null) }) {
+    interactions.preview?.let { row ->
+        if (row.getString("media_kind") == "video") FullScreenPhotoDialog(onClose = interactions::closePreview) {
             LocalVideo(Uri.parse(row.getString("source_id")), Modifier.fillMaxSize(),
-                onClose = { setPreview(null) }, backupSelected = row.getString("source_id") in selectionState.values,
-                onBackup = { selectionState.active = true; toggle(row) })
+                onClose = interactions::closePreview, backupSelected = row.getString("source_id") in interactions.values,
+                onBackup = { interactions.toggle(row) })
         } else {
             val sourceId = row.getString("source_id")
             val previewName = directory.positions[sourceId]?.let { directory.entries[it].name }
@@ -439,7 +386,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                     val headers = if (notice.isEmpty()) 1 else 2
                     if (index >= 0) gridState.requestScrollToItem(index + headers)
                 }
-                setPreview(null)
+                interactions.closePreview()
             }
             FullScreenPhotoDialog(onClose = ::closePhoto) {
                 Box(Modifier.fillMaxSize()) {
@@ -447,8 +394,8 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                         LocalImage(context, row, true, imageModifier, name = previewName)
                     }
                     DropdownMenu(expanded = previewMenu, onDismissRequest = { previewMenu = false }, shape = AppShapes.group) {
-                        DropdownMenuItem(text = { Text(if (row.getString("source_id") in selectionState.values) "取消选择" else "选择备份") }, onClick = {
-                            previewMenu = false; selectionState.active = true; toggle(row); closePhoto()
+                        DropdownMenuItem(text = { Text(if (row.getString("source_id") in interactions.values) "取消选择" else "选择备份") }, onClick = {
+                            previewMenu = false; interactions.toggle(row); closePhoto()
                         })
                         DropdownMenuItem(text = { Text(if (row.getBoolean("excluded")) "恢复自动备份" else "不再自动备份此项目") }, onClick = {
                             previewMenu = false
@@ -456,7 +403,7 @@ internal fun LocalGalleryScreen(context: Context, config: SecureConfig, connecti
                                 try {
                                     withContext(Dispatchers.IO) { TransferStore.gallery(TransferStore.open(context, profile).handle, "exclude", JSONObject()
                                         .put("source_id", row.getString("source_id")).put("excluded", !row.getBoolean("excluded"))) }
-                                    setPreview(null); load()
+                                    interactions.closePreview(); load()
                                 } catch (e: CancellationException) { throw e
                                 } catch (e: Exception) { notice = e.message ?: "操作失败" }
                             }

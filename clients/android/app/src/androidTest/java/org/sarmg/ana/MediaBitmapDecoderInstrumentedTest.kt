@@ -83,7 +83,7 @@ class MediaBitmapDecoderInstrumentedTest {
         )
         for (orientation in 1..8) fixture(orientation) { file ->
             val originalBytes = file.readBytes()
-            val thumbnail = requireNotNull(MediaScanner(context).createThumbnail(file, "photo", context.cacheDir))
+            val thumbnail = requireNotNull(StagedMedia.createThumbnail(file, "photo", context.cacheDir))
             try {
                 // Raw BitmapFactory must now be sufficient: orientation is baked into the pixels.
                 val bitmap = requireNotNull(BitmapFactory.decodeFile(thumbnail.path))
@@ -112,7 +112,7 @@ class MediaBitmapDecoderInstrumentedTest {
 
     @Test fun generatedPortraitThumbnailKeepsThe512PixelLimit() {
         fixture(ExifInterface.ORIENTATION_ROTATE_90, width = 1400, height = 800) { file ->
-            val thumbnail = requireNotNull(MediaScanner(context).createThumbnail(file, "photo", context.cacheDir))
+            val thumbnail = requireNotNull(StagedMedia.createThumbnail(file, "photo", context.cacheDir))
             try {
                 val bitmap = requireNotNull(BitmapFactory.decodeFile(thumbnail.path))
                 try {

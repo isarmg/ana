@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
+    path::Path,
 };
 
 #[cfg(unix)]
@@ -52,6 +53,23 @@ fn transfer(client: &Client, command: TransferCommand) -> Result<serde_json::Val
         state_epoch: MOBILE_STATE_EPOCH.to_owned(),
         command,
     })
+}
+
+fn stage_fixture_job(client: &Client, root: &Path, resource_id: &str) -> PreparedJob {
+    let source = root.join("source.jpg");
+    let bytes = b"current-content";
+    fs::write(&source, bytes).unwrap();
+    let mut input = current_resource();
+    input.source_resource_id = resource_id.into();
+    input.file_path = source.to_str().unwrap().into();
+    input.source_size = bytes.len() as u64;
+    let id = client.enqueue(input).unwrap();
+    let prepared = client
+        .next_prepared(root.join(MOBILE_STAGING_DIRECTORY))
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.job_id, id);
+    prepared
 }
 
 #[test]
@@ -526,77 +544,60 @@ fn current_schema_committed_in_wal_is_accepted() {
 }
 
 #[test]
-fn current_crash_recovery_does_not_use_persisted_json_heuristics() {
+fn reopening_resumes_an_interrupted_upload_with_the_same_generation() {
     let root = tempfile::tempdir().unwrap();
     let database_path = root.path().join("client.sqlite3");
-    let source = root.path().join("source.jpg");
-    fs::write(&source, b"current-content").unwrap();
     let client = Client::open(&database_path, current_config(16)).unwrap();
-    let job_id = client
-        .enqueue(EnqueueResource {
-            product: MOBILE_PRODUCT.to_owned(),
-            application_version: MOBILE_APPLICATION_VERSION.to_owned(),
-            revision: MOBILE_REVISION,
-            state_epoch: MOBILE_STATE_EPOCH.to_owned(),
-            source_asset_id: "asset".to_owned(),
-            source_resource_id: "resource".to_owned(),
-            media_kind: "photo".to_owned(),
-            role: "primary".to_owned(),
-            file_path: source.to_string_lossy().into_owned(),
-            filename: "source.jpg".to_owned(),
-            mime_type: "image/jpeg".to_owned(),
-            source_created_at_ms: 1,
-            modified_ms: 1,
-            source_size: 15,
-            metadata_json: None,
-            remove_source_after_prepare: false,
-            batch_id: None,
-            batch_item_id: None,
-        })
-        .unwrap();
-    client
-        .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
-        .unwrap()
-        .unwrap();
+    let job = stage_fixture_job(&client, root.path(), "resource");
     transfer(
         &client,
         TransferCommand::MarkUploading {
-            job_id: job_id.clone(),
+            job_id: job.job_id.clone(),
         },
     )
     .unwrap();
     drop(client);
 
     let client = Client::open(&database_path, current_config(16)).unwrap();
-    let state: String = client
-        .connection
-        .lock()
-        .unwrap()
-        .query_row("SELECT state FROM jobs WHERE id = ?1", [&job_id], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(state, "ready");
-}
-
-#[test]
-fn invalid_persisted_jobs_are_rejected_before_crash_recovery_updates() {
-    let root = tempfile::tempdir().unwrap();
-    let database_path = root.path().join("client.sqlite3");
-    let source = root.path().join("source.jpg");
-    fs::write(&source, b"current-content").unwrap();
-    let client = Client::open(&database_path, current_config(16)).unwrap();
-    let mut input = current_resource();
-    input.file_path = source.to_string_lossy().into_owned();
-    input.source_size = 15;
-    let job_id = client.enqueue(input).unwrap();
-    client
+    let recovered = client
         .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
         .unwrap()
         .unwrap();
+    assert_eq!(
+        serde_json::to_value(recovered).unwrap(),
+        serde_json::to_value(job).unwrap()
+    );
+}
+
+#[test]
+fn invalid_persisted_jobs_are_rejected_before_recovery_or_staging_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let database_path = root.path().join("client.sqlite3");
+    let client = Client::open(&database_path, current_config(16)).unwrap();
+    let first = stage_fixture_job(&client, root.path(), "resource-1");
+    transfer(
+        &client,
+        TransferCommand::MarkUploading {
+            job_id: first.job_id.clone(),
+        },
+    )
+    .unwrap();
+    let second = stage_fixture_job(&client, root.path(), "resource-2");
+    // Recovery reads by job ID; the valid completed entry must be encountered first.
+    let mut jobs = [first, second];
+    jobs.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+    let [complete, pending] = jobs;
+    let completed_part = Path::new(&complete.local_parts[0].path);
+    let job_id = pending.job_id;
     drop(client);
 
     let mut connection = Connection::open(&database_path).unwrap();
+    connection
+        .execute(
+            "UPDATE jobs SET state='complete' WHERE id=?1",
+            params![complete.job_id],
+        )
+        .unwrap();
     let persisted: String = connection
         .query_row(
             "SELECT prepared_json FROM jobs WHERE id = ?1",
@@ -632,6 +633,7 @@ fn invalid_persisted_jobs_are_rejected_before_crash_recovery_updates() {
         drop(connection);
 
         assert!(Client::open(&database_path, current_config(16)).is_err());
+        assert_eq!(fs::read(completed_part).unwrap(), b"current-content");
         let mut connection = Connection::open(&database_path).unwrap();
         let state: String = connection
             .query_row("SELECT state FROM jobs WHERE id = ?1", [&job_id], |row| {
@@ -640,6 +642,25 @@ fn invalid_persisted_jobs_are_rejected_before_crash_recovery_updates() {
             .unwrap();
         assert_eq!(state, "uploading");
     }
+
+    let mut connection = Connection::open(&database_path).unwrap();
+    connection
+        .execute(
+            "UPDATE jobs SET prepared_json=?2 WHERE id=?1",
+            params![job_id, persisted],
+        )
+        .unwrap();
+    drop(connection);
+    let client = Client::open(&database_path, current_config(16)).unwrap();
+    assert!(!completed_part.exists());
+    assert_eq!(
+        client
+            .next_prepared(root.path().join(MOBILE_STAGING_DIRECTORY))
+            .unwrap()
+            .unwrap()
+            .job_id,
+        job_id
+    );
 }
 
 fn assert_rejected_without_byte_changes(path: &Path) {

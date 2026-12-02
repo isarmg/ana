@@ -161,6 +161,79 @@ final class BackupSchedulingTests: XCTestCase {
         await coordinator.refreshTransfers().value
     }
 
+    @MainActor func testCancelledInFlightUploadRecordsRetryBeforePropagating() async throws {
+        let state = account()
+        defer { cleanUp(state) }
+        let store = try TransferStore(profile: state.profile)
+        let batch = try stageUploads(["cancelled"], in: store)
+        let drain = BackupQueueDrain(store: store, run: .manual)
+        var interrupted: PreparedJob?
+
+        do {
+            try await drain.drain(checkCurrent: {}, submit: { job in
+                interrupted = job
+                try store.client.transfer(["op": "mark_uploading", "job_id": job.jobId])
+                throw CancellationError()
+            }, settled: { XCTFail("Cancellation must stop the run") })
+            XCTFail("Expected upload cancellation")
+        } catch is CancellationError {}
+
+        let job = try XCTUnwrap(interrupted)
+        let update = try XCTUnwrap(store.presentationUpdate(knownRevision: nil))
+        XCTAssertEqual(update.batches.first?.items.first?["upload_error"] as? String, CancellationError().localizedDescription)
+        XCTAssertEqual(try store.client.transfer(["op": "has_pending_upload"]) as? Bool, true)
+
+        try store.client.transfer(["op": "retry_batch", "batch_id": batch])
+        let retried = try XCTUnwrap(store.client.next(stagingRoot: store.staging.path))
+        XCTAssertEqual(retried.jobId, job.jobId)
+        XCTAssertEqual(retried.generationId, job.generationId)
+    }
+
+    @MainActor func testSupersededUploadIsRecordedAndLaterJobIsStillAttempted() async throws {
+        let state = account()
+        defer { cleanUp(state) }
+        let store = try TransferStore(profile: state.profile)
+        _ = try stageUploads(["first", "second"], in: store)
+        let drain = BackupQueueDrain(store: store, run: .manual)
+        var attempted: [String] = []
+        var settled = 0
+        try await drain.drain(checkCurrent: {}, submit: { job in
+            attempted.append(job.request.sourceAssetId)
+            if attempted.count == 1 { throw UploadFailure.superseded }
+            throw CoordinatorFailure.message("fixture rejection")
+        }, settled: { settled += 1 })
+
+        XCTAssertEqual(Set(attempted), ["first", "second"])
+        XCTAssertEqual(settled, 2)
+        let update = try XCTUnwrap(store.presentationUpdate(knownRevision: nil))
+        let errors = update.batches.flatMap(\.items).reduce(into: [String: String]()) { errors, item in
+            if let id = item["id"] as? String, let error = item["upload_error"] as? String { errors[id] = error }
+        }
+        let superseded = try XCTUnwrap(attempted.first)
+        let later = try XCTUnwrap(attempted.dropFirst().first)
+        XCTAssertEqual(errors[superseded], "upload_superseded")
+        XCTAssertEqual(errors[later], "fixture rejection")
+        XCTAssertEqual(try store.client.transfer(["op": "has_pending_upload"]) as? Bool, false)
+    }
+
+    private func stageUploads(_ items: [String], in store: TransferStore) throws -> String {
+        let batch = UUID().uuidString
+        try store.client.transfer(["op": "create_batch", "id": batch,
+            "items": items.map { ["id": $0, "source": "fixture"] }])
+        for item in items {
+            let source = store.staging.appendingPathComponent("sources").appendingPathComponent(item)
+            let bytes = Data("fixture \(item)".utf8)
+            try bytes.write(to: source)
+            try store.client.enqueue(EnqueueInput(product: MobileContractV1.product,
+                applicationVersion: MobileContractV1.applicationVersion, revision: MobileContractV1.revision,
+                stateEpoch: MobileContractV1.stateEpoch, sourceAssetId: item, sourceResourceId: "original",
+                mediaKind: "photo", role: "primary", filePath: source.path, filename: "\(item).jpg", mimeType: "image/jpeg",
+                sourceCreatedAtMs: 1, modifiedMs: 1, sourceSize: UInt64(bytes.count), metadataJson: nil,
+                removeSourceAfterPrepare: true, batchId: batch, batchItemId: item))
+        }
+        return batch
+    }
+
     private func account() -> AccountState {
         let device = AccountDevice(server: "https://scheduling-test.invalid", username: "fixture",
             accountId: UUID(), deviceId: UUID())

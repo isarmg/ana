@@ -27,8 +27,8 @@ jobs:
           components: rustfmt,clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: ./scripts/checks/check-mobile-contract.sh
-      - name: Verify independent gallery source guards
-        run: python3 scripts/tests/test-gallery-selection.py
+      - name: Check iOS gallery lifecycle wiring and log privacy
+        run: python3 scripts/tests/test-ios-gallery-boundaries.py
       - run: python3 scripts/tests/test-release-ci.py
       - run: python3 scripts/tests/test-package-ios-ipa.py
       - run: python3 scripts/tests/test-ci-ios-simulator.py

@@ -313,6 +313,10 @@ class GalleryNavigationInstrumentedTest {
         compose.onNodeWithTag("video.preview").assertDoesNotExist()
         compose.onNodeWithTag("gallery.grid").performScrollToIndex(0)
         compose.onNodeWithText("已选 1 项").assertIsDisplayed()
+        compose.onNodeWithTag("gallery.cancel").performClick()
+        compose.onNodeWithText("已选 1 项").assertDoesNotExist()
+        compose.onNodeWithTag("gallery.select").assertIsDisplayed().performClick()
+        compose.onNodeWithText("已选 0 项").assertIsDisplayed()
     }
 
     private fun pinch(scale: Float, target: SemanticsNodeInteraction = compose.onNodeWithTag("gallery.grid")) {

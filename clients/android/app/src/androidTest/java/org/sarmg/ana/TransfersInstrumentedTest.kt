@@ -70,7 +70,7 @@ class TransfersInstrumentedTest {
             })))
         }
         create(finished, 1)
-        MediaScanner(context).enqueue(handle, uri.toString(), "primary", "photo", "primary", file, "fixture.png", "image/png", 1, 1, JSONObject(), false, finished, "selected")
+        TransferStore.enqueueResource(handle, uri.toString(), "primary", "photo", "primary", file, "fixture.png", "image/png", 1, 1, JSONObject(), false, finished, "selected")
         val job = MobileContractV1.requireEnvelope(NativeBridgeV1.next(handle, storage.paths.staging.path)).getJSONObject("value")
         val manifest = JSONObject(job.getJSONObject("request").toString())
             .put("asset_id", UUID.randomUUID().toString()).put("resource_id", UUID.randomUUID().toString())
@@ -114,7 +114,7 @@ class TransfersInstrumentedTest {
         assertEquals(2, presentation().batches.size)
         assertFalse(NativeBridgeV1.needs(handle, uri.toString(), "primary", 1)); assertTrue(file.exists())
         compose.onNodeWithTag("transfers.photo.upload.$finished.selected").assertDoesNotExist()
-        MediaScanner(context).enqueue(handle, uri.toString(), "primary", "photo", "primary", file, "fixture.png", "image/png", 1, 1, JSONObject(), false, pending, "pending-0")
+        TransferStore.enqueueResource(handle, uri.toString(), "primary", "photo", "primary", file, "fixture.png", "image/png", 1, 1, JSONObject(), false, pending, "pending-0")
         TransferStore.setItem(handle, pending, "pending-0", "queued")
         compose.waitUntil(10_000) { compose.onAllNodesWithTag("transfers.photo.upload.$pending.pending-0").fetchSemanticsNodes().isEmpty() }
         assertEquals(2, presentation().batches.size)

@@ -46,6 +46,12 @@ final class TransferPresentationTests: XCTestCase {
     return try decoder.decode(RemoteResource.self, from: JSONSerialization.data(withJSONObject: payload))
   }
 
+  private func downloadAsset(_ name: String, size: UInt64? = nil) throws -> RemoteAsset {
+    let resources = try size.map { [try resource(size: $0, digest: String(repeating: "b", count: 64))] } ?? []
+    return RemoteAsset(assetId: UUID(), sourceAssetId: name, mediaKind: "photo", sourceCreatedAtMs: 0,
+      favorite: false, archived: false, trashedAtMs: nil, tagNames: [], resources: resources)
+  }
+
   func testRateUsesRecentBytesAndDecaysWhenTransferStalls() {
     var rate = TransferRate()
     XCTAssertFalse(rate.hasRecordedBytes)
@@ -83,8 +89,11 @@ final class TransferPresentationTests: XCTestCase {
     XCTAssertEqual(TransferRate.formatted(1_250_000), "1.2 MB/s")
     XCTAssertEqual(TransferRate.formatted(2_400_000_000), "2.4 GB/s")
   }
-  @MainActor func testChangingAccountClearsBothTransferRates() {
-    let coordinator = BackupCoordinator()
+  @MainActor func testChangingAccountClearsBothTransferRatesAndDownloadQueue() throws {
+    let coordinator = BackupCoordinator(accounts: AccountState(), replaceBackgroundRequest: { _ in })
+    let asset = try downloadAsset("queued")
+    coordinator.enqueueDownloads([asset])
+    XCTAssertEqual(coordinator.downloads.map(\.asset.id), [asset.id])
     coordinator.uploadRate.start(at: 100)
     coordinator.downloadRate.start(at: 100)
     coordinator.uploadRate.record(bytes: 10_000, at: 101)
@@ -96,8 +105,9 @@ final class TransferPresentationTests: XCTestCase {
     XCTAssertFalse(coordinator.downloadRate.hasRecordedBytes)
     XCTAssertEqual(coordinator.uploadRate.bytesPerSecond(at: 101), 0)
     XCTAssertEqual(coordinator.downloadRate.bytesPerSecond(at: 101), 0)
+    XCTAssertTrue(coordinator.downloads.isEmpty)
   }
-  func testOldAndNewTransfersContributeToTheSameProgress() {
+  func testOldAndNewUploadsContributeToTheSameProgress() {
     let old = UploadPhoto(
       id: "old", batchID: "first", name: "old", source: .photoKit("old"),
       item: ["state": "queued", "resources": 2, "complete": 2])
@@ -107,15 +117,6 @@ final class TransferPresentationTests: XCTestCase {
     XCTAssertEqual(TransferProgress.upload([old]), 1)
     XCTAssertEqual(TransferProgress.upload([old, new]), 0.5)
     XCTAssertEqual(TransferProgress.upload([old, new], active: ["new": 0.5]), 0.625)
-    let oldDownload = DownloadTransfer(
-      id: UUID(), name: "old", total: 100, bytes: 100, phase: "已保存到手机")
-    let newDownload = DownloadTransfer(id: UUID(), name: "new", total: 300, bytes: 0, phase: "等待下载")
-    XCTAssertEqual(TransferProgress.download([oldDownload]), 1)
-    XCTAssertEqual(TransferProgress.download([oldDownload, newDownload]), 0.25)
-    var current = newDownload
-    current.bytes = 150
-    current.phase = "正在下载"
-    XCTAssertEqual(TransferProgress.download([oldDownload, current]), 0.625)
   }
   @MainActor func testAddingUploadsDuringAnExistingRunImmediatelyAccumulatesPhotosInOrder()
     async throws
@@ -165,69 +166,65 @@ final class TransferPresentationTests: XCTestCase {
     await coordinator!.refreshTransfers().value
     XCTAssertEqual(runs, [.foregroundAutomatic, .manual])
   }
-  @MainActor func testAddingDownloadsAccumulatesPhotosInOrderAndRetainsOldProgress() {
-    let coordinator = BackupCoordinator()
-    defer { coordinator.applyAccountState(AccountState()) }
-    func asset(_ name: String) -> RemoteAsset {
-      RemoteAsset(
-        assetId: UUID(), sourceAssetId: name, mediaKind: "photo", sourceCreatedAtMs: 0,
-        favorite: false, archived: false, trashedAtMs: nil, tagNames: [], resources: [])
-    }
-    let first = asset("first")
-    let second = asset("second")
-    let third = asset("third")
-    coordinator.enqueueDownloads([first, second])
-    coordinator.downloads[0].phase = "已保存到手机"
-    coordinator.downloads[0].bytes = coordinator.downloads[0].total
-    coordinator.enqueueDownloads([third])
-    XCTAssertEqual(
-      coordinator.downloads.compactMap { $0.asset?.id }, [first.id, second.id, third.id])
-    XCTAssertTrue(coordinator.downloads[0].isCompleted)
-    XCTAssertEqual(TransferProgress.download(coordinator.downloads), 1.0 / 3, accuracy: 0.001)
+  func testAddingDownloadsAccumulatesPhotosInOrderAndRetainsOldProgress() throws {
+    let first = try downloadAsset("first"), second = try downloadAsset("second"), third = try downloadAsset("third")
+    var queue = DownloadQueue()
+    XCTAssertEqual(queue.enqueue([first, second, first]), 2)
+    let active = try XCTUnwrap(queue.startNext())
+    XCTAssertEqual(active.asset.id, first.id)
+    XCTAssertNil(queue.startNext())
+    XCTAssertEqual(queue.enqueue([first, third]), 1)
+    queue.finish(active.id, with: .saved)
+
+    XCTAssertEqual(queue.transfers.map(\.asset.id), [first.id, second.id, third.id])
+    XCTAssertTrue(queue.transfers[0].isCompleted)
+    XCTAssertEqual(TransferProgress.download(queue.transfers), 1.0 / 3, accuracy: 0.001)
+    let next = try XCTUnwrap(queue.startNext())
+    XCTAssertEqual(next.asset.id, second.id)
+    queue.finish(next.id, with: .saved)
+    XCTAssertEqual(queue.startNext()?.asset.id, third.id)
   }
-  @MainActor func testReselectingFailedDownloadReplacesPendingTileAndCompletesProgress() throws {
-    let coordinator = BackupCoordinator()
-    defer { coordinator.applyAccountState(AccountState()) }
-    let asset = RemoteAsset(assetId: UUID(), sourceAssetId: "retry", mediaKind: "photo",
-      sourceCreatedAtMs: 0, favorite: false, archived: false, trashedAtMs: nil, tagNames: [],
-      resources: [try resource(size: 100, digest: String(repeating: "b", count: 64))])
-    let failed = DownloadTransfer(id: UUID(), name: "one.jpg", total: 100, bytes: 50,
-      phase: "下载失败：fixture", asset: asset)
-    coordinator.downloads = [failed]
-    coordinator.enqueueDownloads([asset])
-    XCTAssertEqual(coordinator.downloads.count, 1)
-    XCTAssertNotEqual(coordinator.downloads[0].id, failed.id)
-    XCTAssertEqual(coordinator.downloads[0].bytes, 0)
-    coordinator.enqueueDownloads([asset])
-    XCTAssertEqual(coordinator.downloads.count, 1)
-    coordinator.downloads[0].bytes = 100
-    coordinator.downloads[0].phase = "已保存到手机"
-    XCTAssertTrue(coordinator.downloads.filter { !$0.isCompleted }.isEmpty)
-    XCTAssertEqual(TransferProgress.download(coordinator.downloads), 1)
-    coordinator.clearCompletedDownloads()
-    XCTAssertTrue(coordinator.downloads.isEmpty)
+  func testReselectingFailedDownloadReplacesItsTileAndIgnoresLateProgress() throws {
+    let asset = try downloadAsset("retry", size: 100)
+    var queue = DownloadQueue()
+    queue.enqueue([asset])
+    let old = try XCTUnwrap(queue.startNext())
+    XCTAssertEqual(queue.recordProgress(for: old.id, received: 50), 50)
+    queue.finish(old.id, with: .failed("fixture"))
+    XCTAssertEqual(queue.transfers[0].phase, "下载失败：fixture")
+
+    XCTAssertEqual(queue.enqueue([asset]), 1)
+    XCTAssertEqual(queue.enqueue([asset]), 0)
+    let retry = try XCTUnwrap(queue.startNext())
+    XCTAssertNotEqual(retry.id, old.id)
+    XCTAssertEqual(retry.bytes, 0)
+    XCTAssertEqual(queue.recordProgress(for: old.id, received: 100), 0)
+    XCTAssertEqual(queue.recordProgress(for: retry.id, received: 70), 70)
+    XCTAssertEqual(queue.recordProgress(for: retry.id, received: 50), 0)
+    queue.finish(retry.id, with: .saved)
+
+    XCTAssertEqual(queue.transfers.count, 1)
+    XCTAssertTrue(queue.transfers[0].isCompleted)
+    XCTAssertEqual(queue.transfers[0].bytes, 100)
+    XCTAssertEqual(TransferProgress.download(queue.transfers), 1)
   }
-  @MainActor func testDownloadRetryPreservesUnrelatedFailuresAndCompletedHistory() {
-    for phase in ["下载失败：fixture", "已取消"] {
-      let coordinator = BackupCoordinator()
-      defer { coordinator.applyAccountState(AccountState()) }
-      func asset(_ name: String) -> RemoteAsset {
-        RemoteAsset(assetId: UUID(), sourceAssetId: name, mediaKind: "photo", sourceCreatedAtMs: 0,
-          favorite: false, archived: false, trashedAtMs: nil, tagNames: [], resources: [])
-      }
-      let one = asset("one"), other = asset("other")
-      let old = DownloadTransfer(id: UUID(), name: "one", total: 100, bytes: 50, phase: phase, asset: one)
-      let saved = DownloadTransfer(id: UUID(), name: "one", total: 100, bytes: 100, phase: "已保存到手机", asset: one)
-      let unrelated = DownloadTransfer(id: UUID(), name: "other", total: 100, bytes: 50, phase: phase, asset: other)
-      let unknown = DownloadTransfer(id: UUID(), name: "unknown", total: 100, bytes: 50, phase: phase)
-      coordinator.downloads = [old, saved, unrelated, unknown]
-      coordinator.enqueueDownloads([one])
-      XCTAssertEqual(coordinator.downloads.dropLast().map(\.id), [saved.id, unrelated.id, unknown.id])
-      XCTAssertEqual(coordinator.downloads.last?.bytes, 0)
-      XCTAssertFalse(coordinator.downloads.contains { $0.id == old.id })
-      coordinator.applyAccountState(AccountState())
-      XCTAssertTrue(coordinator.downloads.isEmpty)
-    }
+  func testDownloadRetryPreservesUnrelatedFailuresAndCompletedHistory() throws {
+    let one = try downloadAsset("one"), other = try downloadAsset("other")
+    var queue = DownloadQueue()
+    queue.enqueue([one])
+    let saved = try XCTUnwrap(queue.startNext())
+    queue.finish(saved.id, with: .saved)
+    queue.enqueue([one, other])
+    let outdated = try XCTUnwrap(queue.startNext())
+    queue.finish(outdated.id, with: .failed("fixture"))
+    let unrelated = try XCTUnwrap(queue.startNext())
+    queue.finish(unrelated.id, with: .failed("other"))
+
+    queue.enqueue([one])
+    XCTAssertEqual(queue.transfers.dropLast().map(\.id), [saved.id, unrelated.id])
+    XCTAssertEqual(queue.transfers.last?.asset.id, one.id)
+    XCTAssertEqual(queue.transfers.last?.bytes, 0)
+    XCTAssertFalse(queue.transfers.contains { $0.id == outdated.id })
   }
   func testPhotosKeepQueueOrderAndResourcesDoNotCreateDuplicateTiles() throws {
     func item(_ id: String) throws -> [String: Any] {
@@ -275,13 +272,21 @@ final class TransferPresentationTests: XCTestCase {
     XCTAssertFalse(blocked.isCompleted)
     XCTAssertLessThan(blocked.progress, 1)
   }
-  func testDownloadProgressUsesBytesWithoutTreatingVerificationFailureAsComplete() {
-    let saved = DownloadTransfer(id: UUID(), name: "one", total: 100, bytes: 100, phase: "已保存到手机")
-    let ongoing = DownloadTransfer(id: UUID(), name: "two", total: 300, bytes: 100, phase: "正在下载")
-    XCTAssertEqual(TransferProgress.download([saved, ongoing]), 0.5, accuracy: 0.001)
-    let failed = DownloadTransfer(
-      id: UUID(), name: "failed", total: 100, bytes: 100, phase: "下载失败：校验失败")
-    XCTAssertLessThan(TransferProgress.download([failed]), 1)
+  func testDownloadProgressUsesBytesWithoutTreatingVerificationFailureAsComplete() throws {
+    var queue = DownloadQueue()
+    queue.enqueue(try [downloadAsset("old", size: 100), downloadAsset("current", size: 300)])
+    let saved = try XCTUnwrap(queue.startNext())
+    queue.finish(saved.id, with: .saved)
+    XCTAssertEqual(TransferProgress.download(queue.transfers), 0.25)
+    let current = try XCTUnwrap(queue.startNext())
+    XCTAssertEqual(queue.recordProgress(for: current.id, received: 100), 100)
+    XCTAssertEqual(TransferProgress.download(queue.transfers), 0.5, accuracy: 0.001)
+    XCTAssertEqual(queue.recordProgress(for: current.id, received: 150), 50)
+    XCTAssertEqual(TransferProgress.download(queue.transfers), 0.625)
+    XCTAssertEqual(queue.recordProgress(for: current.id, received: 300), 150)
+    queue.finish(current.id, with: .failed("校验失败"))
+    XCTAssertEqual(queue.transfers.last?.phase, "下载失败：校验失败")
+    XCTAssertLessThan(TransferProgress.download(queue.transfers), 1)
     XCTAssertEqual(TransferProgress.download([]), 0)
   }
   func testPinchRangeAndGridRows() {
@@ -292,15 +297,36 @@ final class TransferPresentationTests: XCTestCase {
     XCTAssertEqual(TransferGrid.columns(start: 3, scale: .nan), 3)
     XCTAssertTrue(TransferGrid.rows([DownloadTransfer](), columns: 3).isEmpty)
   }
-  @MainActor func testClearingOnlyRemovesCompletedDownloads() {
-    let coordinator = BackupCoordinator()
-    let saved = DownloadTransfer(id: UUID(), name: "saved", total: 10, bytes: 10, phase: "已保存到手机")
-    let pending = DownloadTransfer(id: UUID(), name: "pending", total: 10, bytes: 0, phase: "等待下载")
-    coordinator.downloads = [saved, pending]
-    coordinator.clearCompletedDownloads()
-    XCTAssertEqual(coordinator.downloads.map(\.id), [pending.id])
-    coordinator.clearCompletedDownloads()
-    XCTAssertEqual(coordinator.downloads.map(\.id), [pending.id])
+  func testClearingOnlyRemovesCompletedDownloads() throws {
+    let savedAsset = try downloadAsset("saved"), failedAsset = try downloadAsset("failed")
+    let activeAsset = try downloadAsset("active", size: 10), pendingAsset = try downloadAsset("pending")
+    var queue = DownloadQueue()
+    queue.enqueue([savedAsset, failedAsset, activeAsset, pendingAsset])
+    let saved = try XCTUnwrap(queue.startNext())
+    queue.finish(saved.id, with: .saved)
+    let failed = try XCTUnwrap(queue.startNext())
+    queue.finish(failed.id, with: .failed("fixture"))
+    let active = try XCTUnwrap(queue.startNext())
+
+    queue.clearCompleted()
+    queue.clearCompleted()
+    XCTAssertEqual(queue.transfers.map(\.asset.id), [failedAsset.id, activeAsset.id, pendingAsset.id])
+    XCTAssertEqual(queue.recordProgress(for: active.id, received: 5), 5)
+    queue.finish(active.id, with: .saved)
+    XCTAssertEqual(queue.startNext()?.asset.id, pendingAsset.id)
+  }
+  func testDownloadPermissionFailureLeavesHistoryAndAllowsRetry() throws {
+    let savedAsset = try downloadAsset("saved"), blocked = try downloadAsset("blocked")
+    var queue = DownloadQueue()
+    queue.enqueue([savedAsset, blocked])
+    let saved = try XCTUnwrap(queue.startNext())
+    queue.finish(saved.id, with: .saved)
+    queue.failOutstanding("需要保存到相册的权限")
+
+    XCTAssertNil(queue.startNext())
+    XCTAssertEqual(queue.transfers.map(\.phase), ["已保存到手机", "下载失败：需要保存到相册的权限"])
+    XCTAssertEqual(queue.enqueue([blocked]), 1)
+    XCTAssertEqual(queue.transfers.map(\.phase), ["已保存到手机", "等待下载"])
   }
   func testStoreKeepsFIFOOrderAcrossReopen() throws {
     let profile = "transfer-order-\(UUID().uuidString)"

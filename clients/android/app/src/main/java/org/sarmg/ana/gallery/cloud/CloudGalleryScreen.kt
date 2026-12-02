@@ -66,7 +66,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
         locationAccess = it
     }
     var favorites by remember(profile) { mutableStateOf(false) }
-    var albums by remember(profile) { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    val filterOptions = remember(profile, scope) { CloudFilterOptions(scope) }
     var albumId by remember(profile) { mutableStateOf<String?>(null) }
     var filterMenu by remember { mutableStateOf<String?>(null) }
     var optionsMenu by remember { mutableStateOf(false) }
@@ -74,9 +74,7 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
     var gridColumns by rememberSaveable(profile) { mutableIntStateOf(preferences.getInt("columns", 3).coerceIn(1, 8)) }
     var timelineByDay by rememberSaveable { mutableStateOf(preferences.getBoolean("timeline_by_day", false)) }
     var filters by remember(profile) { mutableStateOf(CloudFilters()) }
-    var tags by remember(profile) { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var downloadConfirmation by remember(profile) { mutableStateOf<List<RemoteAsset>?>(null) }
-    var devices by remember(profile) { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var dateRange by remember { mutableStateOf(false) }
     var generation by remember(profile) { mutableIntStateOf(0) }
     var selectionGeneration by remember(profile) { mutableIntStateOf(0) }
@@ -125,30 +123,14 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
         val requestFilters = (if (requestTrash) PhotoDiscovery.TIMELINE else discovery).filters(filters, today)
         loading = true
         try {
-            val page = source.page(requestCursor, requestTrash, requestFavorites, requestAlbum, requestFilters)
-            if (requestGeneration != generation) return
-            check(page.nextCursor == null || (page.nextCursor != requestCursor && page.nextCursor !in seen)) { "分页游标重复，请重试" }
-            page.nextCursor?.let { seen.add(it) }
-            assets.addAll(page.items.filter { assetIds.add(it.id) })
-            cursor = page.nextCursor; started = true; loadError = null
-            notice = if (page.cached) "正在显示离线缓存" else ""
-            if (reset) scope.launch {
-                // Optional filter metadata must not delay paging or turn a good page into an error.
-                suspend fun refreshOptions(read: suspend () -> List<Pair<String, String>>,
-                    apply: (List<Pair<String, String>>) -> Unit) {
-                    if (requestGeneration != generation) return
-                    try {
-                        val latest = read()
-                        if (requestGeneration == generation) apply(latest)
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (_: Exception) {
-                        // Keep the last known options while offline.
-                    }
-                }
-                refreshOptions(source::albums) { albums = it }
-                refreshOptions(source::devices) { devices = it }
-                refreshOptions(source::tags) { tags = it }
+            filterOptions.loadPage(source, firstPage = reset, isCurrent = { requestGeneration == generation }, fetch = {
+                page(requestCursor, requestTrash, requestFavorites, requestAlbum, requestFilters)
+            }) { page ->
+                check(page.nextCursor == null || (page.nextCursor != requestCursor && page.nextCursor !in seen)) { "分页游标重复，请重试" }
+                page.nextCursor?.let { seen.add(it) }
+                assets.addAll(page.items.filter { assetIds.add(it.id) })
+                cursor = page.nextCursor; started = true; loadError = null
+                notice = if (page.cached) "正在显示离线缓存" else ""
             }
         } catch (error: CancellationException) { throw error }
         catch (error: ConfigStorageException) { onConfigFailure(error.message ?: "本地配置不可用") }
@@ -364,16 +346,16 @@ internal fun CloudGalleryScreen(context: Context, profile: String, source: Cloud
                             DropdownMenuItem(text = { Text("仅收藏") }, trailingIcon = { if (favorites) Text("✓") }, onClick = { favorites = !favorites; applyFilter() })
                             if (hasFilters) DropdownMenuItem(text = { Text("清除筛选") }, onClick = { favorites = false; albumId = null; filters = CloudFilters(); applyFilter() })
                         }
-                        "albums" -> (listOf(null to "全部相册") + albums).forEach { (id, name) ->
+                        "albums" -> (listOf(null to "全部相册") + filterOptions.albums).forEach { (id, name) ->
                             DropdownMenuItem(text = { Text(name) }, trailingIcon = { if (albumId == id) Text("✓") }, onClick = { albumId = id; applyFilter() })
                         }
                         "types" -> listOf(null to "照片和视频", "photo" to "照片", "video" to "视频").forEach { (kind, label) ->
                             DropdownMenuItem(text = { Text(label) }, trailingIcon = { if (filters.kind == kind) Text("✓") }, onClick = { filters = filters.copy(kind = kind); applyFilter() })
                         }
-                        "devices" -> (listOf(null to "全部设备") + devices).forEach { (id, name) ->
+                        "devices" -> (listOf(null to "全部设备") + filterOptions.devices).forEach { (id, name) ->
                             DropdownMenuItem(text = { Text(name) }, trailingIcon = { if (filters.device == id) Text("✓") }, onClick = { filters = filters.copy(device = id); applyFilter() })
                         }
-                        "tags" -> (listOf(null to "全部标签") + tags).forEach { (id, name) ->
+                        "tags" -> (listOf(null to "全部标签") + filterOptions.tags).forEach { (id, name) ->
                             DropdownMenuItem(text = { Text(name) }, trailingIcon = { if (filters.tag == id) Text("✓") }, onClick = { filters = filters.copy(tag = id); applyFilter() })
                         }
                         "archived" -> listOf(null to "全部归档状态", false to "未归档", true to "已归档").forEach { (value, label) ->

@@ -74,7 +74,7 @@ struct TransfersScreen: View {
               ForEach(row.items) { download in
                 tile(
                   id: "download.\(download.id)", name: download.name, status: download.phase,
-                  source: download.asset.map(TransferPhotoSource.remote) ?? .unavailable, side: side
+                  source: .remote(download.asset), side: side
                 )
                 .contextMenu {
                   Text(download.phase)

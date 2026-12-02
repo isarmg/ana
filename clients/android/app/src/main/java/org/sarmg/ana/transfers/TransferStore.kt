@@ -6,6 +6,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.security.MessageDigest
 
 // Keep the existing local gallery directory used before login.
@@ -53,6 +54,39 @@ internal object TransferStore {
     fun bind(handle: Long, server: String, accountId: String, deviceId: String) {
         command(handle, "bind", JSONObject().put("server", server)
             .put("account_id", accountId).put("device_id", deviceId))
+    }
+
+    fun enqueueResource(
+        handle: Long,
+        sourceAssetId: String,
+        sourceResourceId: String,
+        mediaKind: String,
+        role: String,
+        file: File,
+        filename: String,
+        mimeType: String,
+        createdMs: Long,
+        modifiedMs: Long,
+        metadata: JSONObject,
+        removeSource: Boolean,
+        batch: String? = null,
+        item: String? = null,
+    ) {
+        val input = MobileContractV1.putIdentity(JSONObject())
+            .put("source_asset_id", sourceAssetId)
+            .put("source_resource_id", sourceResourceId)
+            .put("media_kind", mediaKind)
+            .put("role", role)
+            .put("file_path", file.absolutePath)
+            .put("filename", filename)
+            .put("mime_type", mimeType)
+            .put("source_created_at_ms", createdMs)
+            .put("modified_ms", modifiedMs)
+            .put("source_size", file.length())
+            .put("metadata_json", metadata.toString())
+            .put("remove_source_after_prepare", removeSource)
+            .put("batch_id", batch ?: JSONObject.NULL).put("batch_item_id", item ?: JSONObject.NULL)
+        MobileContractV1.requireEnvelope(NativeBridgeV1.enqueue(handle, input.toString()))
     }
 
     fun command(handle: Long, op: String, fields: JSONObject = JSONObject()): Any? {

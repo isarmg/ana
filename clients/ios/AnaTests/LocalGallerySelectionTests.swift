@@ -24,6 +24,37 @@ import XCTest
         return state
     }
 
+    func testOnlyNewPreviewSupersedesPendingPreviewAndSelectionCanStillComplete() {
+        var requests = LocalGalleryEntryRequests()
+        let earlier = requests.begin(.preview)
+        let firstSelection = requests.begin(.selection)
+        let secondSelection = requests.begin(.selection)
+        XCTAssertTrue(requests.accepts(earlier, selecting: false))
+        XCTAssertFalse(requests.accepts(earlier, selecting: true))
+
+        let latest = requests.begin(.preview)
+        XCTAssertFalse(requests.accepts(earlier, selecting: false))
+        XCTAssertTrue(requests.accepts(latest, selecting: false))
+        XCTAssertTrue(requests.accepts(firstSelection, selecting: true))
+        XCTAssertTrue(requests.accepts(secondSelection, selecting: true))
+    }
+
+    func testDismissedPreviewAndRetiredDirectoryRejectLateResultsIndependently() {
+        var requests = LocalGalleryEntryRequests()
+        let preview = requests.begin(.preview)
+        let selected = requests.begin(.selection)
+        requests.dismissPreview()
+        XCTAssertFalse(requests.accepts(preview, selecting: false))
+        XCTAssertTrue(requests.accepts(selected, selecting: false))
+
+        let nextPreview = requests.begin(.preview)
+        requests.invalidateEntries()
+        XCTAssertFalse(requests.accepts(nextPreview, selecting: false))
+        XCTAssertFalse(requests.accepts(selected, selecting: true))
+        let replacement = requests.begin(.selection)
+        XCTAssertTrue(requests.accepts(replacement, selecting: true))
+    }
+
     func testBulkCompletionRetainsExistingChoicesAndAllReadRows() async throws {
         let state = selection()
         state.toggle("existing")

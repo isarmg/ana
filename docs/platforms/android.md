@@ -2,7 +2,7 @@
 
 ana 支持 Android 11/API 30 及以上的 arm64-v8a 设备。Windows、Linux 和 macOS 可用作 Android 开发机。
 
-安装后按[第一次备份](../getting-started.md)登录和验证。两端共享的备份设置、任务操作和数据维护分别见[配置](../configuration.md)、[日常使用](../usage.md)及[维护应用数据](../operations.md)。
+安装后按[第一次备份](../usage.md#首次备份)登录和验证。备份设置、传输与数据维护见[使用与排障](../usage.md)。
 
 ## 安装、更新与卸载
 
@@ -41,7 +41,7 @@ adb shell pm path org.sarmg.ana
 
 ## 从源码构建
 
-准备 Rust `1.100.0`，从仓库根目录执行以下命令。Linux/macOS 开发机可先运行[公共检查](../development.md#rust-和公共检查)。
+准备 Rust `1.100.0`，从仓库根目录执行以下命令。Linux/macOS 开发机可先运行[公共检查](../development.md#源码和工具链)。
 
 准备 JDK 17、Gradle `9.5.0`、Android SDK 37、Build Tools `37.0.0`、NDK `28.2.13676358` 和 platform-tools。SDK 平台包名为 `platforms;android-37.0`，模拟器镜像使用 `system-images;android-37.0;google_apis;x86_64`。设置 `ANDROID_HOME` 后，在 Linux/macOS shell 构建 arm64 Debug 应用：
 
@@ -81,7 +81,7 @@ Android CI 构建一次 x86_64 Rust 库，再让 API 30、36 和 37 各自使用
 ## 平台排障
 
 - APK 覆盖失败：核对 Android 版本、arm64 ABI、应用 ID 和签名，使用同签名正式包；成功后原队列应保留。
-- 后台备份：检查 WorkManager 调度、照片授权和[备份条件](../configuration.md)，系统允许运行时才会触发自动任务。
+- 后台备份：检查 WorkManager 调度、照片授权和[备份条件](../usage.md#自动备份)，系统允许运行时才会触发自动任务。
 
 ### 日志
 
@@ -95,6 +95,6 @@ adb logcat --pid=ACTUAL_PID
 
 第一条查看版本与权限，第二条取得当前进程 ID。将 `ACTUAL_PID` 换成非空的实际值；没有进程时先打开应用。Ctrl+C 结束日志。正常停用使用应用“退出”；`adb shell am force-stop org.sarmg.ana` 是应急终止，后台任务可能要等用户再次打开才恢复。
 
-登录、上传、重试和数据保留问题统一见[排查问题](../troubleshooting.md)。发布前按[发布验证](../development.md#发布验证)核对版本和实际设备结果。
+登录、上传、重试和数据保留问题统一见[排查问题](../usage.md#恢复与排障)。发布前按[发布验证](../development.md#发布验证)核对版本和实际设备结果。
 
-[选择其他平台](../README.md#选择平台)
+[选择其他平台](../README.md)

@@ -89,6 +89,46 @@ final class CloudGalleryPaginationTests: XCTestCase {
         XCTAssertEqual(coordinator.remoteAssets.map(\.id), [first])
     }
 
+    func testMemoriesDepthIsResetOnlyWhenTheEffectiveDatesChange() throws {
+        let calendar = UTCDate.calendar
+        let firstDay = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 2, day: 27)))
+        let nextDay = firstDay.addingTimeInterval(86_400)
+        let nextMonth = nextDay.addingTimeInterval(86_400)
+        let query = CloudGalleryQuery(discovery: .memories, filters: CloudFilters(), album: nil,
+            favorite: false, trash: false)
+        var pages = CloudGalleryPagination()
+        for (day, expectedDepth) in [(firstDay, 1), (nextDay, 2), (nextMonth, 1)] {
+            let (scope, depth) = pages.begin(query: query, day: day, preservingDepth: true)
+            XCTAssertEqual(depth, expectedDepth)
+            XCTAssertTrue(pages.includes(scope, query: query))
+            try pages.append(TimelinePage(items: [], nextCursor: "second"))
+            try pages.append(TimelinePage(items: [], nextCursor: nil))
+        }
+    }
+
+    @MainActor func testRepeatedCursorDoesNotPublishRejectedPage() async throws {
+        let first = UUID(), second = UUID(), invalid = UUID()
+        let (coordinator, _, cleanup) = try fixture { request in
+            switch request.cursor {
+            case nil: request.send([first], next: "second")
+            case .some("second"): request.send([second], next: "third")
+            case .some("third"): request.send([invalid], next: "second")
+            default: XCTFail("Unexpected cursor"); request.send([], next: nil)
+            }
+        }
+        defer { cleanup() }
+        await coordinator.refreshLibrary()
+        let scope = coordinator.cloudGalleryPageScope
+        let accepted = await coordinator.loadLibraryPage(in: scope)
+        let rejected = await coordinator.loadLibraryPage(in: scope)
+        XCTAssertTrue(accepted)
+        XCTAssertFalse(rejected)
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [first, second])
+        XCTAssertEqual(coordinator.nextCursor, "third")
+        XCTAssertEqual(coordinator.libraryError, RemoteLibraryError.invalidCursor.localizedDescription)
+        XCTAssertFalse(coordinator.libraryLoading)
+    }
+
     @MainActor func testReplacingQueryCancelsOldPageAndRejectsItsScope() async throws {
         let initial = UUID(), replacement = UUID()
         let started = expectation(description: "old cursor requested")
@@ -206,7 +246,9 @@ final class CloudGalleryPaginationTests: XCTestCase {
 
     @MainActor func testDeferredRefreshFailureIsVisibleAndExplicitRetryIsNotSuppressed() async throws {
         let asset = UUID()
+        let requests = TimelineRequests()
         let (coordinator, _, cleanup) = try fixture { request in
+            requests.record(request.cursor)
             if request.queryValue("favorite") == "true" {
                 request.client?.urlProtocol(request, didFailWithError: URLError(.cannotConnectToHost))
             } else { request.send([asset], next: nil) }
@@ -227,9 +269,9 @@ final class CloudGalleryPaginationTests: XCTestCase {
         var repeated = 0
         await coordinator.refreshSynchronizedGallery(when: true) { repeated += 1 }
         XCTAssertEqual(repeated, 0, "Do not automatically retry a displayed error in a hot loop")
-        coordinator.libraryError = "old error sentinel"
         await coordinator.refreshLibrary()
         XCTAssertEqual(coordinator.libraryError, error, "Explicit retry executes even without a pending sync signal")
+        XCTAssertEqual(requests.cursors.count, 3)
     }
 
     @MainActor func testDeviceListFailureStillSynchronizesGallery() async throws {
@@ -286,6 +328,122 @@ final class CloudGalleryPaginationTests: XCTestCase {
         }
     }
 
+    @MainActor func testAlbumRequestDoesNotHoldTheFirstOrNextPage() async throws {
+        let album = PendingTimelineRequest(started: expectation(description: "album requested"))
+        let first = UUID(), second = UUID(), albumId = UUID(), tagId = UUID()
+        let (coordinator, _, cleanup) = try fixture(routeAllRequests: true) { request in
+            switch request.request.url?.path {
+            case "/v1/timeline":
+                request.send([request.cursor == nil ? first : second], next: request.cursor == nil ? "second" : nil)
+            case "/v1/albums": album.pause(request)
+            case "/v1/tags": request.sendOption(id: tagId, name: "New tag", kind: "tag")
+            default: XCTFail("Unexpected request"); request.sendJSON(Data(), statusCode: 500)
+            }
+        }
+        defer { cleanup() }
+        coordinator.remoteAlbums = [RemoteAlbum(albumId: UUID(), name: "Stored album")]
+        let ready = expectation(description: "first page published")
+        let refresh = Task { await coordinator.refreshLibrary(); ready.fulfill() }
+        defer { refresh.cancel() }
+        await fulfillment(of: [album.started, ready], timeout: 5)
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [first])
+        XCTAssertEqual(coordinator.remoteAlbums.map(\.name), ["Stored album"])
+        XCTAssertFalse(coordinator.libraryLoading)
+        let loaded = await coordinator.loadLibraryPage(in: coordinator.cloudGalleryPageScope)
+        XCTAssertTrue(loaded)
+        try album.finishOption(id: albumId, name: "New album", kind: "album")
+        await coordinator.libraryMetadataTask?.value
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [first, second])
+        XCTAssertEqual(coordinator.remoteAlbums.map(\.id), [albumId])
+        XCTAssertEqual(coordinator.remoteTags.map(\.id), [tagId])
+        XCTAssertNil(coordinator.libraryError)
+    }
+
+    @MainActor func testCachedPagePublishesWhileOptionalMetadataIsStillPending() async throws {
+        let album = PendingTimelineRequest(started: expectation(description: "album requested after fallback"))
+        let requests = TimelineRequests()
+        let asset = UUID()
+        let (coordinator, _, cleanup) = try fixture(routeAllRequests: true) { request in
+            switch request.request.url?.path {
+            case "/v1/timeline":
+                requests.record(request.cursor)
+                if requests.cursors.count == 1 { request.send([asset], next: nil) }
+                else { request.sendJSON(Data(), statusCode: 503) }
+            case "/v1/albums" where requests.cursors.count > 1: album.pause(request)
+            case "/v1/albums", "/v1/tags": request.sendJSON(Data("[]".utf8))
+            default: XCTFail("Unexpected request"); request.sendJSON(Data(), statusCode: 500)
+            }
+        }
+        defer { cleanup() }
+        await coordinator.refreshLibrary()
+        await coordinator.libraryMetadataTask?.value
+        let ready = expectation(description: "cached page published")
+        let refresh = Task { await coordinator.refreshLibrary(); ready.fulfill() }
+        defer { refresh.cancel() }
+        await fulfillment(of: [album.started, ready], timeout: 5)
+        XCTAssertEqual(coordinator.remoteAssets.map(\.id), [asset])
+        XCTAssertTrue(coordinator.status.hasPrefix("离线缓存"))
+        XCTAssertFalse(coordinator.libraryLoading)
+        XCTAssertNil(coordinator.libraryError)
+        try album.finishOption(id: UUID(), name: "Refreshed", kind: "album")
+        await coordinator.libraryMetadataTask?.value
+    }
+
+    @MainActor func testOptionalMetadataFailuresPreserveExistingOptionsAndTheTimeline() async throws {
+        for (albumStatus, tagStatus) in [(200, 200), (503, 200), (200, 503)] {
+            let asset = UUID(), newAlbum = UUID(), newTag = UUID()
+            let (coordinator, _, cleanup) = try fixture(routeAllRequests: true) { request in
+                switch request.request.url?.path {
+                case "/v1/timeline": request.send([asset], next: nil)
+                case "/v1/albums": request.sendOption(id: newAlbum, name: "New album", kind: "album", status: albumStatus)
+                case "/v1/tags": request.sendOption(id: newTag, name: "New tag", kind: "tag", status: tagStatus)
+                default: XCTFail("Unexpected request"); request.sendJSON(Data(), statusCode: 500)
+                }
+            }
+            defer { cleanup() }
+            let oldAlbum = RemoteAlbum(albumId: UUID(), name: "Stored album")
+            let oldTag = RemoteTag(tagId: UUID(), name: "Stored tag")
+            coordinator.remoteAlbums = [oldAlbum]
+            coordinator.remoteTags = [oldTag]
+            await coordinator.refreshLibrary()
+            await coordinator.libraryMetadataTask?.value
+            XCTAssertEqual(coordinator.remoteAssets.map(\.id), [asset])
+            XCTAssertEqual(coordinator.remoteAlbums.map(\.id), [albumStatus == 200 ? newAlbum : oldAlbum.id])
+            XCTAssertEqual(coordinator.remoteTags.map(\.id), [tagStatus == 200 ? newTag : oldTag.id])
+            XCTAssertFalse(coordinator.libraryLoading)
+            XCTAssertNil(coordinator.libraryError)
+        }
+    }
+
+    @MainActor func testRetiredQueryDiscardsLateOptions() async throws {
+        for kind in ["album", "tag"] {
+            let pending = PendingTimelineRequest(started: expectation(description: "\(kind) requested"))
+            let newAlbum = UUID()
+            let (coordinator, _, cleanup) = try fixture(routeAllRequests: true) { request in
+                switch request.request.url?.path {
+                case "/v1/timeline": request.send([UUID()], next: nil)
+                case "/v1/albums" where kind == "album": pending.pause(request)
+                case "/v1/albums": request.sendOption(id: newAlbum, name: "Fresh album", kind: "album")
+                case "/v1/tags" where kind == "tag": pending.pause(request)
+                default: XCTFail("Retired albums must not begin a tag request"); request.sendJSON(Data(), statusCode: 500)
+                }
+            }
+            defer { cleanup() }
+            let oldAlbum = RemoteAlbum(albumId: UUID(), name: "Stored album")
+            let oldTag = RemoteTag(tagId: UUID(), name: "Stored tag")
+            coordinator.remoteAlbums = [oldAlbum]
+            coordinator.remoteTags = [oldTag]
+            await coordinator.refreshLibrary()
+            await fulfillment(of: [pending.started], timeout: 5)
+            XCTAssertEqual(coordinator.remoteAlbums.map(\.id), [kind == "tag" ? newAlbum : oldAlbum.id])
+            coordinator.favoritesOnly = true
+            try pending.finishOption(id: UUID(), name: "Retired option", kind: kind)
+            await coordinator.libraryMetadataTask?.value
+            XCTAssertEqual(coordinator.remoteAlbums.map(\.id), [kind == "tag" ? newAlbum : oldAlbum.id])
+            XCTAssertEqual(coordinator.remoteTags.map(\.id), [oldTag.id])
+        }
+    }
+
     @MainActor private func fixture(routeAllRequests: Bool = false, _ route: @escaping (TimelineURLProtocol) -> Void) throws
         -> (BackupCoordinator, AccountState, @MainActor () -> Void) {
         let host = "\(UUID().uuidString.lowercased()).timeline.example.test"
@@ -303,8 +461,6 @@ final class CloudGalleryPaginationTests: XCTestCase {
         let connection = RemoteLibrary(serverURL: base, token: "fixture", session: session)
         let coordinator = BackupCoordinator(accounts: accounts, replaceBackgroundRequest: { _ in }, library: connection)
         return (coordinator, accounts, {
-            // Optional album/tag reads can still start after the timeline finishes.
-            // Cancel the coordinator's page, leaving those reads' session usable.
             coordinator.applyAccountState(AccountState())
             TimelineURLProtocol.setRoute(nil, for: host)
             try? FileManager.default.removeItem(at: directory)
@@ -327,11 +483,19 @@ private final class PendingTimelineRequest {
     }
 
     func finish(_ ids: [UUID], next: String?) throws {
+        try take().send(ids, next: next)
+    }
+
+    func finishOption(id: UUID, name: String, kind: String) throws {
+        try take().sendOption(id: id, name: name, kind: kind)
+    }
+
+    private func take() throws -> TimelineURLProtocol {
         lock.lock()
         let pending = request
         request = nil
         lock.unlock()
-        try XCTUnwrap(pending).send(ids, next: next)
+        return try XCTUnwrap(pending)
     }
 }
 
@@ -389,6 +553,13 @@ private final class TimelineURLProtocol: URLProtocol {
         }
         do {
             sendJSON(try JSONSerialization.data(withJSONObject: ["items": items, "next_cursor": next as Any? ?? NSNull()]))
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+
+    func sendOption(id: UUID, name: String, kind: String, status: Int = 200) {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: [["\(kind)_id": id.uuidString, "name": name]])
+            sendJSON(data, statusCode: status)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
 

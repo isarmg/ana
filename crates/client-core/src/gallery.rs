@@ -1,5 +1,6 @@
 use crate::{
     database::connection::{params, Connection, OptionalExtension, Row, Transaction},
+    queue::has_upload_owner,
     Client, ClientError,
 };
 use ana_protocol::{AssetSummary, SyncPage, TimelinePage};
@@ -246,7 +247,7 @@ static LOCAL_QUERIES: LazyLock<LocalQuery> = LazyLock::new(LocalQuery::new);
 impl LocalQuery {
     fn new() -> Self {
         let current_job = "j.source_asset_id=c.source_id AND j.modified_ms=c.modified_ms AND (c.size=0 OR CASE WHEN j.role='thumbnail' THEN CASE WHEN json_valid(j.metadata_json) THEN json_extract(j.metadata_json,'$.source_size')=c.size ELSE 0 END ELSE j.source_size=c.size END)";
-        let active_job = "(j.automatic=1 OR EXISTS(SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id WHERE bj.job_id=j.id AND b.cancelled=0))";
+        let active_job = has_upload_owner!("j");
         let active_item = format!(
             "SELECT 1 FROM batch_jobs bj JOIN backup_batches b ON b.id=bj.batch_id
              JOIN backup_batch_items bi ON bi.batch_id=bj.batch_id AND bi.id=bj.item_id
@@ -263,16 +264,31 @@ impl LocalQuery {
              AND NOT EXISTS(SELECT 1 FROM gallery_assets g,json_each(g.summary,'$.resources') gr
                  WHERE g.asset_id=lower(r.asset_id) AND json_extract(gr.value,'$.resource_id')=lower(r.resource_id)))"
         );
-        let detail_select = format!(
-            r#"SELECT c.source_id,c.name,c.media_kind,c.album_id,c.created_ms,c.modified_ms,c.size,c.descriptor,
+        // Resolve the current resource generation once for the visible details.
+        // The directory filter below keeps its cheaper, short-circuiting path.
+        let items = format!(
+            r#"WITH progress AS MATERIALIZED (
+                    SELECT c.rowid AS source_rowid,COUNT(receipt.job_id) AS originals_complete,
+                        MAX(CASE WHEN j.state='uploading' THEN {active_job} ELSE 0 END) AS uploading,
+                        MAX(CASE WHEN j.state IN ('failed','retry_wait') THEN {active_job} ELSE 0 END) AS failed,
+                        MAX(CASE WHEN j.state IN ('discovered','preparing','ready') THEN {active_job} ELSE 0 END) AS queued
+                    FROM local_catalog c
+                    LEFT JOIN jobs j ON {current_job}
+                    LEFT JOIN backup_receipts receipt
+                        ON receipt.job_id=j.id AND j.role!='thumbnail' AND j.state='complete'
+                    WHERE c.available IN (1,3) AND c.source_id IN (SELECT value FROM json_each(?1))
+                    GROUP BY c.rowid
+                )
+                SELECT c.source_id,c.name,c.media_kind,c.album_id,c.created_ms,c.modified_ms,c.size,c.descriptor,
                     EXISTS(SELECT 1 FROM automatic_exclusions e WHERE e.source_id=c.source_id),
-                    ({complete_originals}),
-                    EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state='uploading' AND {active_job}),
-                    EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state IN ('failed','retry_wait') AND {active_job}) OR EXISTS({active_item} AND bi.state='blocked'),
-                    EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state IN ('discovered','preparing','ready') AND {active_job}) OR EXISTS({active_item} AND bi.state='pending'),
+                    p.originals_complete,p.uploading,
+                    p.failed OR EXISTS({active_item} AND bi.state='blocked'),
+                    p.queued OR EXISTS({active_item} AND bi.state='pending'),
                     {missing_receipt_resource},
-                    COALESCE((SELECT originals FROM source_resource_sets s WHERE s.source_id=c.source_id AND s.modified_ms=c.modified_ms),0)
-                     FROM local_catalog c"#
+                    COALESCE(s.originals,0)
+                FROM progress p JOIN local_catalog c ON c.rowid=p.source_rowid
+                LEFT JOIN source_resource_sets s ON s.source_id=c.source_id AND s.modified_ms=c.modified_ms
+                ORDER BY c.created_ms DESC,c.source_id"#
         );
         let filter = format!(
             r#"c.available IN (1,3) AND (?1 IS NULL OR c.album_id=?1) AND (?2 IS NULL OR c.media_kind=?2)
@@ -283,10 +299,9 @@ impl LocalQuery {
                             AND NOT EXISTS(SELECT 1 FROM jobs j WHERE {current_job} AND j.state!='complete' AND {active_job}))
                         OR {missing_receipt_resource})"#
         );
-        let order = "ORDER BY c.created_ms DESC,c.source_id";
         Self {
             index_paging: index::Queries::new(&filter),
-            items: format!("{detail_select} WHERE c.available IN (1,3) AND c.source_id IN (SELECT value FROM json_each(?1)) {order}"),
+            items,
         }
     }
 }

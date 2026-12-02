@@ -6,7 +6,6 @@ import android.provider.OpenableColumns
 import android.provider.MediaStore
 import org.json.JSONObject
 import java.io.File
-import java.util.UUID
 
 internal object SelectedMedia {
     fun prepare(context: Context, handle: Long, staging: File, batch: String, item: JSONObject,
@@ -28,16 +27,10 @@ internal object SelectedMedia {
         val modifiedMs = version.modifiedMs
         val mime = resolver.getType(uri) ?: error("无法读取媒体类型，需要重新选择")
         require(mime.startsWith("image/") || mime.startsWith("video/")) { "请选择照片或视频" }
-        val sourceDir = File(staging, "sources").also { check(it.mkdirs() || it.isDirectory) }
-        val output = File(sourceDir, UUID.randomUUID().toString())
-        val scanner = MediaScanner(context)
-        var primaryQueued = false
-        try {
-            scanner.stageSource(uri, output, size.takeIf { it >= 0 }, checkCurrent)
+        val sourceDir = StagedMedia.sourceDirectory(staging)
+        StagedMedia.stage(context, uri, version, sourceDir, size.takeIf { it >= 0 }, checkCurrent).use { prepared ->
             val source = descriptor.getString("source_id")
             check(source.isNotBlank()) { "所选项目缺少图库来源身份" }
-            // Reject edits/replacements during the copy before linking or declaring resources.
-            version.requireUnchanged(context, uri)
             checkCurrent()
             TransferStore.gallery(handle, "declare_resources", JSONObject().put("source_id", source).put("modified_ms", modifiedMs).put("originals", 1))
             var createdMs = System.currentTimeMillis()
@@ -54,34 +47,30 @@ internal object SelectedMedia {
                 if (sourceSize != null) request.put("source_size", sourceSize)
                 return TransferStore.command(handle, "link_resource", request) == true
             }
-            if (!linked(source, output.length())) {
-                val metadata = JSONObject()
-                readCaptureLocation(context, uri, output, kind)?.putIn(metadata)
-                checkCurrent()
-                scanner.enqueue(handle, source, source, kind, "primary", output, name, mime,
-                    createdMs, modifiedMs, metadata, true, batch, itemId)
-                primaryQueued = true
-            }
+            val queuePrimary = !linked(source, prepared.originalSize)
             val thumbnailId = "$source#thumbnail-v1"
-            if (primaryQueued || !linked(thumbnailId)) {
-                scanner.createThumbnail(output, kind, sourceDir)?.let { thumbnail ->
-                    var thumbnailQueued = false
-                    try {
+            if (queuePrimary || !linked(thumbnailId)) {
+                prepared.submit(
+                    createThumbnail = { StagedMedia.createThumbnail(it, kind, sourceDir) },
+                    queueOriginal = if (queuePrimary) { output ->
+                        val metadata = JSONObject()
+                        readCaptureLocation(context, uri, output, kind)?.putIn(metadata)
                         checkCurrent()
-                        if (primaryQueued || !linked(thumbnailId, thumbnail.length())) {
-                            scanner.enqueue(handle, source, thumbnailId, kind, "thumbnail", thumbnail, "$name.thumbnail.jpg", "image/jpeg",
+                        TransferStore.enqueueResource(handle, source, source, kind, "primary", output, name, mime,
+                            createdMs, modifiedMs, metadata, true, batch, itemId)
+                    } else null,
+                    queueThumbnail = { thumbnail ->
+                        checkCurrent()
+                        val queue = queuePrimary || !linked(thumbnailId, thumbnail.length())
+                        if (queue) TransferStore.enqueueResource(handle, source, thumbnailId, kind, "thumbnail", thumbnail,
+                            "$name.thumbnail.jpg", "image/jpeg",
                                 createdMs, modifiedMs, JSONObject().put("thumbnail_of", source)
-                                    .put("source_size", output.length()), true, batch, itemId)
-                            thumbnailQueued = true
-                        }
-                    } finally {
-                        if (!thumbnailQueued) thumbnail.delete()
-                    }
-                }
+                                    .put("source_size", prepared.originalSize), true, batch, itemId)
+                        queue
+                    },
+                )
             }
             TransferStore.setItem(handle, batch, itemId, "queued")
-        } finally {
-            if (!primaryQueued) output.delete()
         }
     }
 }

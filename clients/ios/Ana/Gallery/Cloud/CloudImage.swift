@@ -27,20 +27,11 @@ struct CloudImage: View {
             message = "暂无预览"
             guard let library else { return }
             do {
-                if let thumbnail = asset.thumbnail {
-                    do {
-                        image = try await RemoteImageCache.shared.image(library: library, profile: profile, resource: thumbnail, preview: false)
-                    } catch {
-                        // Only the progressive placeholder may fail independently.
-                        // Grid/video thumbnails still surface their own errors.
-                        if !preview || asset.mediaKind == "video" || asset.primary == nil || Task.isCancelled || error is CancellationError {
-                            throw error
-                        }
-                    }
-                }
-                if preview && asset.mediaKind != "video", let primary = asset.primary {
-                    image = try await RemoteImageCache.shared.image(library: library, profile: profile, resource: primary, preview: true)
-                }
+                try await loadCloudImage(thumbnail: asset.thumbnail,
+                    preview: preview && asset.mediaKind != "video" ? asset.primary : nil,
+                    fetch: { item, full in
+                        try await RemoteImageCache.shared.image(library: library, profile: profile, resource: item, preview: full)
+                    }, display: { image = $0 })
                 if asset.mediaKind == "video" { message = "视频" }
             } catch { if !Task.isCancelled { message = error.localizedDescription } }
         }

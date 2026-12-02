@@ -2,7 +2,7 @@
 
 ana 支持 iOS 27.0 及以上的设备。使用 Mac 从源码构建。
 
-安装后按[第一次备份](../getting-started.md)登录和验证。两端共享的备份设置、任务操作和数据维护分别见[配置](../configuration.md)、[日常使用](../usage.md)及[维护应用数据](../operations.md)。
+安装后按[第一次备份](../usage.md#首次备份)登录和验证。备份设置、传输与数据维护见[使用与排障](../usage.md)。
 
 ## 安装、更新与卸载
 
@@ -30,7 +30,7 @@ shasum -a 256 ./ana-ios-1.0.10-unsigned.ipa
 
 ## 从源码构建
 
-准备 Rust `1.100.0`，先在仓库根目录运行[公共检查](../development.md#rust-和公共检查)，再执行以下命令。
+准备 Rust `1.100.0`，先在仓库根目录运行[公共检查](../development.md#源码和工具链)，再执行以下命令。
 
 在 Mac 上准备稳定版 Xcode 27.0（build `27A266a`）、iOS 27.0 SDK、iOS 27.0 模拟器运行时和 XcodeGen `2.46.0`。下列步骤生成 arm64 实机和模拟器原生库。CI 使用 `xcode-27` 镜像并明确选择 `/Applications/Xcode_27.app/Contents/Developer`，避免使用同时安装的 beta Xcode：
 
@@ -73,6 +73,6 @@ python3 scripts/tests/test-package-ios-ipa.py
 
 通过 Xcode 的 Devices and Simulators 查看设备崩溃信息，或在 macOS Console 中选择设备并筛选应用。前台重新打开应用，可检查系统暂停后队列是否继续。
 
-登录、上传、重试和数据保留问题统一见[排查问题](../troubleshooting.md)。发布前按[发布验证](../development.md#发布验证)核对版本和实际设备结果。
+登录、上传、重试和数据保留问题统一见[排查问题](../usage.md#恢复与排障)。发布前按[发布验证](../development.md#发布验证)核对版本和实际设备结果。
 
-[选择其他平台](../README.md#选择平台)
+[选择其他平台](../README.md)

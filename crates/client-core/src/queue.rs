@@ -13,6 +13,61 @@ use std::{
 };
 use uuid::Uuid;
 
+macro_rules! has_upload_owner {
+    ($job:literal) => {
+        concat!(
+            "(",
+            $job,
+            ".automatic=1 OR EXISTS(SELECT 1 FROM batch_jobs r
+                JOIN backup_batches b ON b.id=r.batch_id WHERE r.job_id=",
+            $job,
+            ".id AND b.cancelled=0))"
+        )
+    };
+}
+pub(super) use has_upload_owner;
+
+// Materialize candidate IDs once and load the selected job separately. This
+// avoids correlated membership scans and copying every prepared manifest.
+pub(super) const SELECT_PREPARED: &str = r#"
+WITH prepared_candidates AS MATERIALIZED (
+    SELECT id,automatic,updated_at_ms FROM jobs
+    WHERE (state = 'ready' OR (state = 'retry_wait' AND next_retry_ms <= ?1 AND prepared_json IS NOT NULL))
+    AND prepared_json IS NOT NULL
+)
+SELECT id,prepared_json FROM jobs WHERE id = (
+    SELECT id FROM prepared_candidates
+    WHERE automatic = 1 OR id IN (
+        SELECT r.job_id FROM batch_jobs r JOIN backup_batches b ON b.id = r.batch_id
+        WHERE b.cancelled = 0 AND r.job_id IN (
+            SELECT id FROM prepared_candidates WHERE automatic = 0
+        )
+    )
+    ORDER BY updated_at_ms LIMIT 1
+)
+"#;
+
+pub(super) const SELECT_DISCOVERED: &str = r#"
+WITH discovery_candidates AS MATERIALIZED (
+    SELECT id,automatic,updated_at_ms
+    FROM jobs
+    WHERE (state = 'discovered' OR (state = 'retry_wait' AND next_retry_ms <= ?1 AND prepared_json IS NULL))
+)
+SELECT id, source_asset_id, source_resource_id, media_kind, role, file_path,
+       filename, mime_type, source_created_at_ms, modified_ms, source_size,
+       metadata_json, remove_source_after_prepare
+FROM jobs WHERE id = (
+    SELECT id FROM discovery_candidates
+    WHERE automatic = 1 OR id IN (
+        SELECT r.job_id FROM batch_jobs r JOIN backup_batches b ON b.id = r.batch_id
+        WHERE b.cancelled = 0 AND r.job_id IN (
+            SELECT id FROM discovery_candidates WHERE automatic = 0
+        )
+    )
+    ORDER BY updated_at_ms LIMIT 1
+)
+"#;
+
 struct PreparationSource {
     source_asset_id: String,
     source_resource_id: String,
@@ -212,31 +267,10 @@ impl Client {
         let staging_root = staging_root.as_ref();
         loop {
             let mut connection = self.lock_connection()?;
-            // Materialize small candidate IDs once, then match only their manual
-            // jobs. Load the selected manifest after selection, avoiding both
-            // correlated scans and copying every prepared JSON into the CTE.
             let existing: Option<(String, String)> = connection
-                .query_row(
-                    r#"
-                    WITH prepared_candidates AS MATERIALIZED (
-                        SELECT id,automatic,updated_at_ms FROM jobs
-                        WHERE (state = 'ready' OR (state = 'retry_wait' AND next_retry_ms <= ?1 AND prepared_json IS NOT NULL))
-                        AND prepared_json IS NOT NULL
-                    )
-                    SELECT id,prepared_json FROM jobs WHERE id = (
-                        SELECT id FROM prepared_candidates
-                        WHERE automatic = 1 OR id IN (
-                            SELECT r.job_id FROM batch_jobs r JOIN backup_batches b ON b.id = r.batch_id
-                            WHERE b.cancelled = 0 AND r.job_id IN (
-                                SELECT id FROM prepared_candidates WHERE automatic = 0
-                            )
-                        )
-                        ORDER BY updated_at_ms LIMIT 1
-                    )
-                    "#,
-                    params![now_ms()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
+                .query_row(SELECT_PREPARED, params![now_ms()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
                 .optional()?;
             let Some((job_id, json)) = existing else {
                 break;
@@ -296,51 +330,28 @@ impl Client {
         let now = now_ms();
         let mut connection = self.lock_connection()?;
         let row: Option<(String, PreparationSource)> = connection
-                .query_row(
-                    r#"
-                    WITH discovery_candidates AS MATERIALIZED (
-                        SELECT id,automatic,updated_at_ms
-                        FROM jobs
-                        WHERE (state = 'discovered' OR (state = 'retry_wait' AND next_retry_ms <= ?1 AND prepared_json IS NULL))
-                    )
-                    SELECT id, source_asset_id, source_resource_id, media_kind, role, file_path,
-                           filename, mime_type, source_created_at_ms, modified_ms, source_size,
-                           metadata_json, remove_source_after_prepare
-                    FROM jobs WHERE id = (
-                        SELECT id FROM discovery_candidates
-                        WHERE automatic = 1 OR id IN (
-                            SELECT r.job_id FROM batch_jobs r JOIN backup_batches b ON b.id = r.batch_id
-                            WHERE b.cancelled = 0 AND r.job_id IN (
-                                SELECT id FROM discovery_candidates WHERE automatic = 0
-                            )
-                        )
-                        ORDER BY updated_at_ms LIMIT 1
-                    )
-                    "#,
-                    params![now],
-                    |row| {
-                        // Keep rejecting malformed persisted queue keys even though
-                        // preparation takes the actual byte length from the file.
-                        row.get::<_, i64>(9)?;
-                        row.get::<_, u64>(10)?;
-                        Ok((
-                            row.get(0)?,
-                            PreparationSource {
-                                source_asset_id: row.get(1)?,
-                                source_resource_id: row.get(2)?,
-                                media_kind: row.get(3)?,
-                                role: row.get(4)?,
-                                file_path: row.get(5)?,
-                                filename: row.get(6)?,
-                                mime_type: row.get(7)?,
-                                source_created_at_ms: row.get(8)?,
-                                metadata_json: row.get(11)?,
-                                remove_source_after_prepare: row.get::<_, i32>(12)? != 0,
-                            },
-                        ))
+            .query_row(SELECT_DISCOVERED, params![now], |row| {
+                // Keep rejecting malformed persisted queue keys even though
+                // preparation takes the actual byte length from the file.
+                row.get::<_, i64>(9)?;
+                row.get::<_, u64>(10)?;
+                Ok((
+                    row.get(0)?,
+                    PreparationSource {
+                        source_asset_id: row.get(1)?,
+                        source_resource_id: row.get(2)?,
+                        media_kind: row.get(3)?,
+                        role: row.get(4)?,
+                        file_path: row.get(5)?,
+                        filename: row.get(6)?,
+                        mime_type: row.get(7)?,
+                        source_created_at_ms: row.get(8)?,
+                        metadata_json: row.get(11)?,
+                        remove_source_after_prepare: row.get::<_, i32>(12)? != 0,
                     },
-                )
-                .optional()?;
+                ))
+            })
+            .optional()?;
         if let Some((id, _)) = &row {
             connection.execute(
                 "UPDATE jobs SET state = 'preparing', updated_at_ms = ?2 WHERE id = ?1",
@@ -415,31 +426,28 @@ pub(crate) fn prepared_manifest(
         .transpose()
 }
 
-fn recover_completed_staging(connection: &mut Connection) -> Result<(), ClientError> {
-    let mut statement = connection.prepare(
-        "SELECT id,prepared_json FROM jobs WHERE state='complete' AND prepared_json IS NOT NULL",
+fn validate_persisted_jobs(
+    recovery: &mut Transaction<'_>,
+) -> Result<Vec<PreparedJob>, ClientError> {
+    let mut statement = recovery.prepare(
+        "SELECT id,prepared_json,state='complete' FROM jobs WHERE prepared_json IS NOT NULL ORDER BY id",
     )?;
     let rows = statement.query_map(params![], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
     })?;
+    let mut pending_cleanup = Vec::new();
     for row in rows {
-        let (job_id, manifest) = row?;
-        PreparedJob::from_queue_row(&job_id, &manifest)?.cleanup_staging();
+        let (job_id, manifest, complete) = row?;
+        let prepared = PreparedJob::from_queue_row(&job_id, &manifest)?;
+        if complete && prepared.has_remaining_staging() {
+            pending_cleanup.push(prepared);
+        }
     }
-    Ok(())
-}
-
-fn validate_persisted_jobs(recovery: &mut Transaction<'_>) -> Result<(), ClientError> {
-    let mut statement = recovery
-        .prepare("SELECT id,prepared_json FROM jobs WHERE prepared_json IS NOT NULL ORDER BY id")?;
-    let rows = statement.query_map(params![], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    for row in rows {
-        let (job_id, manifest) = row?;
-        PreparedJob::from_queue_row(&job_id, &manifest)?;
-    }
-    Ok(())
+    Ok(pending_cleanup)
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -451,15 +459,16 @@ pub(crate) fn now_ms() -> i64 {
 
 pub(crate) fn recover_uploads(connection: &mut Connection) -> Result<(), ClientError> {
     let mut recovery = connection.immediate_transaction()?;
-    validate_persisted_jobs(&mut recovery)?;
+    let pending_cleanup = validate_persisted_jobs(&mut recovery)?;
     recovery.execute(
         "UPDATE jobs SET state = CASE WHEN prepared_json IS NULL THEN 'discovered' ELSE 'ready' END
                 WHERE state = 'preparing' OR (state = 'uploading' AND prepared_json IS NOT NULL)",
         params![],
     )?;
     recovery.commit()?;
-    // A completed row keeps its manifest for both receipt retries and
-    // cleanup after an interrupted or temporarily unsuccessful removal.
-    let _ = recover_completed_staging(connection);
+    // Cleanup is best effort and starts only after every manifest is valid.
+    for job in pending_cleanup {
+        job.cleanup_staging();
+    }
     Ok(())
 }

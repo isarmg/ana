@@ -24,25 +24,24 @@ struct LocalGalleryScreen: View {
     @State private var kind: String?
     @State private var unbacked = false
     @StateObject private var selection = LocalGallerySelection<LocalMedia>(id: { $0.id })
-    @State private var entryGeneration = 0
-    @State private var previewGeneration = 0
+    @State private var entryRequests = LocalGalleryEntryRequests()
     @State private var preview: LocalMedia?
     @State private var videoPreview: LocalMedia?
     @AppStorage("gallery_grid_columns") private var gridColumns = 3
     @State private var pinchStartColumns: Int?
     @GestureState private var isPinching = false
     private var displayedColumns: Int { min(8, max(1, gridColumns)) }
-    @State private var busy = false
-    @State private var isVisible = false
-    @State private var loadGeneration = 0
+    @State private var loadState = LocalGalleryLoadState()
+    private var busy: Bool { loadState.isBusy }
     @State private var catalogTask: Task<[PhotoAlbum]?, Error>?
     @State private var loadedQuery: LocalGalleryQuery?
     @State private var message = ""
     @StateObject private var photoChanges = LocalPhotoLibraryChanges()
-    @State private var queuedRefresh = false
-    @State private var queuedScan = false
     private var hasFilters: Bool { album != nil || kind != nil || unbacked }
     private var needsLogin: Bool { !coordinator.isLoggedIn }
+    private var currentQuery: LocalGalleryQuery {
+        LocalGalleryQuery(profile: coordinator.profile, album: album, kind: kind, unbacked: unbacked)
+    }
     var body: some View {
         // Match each rendered section's offsets to the same backing snapshot.
         let directory = self.directory
@@ -119,7 +118,8 @@ struct LocalGalleryScreen: View {
         }
         .scrollEdgeEffectHidden(true, for: .all)
         .task(id: coordinator.profile) {
-            isVisible = true
+            let profile = coordinator.profile
+            if loadState.appear(profile: profile) { cancelCatalogLoad() }
             let firstLoad = loadedQuery?.profile != coordinator.profile
             if firstLoad { resetSelection() }
             if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .notDetermined {
@@ -138,11 +138,9 @@ struct LocalGalleryScreen: View {
             }
         }
         .onDisappear {
-            isVisible = false; loadGeneration += 1
-            if catalogTask != nil { photoChanges.requireFullScan() }
-            catalogTask?.cancel(); catalogTask = nil
-            busy = false; queuedRefresh = false; queuedScan = false
-            entryGeneration += 1; selection.invalidate(); details.stop()
+            loadState.disappear()
+            cancelCatalogLoad()
+            entryRequests.invalidateEntries(); selection.invalidate(); details.stop()
         }
         .onChange(of: album) { _, _ in filtersChanged() }
         .onChange(of: kind) { _, _ in filtersChanged() }
@@ -202,11 +200,11 @@ struct LocalGalleryScreen: View {
         }.buttonStyle(.glass).controlSize(.regular)
     }
     private func setVideoPreview(_ row: LocalMedia?) {
-        if row == nil { previewGeneration += 1 }
+        if row == nil { entryRequests.dismissPreview() }
         videoPreview = row
     }
     private func setPreview(_ row: LocalMedia?) {
-        if row == nil { previewGeneration += 1 }
+        if row == nil { entryRequests.dismissPreview() }
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) { preview = row }
@@ -278,35 +276,27 @@ struct LocalGalleryScreen: View {
     }
     private func openEntry(_ entry: LocalGalleryEntry, select: Bool? = nil) {
         let selecting = select ?? selection.active
-        // Preview taps supersede one another; independent selection taps do not.
-        if !selecting { previewGeneration += 1 }
+        let request = entryRequests.begin(selecting ? .selection : .preview)
         if selecting { selection.invalidate() }
-        let previewRequest = previewGeneration
-        let identity = coordinator.profile
-        let generation = entryGeneration
-        let query = LocalGalleryQuery(profile: identity, album: album, kind: kind, unbacked: unbacked)
+        let query = currentQuery
+        func acceptsResult() -> Bool {
+            query == currentQuery && entryRequests.accepts(request, selecting: selection.active)
+        }
         Task {
             do {
                 let row = try await details.resolve(entry, store: coordinator.store())
-                guard generation == entryGeneration,
-                    query == LocalGalleryQuery(profile: coordinator.profile, album: album, kind: kind, unbacked: unbacked) else { return }
+                guard acceptsResult() else { return }
                 if selecting { selection.active = true; toggle(row) }
-                else {
-                    guard previewRequest == previewGeneration, !selection.active else { return }
-                    if row.kind == "video" { setVideoPreview(row) }
-                    else { setPreview(row) }
-                }
+                else if row.kind == "video" { setVideoPreview(row) }
+                else { setPreview(row) }
             } catch {
-                guard generation == entryGeneration,
-                    query == LocalGalleryQuery(profile: coordinator.profile, album: album, kind: kind, unbacked: unbacked),
-                    selecting || (previewRequest == previewGeneration && !selection.active) else { return }
+                guard acceptsResult() else { return }
                 message = error.localizedDescription
             }
         }
     }
     private func resetSelection() {
-        previewGeneration += 1
-        entryGeneration += 1
+        entryRequests.invalidateEntries()
         selection.reset()
     }
     private func toggle(_ row: LocalMedia) {
@@ -316,40 +306,41 @@ struct LocalGalleryScreen: View {
         album = nil; kind = nil; unbacked = false
     }
     private func filtersChanged() {
-        entryGeneration += 1
+        entryRequests.invalidateEntries()
         selection.invalidate()
         Task { await load() }
     }
-    @MainActor private func finishLoad(generation: Int, profile: String) {
-        guard isVisible, generation == loadGeneration, profile == coordinator.profile else { return }
-        busy = false; catalogTask = nil
-        if queuedRefresh {
-            let scan = queuedScan
-            queuedRefresh = false; queuedScan = false
+    @MainActor private func cancelCatalogLoad() {
+        guard let task = catalogTask else { return }
+        photoChanges.requireFullScan()
+        task.cancel()
+        catalogTask = nil
+    }
+    @MainActor private func finishLoad(_ ticket: LocalGalleryLoadState.Ticket) {
+        guard let completion = loadState.finish(ticket, profile: coordinator.profile) else { return }
+        catalogTask = nil
+        if case .refresh(let refresh) = completion {
             Task {
-                guard isVisible, generation == loadGeneration, profile == coordinator.profile else { return }
-                await load(scan: scan)
+                guard loadState.isCurrent(ticket, profile: coordinator.profile) else { return }
+                await load(scan: refresh == .scan)
             }
         }
     }
     @MainActor private func load(scan: Bool = false) async {
-        guard isVisible, !Task.isCancelled else { return }
-        guard !busy else { queuedRefresh = true; queuedScan = queuedScan || scan; return }
-        let query = LocalGalleryQuery(profile: coordinator.profile, album: album, kind: kind, unbacked: unbacked)
-        busy = true
-        let generation = loadGeneration
-        defer { finishLoad(generation: generation, profile: query.profile) }
-        func alive() -> Bool { isVisible && generation == loadGeneration && query.profile == coordinator.profile && !Task.isCancelled }
+        guard !Task.isCancelled, let ticket = loadState.request(scan ? .scan : .read, profile: coordinator.profile) else { return }
+        let query = currentQuery
+        defer { finishLoad(ticket) }
+        func alive() -> Bool { loadState.isCurrent(ticket, profile: coordinator.profile) && !Task.isCancelled }
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else {
             directory = LocalGalleryDirectory(); details.stop(); resetSelection(); albums = []; loadedQuery = nil
             return
         }
-        let startedTracking = photoChanges.ensureTracking()
-        if scan || startedTracking { photoChanges.requireFullScan() }
+        photoChanges.ensureTracking()
+        if scan { photoChanges.requireFullScan() }
         do {
             let store = try coordinator.store()
-            func current() -> Bool { query == LocalGalleryQuery(profile: coordinator.profile, album: album, kind: kind, unbacked: unbacked) }
+            func current() -> Bool { query == currentQuery }
             func readDirectory() async throws {
                 let membership = photoChanges.membership(for: query.album)
                 let revision = photoChanges.revision
@@ -370,14 +361,14 @@ struct LocalGalleryScreen: View {
                 } onCancel: { reader.cancel() }
                 try Task.checkCancellation()
                 guard alive() else { return }
-                guard current() else { queuedRefresh = true; return }
+                guard current() else { loadState.queue(); return }
                 guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == status else {
                     directory = LocalGalleryDirectory(); details.stop(); resetSelection(); loadedQuery = nil
-                    queuedRefresh = true; queuedScan = true
+                    loadState.queue(.scan)
                     return
                 }
                 guard (query.album == nil && status == .authorized) || revision == photoChanges.revision else {
-                    queuedRefresh = true; return
+                    loadState.queue(); return
                 }
                 guard let next else {
                     if loadedQuery != query { directory = LocalGalleryDirectory(); details.stop(); loadedQuery = nil }
@@ -390,53 +381,51 @@ struct LocalGalleryScreen: View {
                 details.reset(directory: next, store: store)
                 message = membership.isUnavailable ? "所选相册不可访问，请重新选择" : ""
             }
-            // Paint a new authorized query from disk while its catalog catches up.
-            // A query already on screen can keep its directory during reconciliation.
-            let readCachedDirectory = status == .authorized && loadedQuery != query
-            if readCachedDirectory { try await readDirectory() }
-            else if status == .limited { directory = LocalGalleryDirectory(); details.stop() }
-            guard alive() else { return }
-            guard current() else { queuedRefresh = true; return }
-            let change = photoChanges.takeChanges()
-            let full = status == .limited || change.fullScan
-            let changedCatalog = full || !change.updated.isEmpty || !change.removed.isEmpty
-            if changedCatalog {
-                let worker = Task.detached { () throws -> [PhotoAlbum]? in
-                    if full { return try LocalCatalog.scan(store: store) }
-                    try LocalCatalog.patch(store: store, change: change)
-                    return nil
+            let plan = LocalGalleryReadPlan(hasFullAccess: status == .authorized, isDisplayingQuery: loadedQuery == query)
+            try await plan.run(read: readDirectory, clear: {
+                directory = LocalGalleryDirectory(); details.stop()
+            }) {
+                guard alive() else { return .retired }
+                guard current() else { loadState.queue(); return .retired }
+                let change = photoChanges.takeChanges()
+                let full = status == .limited || change.fullScan
+                let changedCatalog = full || !change.updated.isEmpty || !change.removed.isEmpty
+                if changedCatalog {
+                    let worker = Task.detached { () throws -> [PhotoAlbum]? in
+                        if full { return try LocalCatalog.scan(store: store) }
+                        try LocalCatalog.patch(store: store, change: change)
+                        return nil
+                    }
+                    catalogTask = worker
+                    let nextAlbums = try await withTaskCancellationHandler {
+                        try await worker.value
+                    } onCancel: { worker.cancel() }
+                    guard alive() else { return .retired }
+                    if let nextAlbums { albums = nextAlbums }
+                    catalogTask = nil
+                    if !selection.values.isEmpty {
+                        let selected = Set(selection.values.keys)
+                        let reader = Task.detached { try LocalCatalog.availableIDs(store: store, ids: selected) }
+                        let available = try await withTaskCancellationHandler {
+                            try await reader.value
+                        } onCancel: { reader.cancel() }
+                        guard alive() else { return .retired }
+                        selection.values = selection.values.filter { !selected.contains($0.key) || available.contains($0.key) }
+                    }
                 }
-                catalogTask = worker
-                let nextAlbums = try await withTaskCancellationHandler {
-                    try await worker.value
-                } onCancel: { worker.cancel() }
-                guard alive() else { return }
-                if let nextAlbums { albums = nextAlbums }
-                catalogTask = nil
-                if !selection.values.isEmpty {
-                    let selected = Set(selection.values.keys)
-                    let reader = Task.detached { try LocalCatalog.availableIDs(store: store, ids: selected) }
-                    let available = try await withTaskCancellationHandler {
-                        try await reader.value
-                    } onCancel: { reader.cancel() }
-                    guard alive() else { return }
-                    selection.values = selection.values.filter { !selected.contains($0.key) || available.contains($0.key) }
+                guard alive() else { return .retired }
+                guard current() else { loadState.queue(); return .retired }
+                if change.albumsChanged && !full {
+                    let nextAlbums = await Task.detached { PhotoScanner().albums() }.value
+                    guard alive() else { return .retired }
+                    albums = nextAlbums
                 }
+                return changedCatalog ? .changed : .unchanged
             }
-            guard alive() else { return }
-            guard current() else { queuedRefresh = true; return }
-            if change.albumsChanged && !full {
-                let nextAlbums = try await Task.detached { PhotoScanner().albums() }.value
-                guard alive() else { return }
-                albums = nextAlbums
-            }
-            if changedCatalog || !readCachedDirectory { try await readDirectory() }
-            guard alive() else { return }
-            guard current() else { queuedRefresh = true; return }
         } catch is CancellationError {
             // SwiftUI can cancel its task before onDisappear. Preserve consumed
             // changes even when that cancellation has already made alive false.
-            if generation == loadGeneration, query.profile == coordinator.profile, catalogTask != nil { photoChanges.requireFullScan() }
+            if loadState.isCurrent(ticket, profile: coordinator.profile), catalogTask != nil { photoChanges.requireFullScan() }
         } catch {
             if alive() {
                 if catalogTask != nil { photoChanges.requireFullScan() }
@@ -448,7 +437,7 @@ struct LocalGalleryScreen: View {
         guard selection.active, !busy else { return }
         let generation = selection.generation
         let identity = coordinator.profile
-        let query = LocalGalleryQuery(profile: identity, album: album, kind: kind, unbacked: unbacked)
+        let query = currentQuery
         let directory = self.directory
         let ids: [String]
         if let day {
@@ -457,13 +446,12 @@ struct LocalGalleryScreen: View {
             ids = directory.entries.map(\.id)
         }
         if deselect { for id in ids { selection.values.removeValue(forKey: id) }; return }
-        busy = true
-        let load = loadGeneration
-        defer { finishLoad(generation: load, profile: identity) }
+        guard let ticket = loadState.begin(profile: identity) else { return }
+        defer { finishLoad(ticket) }
         do {
             let store = try coordinator.store()
             try await selection.selectScope(isCurrentQuery: {
-                query == LocalGalleryQuery(profile: coordinator.profile, album: album, kind: kind, unbacked: unbacked)
+                query == currentQuery
             }) {
                 try await Task.detached { () -> [LocalMedia] in
                     var all: [LocalMedia] = []
@@ -476,8 +464,7 @@ struct LocalGalleryScreen: View {
             }
         } catch is CancellationError {
         } catch {
-            if selection.active, generation == selection.generation,
-                query == LocalGalleryQuery(profile: coordinator.profile, album: album, kind: kind, unbacked: unbacked) {
+            if selection.active, generation == selection.generation, query == currentQuery {
                 message = error.localizedDescription
             }
         }

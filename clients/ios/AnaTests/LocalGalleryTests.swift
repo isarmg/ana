@@ -2,6 +2,18 @@ import XCTest
 @testable import Ana
 
 final class LocalGalleryTests: XCTestCase {
+    @MainActor func testPhotoTrackingSchedulesInitialReconciliationAndPreservesPendingWork() {
+        let observer = LocalPhotoLibraryChanges()
+        XCTAssertTrue(observer.ensureTracking())
+        XCTAssertTrue(observer.takeChanges().fullScan)
+        XCTAssertFalse(observer.ensureTracking())
+        XCTAssertFalse(observer.takeChanges().fullScan)
+
+        observer.requireFullScan()
+        XCTAssertFalse(observer.ensureTracking())
+        XCTAssertTrue(observer.takeChanges().fullScan)
+    }
+
     func testCatalogSessionsSerializeScanAndPatchThroughFinish() throws {
         try withCatalog(count: 2) { store in
             let staged = DispatchSemaphore(value: 0)
