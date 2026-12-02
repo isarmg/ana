@@ -216,11 +216,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Start iOS simulator while preparing toolchains
-        run: python3 scripts/ios/ci-ios-simulator.py start
-      - name: Prepare iOS media during toolchain and test builds
-        if: matrix.suite != 'state'
-        run: bash scripts/ios/ci-ios-prepare.sh start media
       - name: Prepare XcodeGen during Rust restoration
         run: bash scripts/ios/ci-ios-prepare.sh start xcodegen
       - name: Restore exact simulator Rust toolchain
@@ -243,6 +238,11 @@ jobs:
         run: bash scripts/ios/verify-ios-toolchain.sh
       - name: Require reviewed XcodeGen
         run: bash scripts/ios/ci-ios-prepare.sh wait xcodegen
+      - name: Start iOS simulator after toolchain preparation
+        run: python3 scripts/ios/ci-ios-simulator.py start
+      - name: Prepare iOS media during native and test builds
+        if: matrix.suite != 'state'
+        run: bash scripts/ios/ci-ios-prepare.sh start media
       # The macOS host ABI/sandbox probes run in the required ios_device job.
       - run: ./scripts/build-ios-rust.sh simulator
       - run: cd clients/ios && "$RUNNER_TEMP/ana-xcodegen/bin/xcodegen" generate

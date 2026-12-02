@@ -238,8 +238,11 @@ class PhotoFixtureWriterTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def test_only_ui_shards_prepare_media_before_running_tests(self):
         simulator = job('ios_simulator_jobs')
-        sequence = ['ci-ios-simulator.py start', 'ci-ios-prepare.sh start media',
-                    'uses: dtolnay/rust-toolchain@', 'build-for-testing',
+        sequence = ['ci-ios-prepare.sh start xcodegen', 'uses: actions/cache/restore@',
+                    'uses: dtolnay/rust-toolchain@', 'verify-ios-rust-toolchain.sh simulator',
+                    'uses: Swatinem/rust-cache@', 'verify-ios-toolchain.sh',
+                    'ci-ios-prepare.sh wait xcodegen', 'ci-ios-simulator.py start',
+                    'ci-ios-prepare.sh start media', './scripts/build-ios-rust.sh simulator', 'build-for-testing',
                     'ci-ios-prepare.sh wait media', 'python3 scripts/ios/test-ios-ui.py ']
         offsets = [simulator.index(value) for value in sequence]
         self.assertEqual(offsets, sorted(offsets))
